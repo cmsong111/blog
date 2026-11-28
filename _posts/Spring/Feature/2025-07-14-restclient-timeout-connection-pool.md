@@ -3,6 +3,7 @@ title: "Spring RestClient 타임아웃 계층과 커넥션 풀 설정 정리"
 description: "외부 API 지연으로 동아리 서비스 스레드가 전부 묶였던 경험을 바탕으로 RestClient의 connect·connection-request·read 타임아웃 계층과 Apache HttpClient 5 커넥션 풀 설정, 느린 서버 재현 방법을 정리합니다."
 date: 2025-07-14 10:00:00 +0900
 tags: [spring-boot, kotlin, rest-client, performance, troubleshooting]
+alt_url: /en/posts/restclient-timeout-connection-pool/
 mermaid: true
 ---
 

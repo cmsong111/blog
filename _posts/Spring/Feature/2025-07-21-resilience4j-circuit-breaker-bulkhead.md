@@ -3,6 +3,7 @@ title: "Resilience4j 서킷 브레이커와 Bulkhead로 외부 API 장애 격리
 description: "동아리 서비스의 외부 공지 API 장애를 격리하기 위해 Resilience4j 서킷 브레이커 상태 전이, 슬라이딩 윈도우와 느린 호출 임계치, 세마포어·스레드 풀 Bulkhead, Retry와의 애스펙트 순서, Actuator 모니터링을 정리합니다."
 date: 2025-07-21 10:00:00 +0900
 tags: [spring-boot, kotlin, rest-client, monitoring, architecture]
+alt_url: /en/posts/resilience4j-circuit-breaker-bulkhead/
 mermaid: true
 ---
 

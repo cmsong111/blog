@@ -3,6 +3,7 @@ title: "Transactional Outbox 패턴으로 DB 저장과 이벤트 발행 일관�
 description: "동아리 행사 신청 알림이 누락·중복되던 이중 쓰기 문제를 Transactional Outbox 패턴으로 해결한 과정과 SKIP LOCKED 폴링 릴레이, 멱등 컨슈머, 순서 보장, 정리 배치, CDC 대안을 정리합니다."
 date: 2025-08-11 10:00:00 +0900
 tags: [spring-boot, kotlin, transaction, ddd, postgresql]
+alt_url: /en/posts/transactional-outbox-pattern/
 mermaid: true
 ---
 
