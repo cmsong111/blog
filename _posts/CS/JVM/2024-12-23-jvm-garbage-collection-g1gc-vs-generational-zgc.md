@@ -3,6 +3,7 @@ title: "JVM 가비지 컬렉션 동작 원리와 G1GC 및 Generational ZGC 비�
 description: "세대별 가설과 Reachability·Safepoint·STW 원리를 바탕으로 G1GC의 Region·Remembered Set 구조와 Java 21 Generational ZGC의 Colored Pointer·Load Barrier를 비교 정리합니다."
 date: 2024-12-23 12:00:00 +0900
 tags: [java, performance, backend, observability]
+alt_url: /en/posts/jvm-garbage-collection-g1gc-vs-generational-zgc/
 mermaid: true
 ---
 

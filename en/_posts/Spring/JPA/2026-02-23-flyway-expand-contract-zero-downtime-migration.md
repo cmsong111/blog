@@ -43,7 +43,7 @@ To measure this effect, I kept a single read transaction open on `member` for 8 
 | `set local lock_timeout = '2s'` | Failed at 2,057ms, retry succeeded in 61ms | 2,007.1ms |
 | Baseline (no migration) | - | 5.4ms |
 
-Even a lightweight `ADD COLUMN` stalled all incoming writes for over 7 seconds because of one slow read transaction ahead of it. Adding `set local lock_timeout = '2s'` forced Flyway to abort cleanly with `SQL State: 55P03` (`ERROR: canceling statement due to lock timeout`). Because PostgreSQL executes standard DDL inside a transaction, the failed migration rolled back cleanly without leaving a broken entry in `flyway_schema_history`, making it safe to retry right away. You can inspect which session is blocking which using the `pg_locks` queries I documented in [Diagnosing InnoDB row locks, next-key locks, and deadlocks (Korean)](/posts/row-lock-gap-lock-deadlock-diagnosis/).
+Even a lightweight `ADD COLUMN` stalled all incoming writes for over 7 seconds because of one slow read transaction ahead of it. Adding `set local lock_timeout = '2s'` forced Flyway to abort cleanly with `SQL State: 55P03` (`ERROR: canceling statement due to lock timeout`). Because PostgreSQL executes standard DDL inside a transaction, the failed migration rolled back cleanly without leaving a broken entry in `flyway_schema_history`, making it safe to retry right away. You can inspect which session is blocking which using the `pg_locks` queries I documented in [Diagnosing InnoDB row locks, next-key locks, and deadlocks](/en/posts/row-lock-gap-lock-deadlock-diagnosis/).
 
 ```mermaid
 xychart-beta

@@ -235,7 +235,7 @@ Each technique has clear boundaries where it hurts more than it helps. If traffi
 
 ## Production pitfalls and checklist
 
-> If the mutex lock TTL (`3s` in this example) is shorter than actual recomputation time, the lock expires mid-query and a second caller hits the database anyway. Set it too long, and a crashed lock holder stalls waiting threads until expiration. Size the lock TTL comfortably above your recomputation p99, and track fallback invocations after the wait budget expires using [custom business metrics (Korean)](/posts/otel-custom-business-metrics/) so fallbacks don't turn into a second stampede.
+> If the mutex lock TTL (`3s` in this example) is shorter than actual recomputation time, the lock expires mid-query and a second caller hits the database anyway. Set it too long, and a crashed lock holder stalls waiting threads until expiration. Size the lock TTL comfortably above your recomputation p99, and track fallback invocations after the wait budget expires using [custom business metrics](/en/posts/otel-custom-business-metrics/) so fallbacks don't turn into a second stampede.
 {: .prompt-warning }
 
 - [ ] Have you measured the recomputation cost and peak concurrency of your hot keys?

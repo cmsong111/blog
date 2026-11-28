@@ -3,6 +3,7 @@ title: "Spring 테스트 슬라이스와 ApplicationContext 캐싱 동작 정리
 description: "@WebMvcTest, @DataJpaTest, @JsonTest 슬라이스 테스트의 로딩 범위와 Spring TestContext 컨텍스트 캐시 키, @MockBean·@DirtiesContext가 캐시를 깨뜨리는 원리를 Kotlin 예제로 정리합니다."
 date: 2023-11-06 10:00:00 +0900
 tags: [spring-boot, kotlin, testing, jpa, performance]
+alt_url: /en/posts/spring-test-slice-context-caching/
 mermaid: true
 ---
 

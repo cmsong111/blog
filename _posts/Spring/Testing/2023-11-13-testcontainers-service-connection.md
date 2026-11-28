@@ -3,6 +3,7 @@ title: "Testcontainers와 @ServiceConnection을 활용한 통합 테스트 구�
 description: "Spring Boot 3.1의 @ServiceConnection으로 PostgreSQL·Redis Testcontainers를 연결하고, 싱글턴 컨테이너와 재사용 설정, @DynamicPropertySource와의 차이, 개발용 TestApplication을 정리합니다."
 date: 2023-11-13 10:00:00 +0900
 tags: [spring-boot, testing, docker, postgresql, redis]
+alt_url: /en/posts/testcontainers-service-connection/
 mermaid: true
 ---
 

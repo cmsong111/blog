@@ -3,6 +3,7 @@ title: "HikariCP 커넥션 풀 크기 산정과 커넥션 대기 시간 분석"
 description: "HikariCP 커넥션 풀 크기 공식의 근거와 한계, connectionTimeout과 대기 스레드 지표로 풀 고갈을 진단하는 방법, REQUIRES_NEW 중첩 트랜잭션이 만드는 풀 데드락과 그 산정식을 Spring Boot 3.1 기준으로 정리합니다."
 date: 2023-10-02 10:00:00 +0900
 tags: [database, jdbc, spring-boot, performance, monitoring]
+alt_url: /en/posts/hikaricp-connection-pool-sizing/
 mermaid: true
 ---
 

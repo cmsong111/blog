@@ -3,6 +3,7 @@ title: "TCP 3-Way Handshake와 TIME_WAIT 상태 및 커넥션 재사용 원리"
 description: "TCP 연결 수립과 4-Way 종료 과정, TIME_WAIT 상태가 2MSL 동안 유지되는 이유, 리눅스 임시 포트 고갈 원인과 HTTP Keep-Alive·커넥션 풀 대응을 정리합니다."
 date: 2024-06-24 12:00:00 +0900
 tags: [networking, linux, performance, troubleshooting]
+alt_url: /en/posts/tcp-handshake-time-wait-connection-reuse/
 mermaid: true
 ---
 

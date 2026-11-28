@@ -3,6 +3,7 @@ title: "Fixture Monkey Kotlin 빌더와 Jqwik을 결합한 도메인 테스트 �
 description: "Fixture Monkey 1.1.12의 KotlinPlugin, Jakarta Validation 제약, giveMeKotlinBuilder의 setExp·sizeExp·thenApply로 도메인 규칙을 지키는 테스트 데이터를 만들고 Jqwik과 결합한 방법을 정리합니다."
 date: 2025-06-23 10:00:00 +0900
 tags: [kotlin, testing, fixture-monkey, mock-data, jakarta-ee]
+alt_url: /en/posts/fixture-monkey-kotlin-advanced/
 mermaid: true
 ---
 

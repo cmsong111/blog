@@ -197,7 +197,7 @@ I seeded the database with `N` posts and 10 comments per post (100-character bod
 
 With in-memory pagination, both latency and memory allocation scaled linearly with total table size. At 1 million comments, a single 10-post page allocated over 1.17GB of heap objects. Both alternatives stayed flat at 111 rows read (10 posts + 100 comments + 1 count row) even when the dataset grew 100x.
 
-Constraining the JVM heap made the failure mode even clearer. On the 1M-comment dataset, `fetch join + paging` crashed with `java.lang.OutOfMemoryError: Java heap space` under `-Xmx512m` and needed `-Xmx1g` just to finish in 1.9 seconds. Meanwhile, ID-first paging and batch fetching ran cleanly under `-Xmx256m` in 12.3ms and 8.0ms respectively. If you want to trace why the full join dominates PostgreSQL execution time at the query planner level, you can walk through the plan using the steps in [Reading PostgreSQL EXPLAIN ANALYZE execution plans (Korean)](/posts/postgresql-explain-analyze-execution-plan/).
+Constraining the JVM heap made the failure mode even clearer. On the 1M-comment dataset, `fetch join + paging` crashed with `java.lang.OutOfMemoryError: Java heap space` under `-Xmx512m` and needed `-Xmx1g` just to finish in 1.9 seconds. Meanwhile, ID-first paging and batch fetching ran cleanly under `-Xmx256m` in 12.3ms and 8.0ms respectively. If you want to trace why the full join dominates PostgreSQL execution time at the query planner level, you can walk through the plan using the steps in [Reading PostgreSQL EXPLAIN ANALYZE execution plans](/en/posts/postgresql-explain-analyze-execution-plan/).
 
 ## Choosing an approach and takeaways
 

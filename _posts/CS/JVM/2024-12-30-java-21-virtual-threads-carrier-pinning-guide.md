@@ -3,6 +3,7 @@ title: "Java 21 Virtual Threads 내부 스케줄링과 Pinning 주의사항"
 description: "Platform Thread와 Java 21 Virtual Threads의 ForkJoinPool Carrier·Continuation 스케줄링 원리, synchronized Pinning 함정과 ReentrantLock 대응, Spring Boot 적용 기준을 정리합니다."
 date: 2024-12-30 12:00:00 +0900
 tags: [java, concurrency, spring-boot, performance]
+alt_url: /en/posts/java-21-virtual-threads-carrier-pinning-guide/
 mermaid: true
 ---
 

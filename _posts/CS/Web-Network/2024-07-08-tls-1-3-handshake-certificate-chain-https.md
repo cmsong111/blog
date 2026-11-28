@@ -3,6 +3,7 @@ title: "TLS 1.3 핸드셰이크와 인증서 체인 및 HTTPS 암호화 동작 �
 description: "대칭키와 비대칭키를 결합한 HTTPS 하이브리드 암호화 구조, TLS 1.2 대비 TLS 1.3의 1-RTT와 PFS 개선, CA 인증서 체인 검증과 SNI 동작을 정리합니다."
 date: 2024-07-08 12:00:00 +0900
 tags: [networking, https, security, dns]
+alt_url: /en/posts/tls-1-3-handshake-certificate-chain-https/
 mermaid: true
 ---
 

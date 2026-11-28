@@ -26,7 +26,7 @@ create table article (
 create index idx_article_created_id on article (created_at desc, id desc);
 ```
 
-I matched the composite index's column order and direction to the `ORDER BY` clause, following the rules I covered in [my post on B-Tree composite index column order (Korean)](/posts/btree-index-composite-column-order/).
+I matched the composite index's column order and direction to the `ORDER BY` clause, following the rules I covered in [my post on B-Tree composite index column order](/en/posts/btree-index-composite-column-order/).
 
 ## How it works under the hood
 
@@ -61,7 +61,7 @@ Limit (actual time=58.256..58.259 rows=20 loops=1)
 Execution Time: 58.333 ms
 ```
 
-I checked Spring Data JPA's `Window` / `KeysetScrollPosition` API as well. Its generated SQL logged `where a1_0.created_at<? or a1_0.created_at=? and a1_0.id<?`. It's convenient, but on PostgreSQL it inherits the slow `OR`-filter plan. If you want a walkthrough on reading these plans step by step, see [my guide to PostgreSQL EXPLAIN ANALYZE (Korean)](/posts/postgresql-explain-analyze-execution-plan/).
+I checked Spring Data JPA's `Window` / `KeysetScrollPosition` API as well. Its generated SQL logged `where a1_0.created_at<? or a1_0.created_at=? and a1_0.id<?`. It's convenient, but on PostgreSQL it inherits the slow `OR`-filter plan. If you want a walkthrough on reading these plans step by step, see [my guide to PostgreSQL EXPLAIN ANALYZE](/en/posts/postgresql-explain-analyze-execution-plan/).
 
 ## Benchmark results
 

@@ -3,6 +3,7 @@ title: "PostgreSQL과 InnoDB의 트랜잭션 격리 수준과 MVCC 동작 비교
 description: "두 개의 세션으로 Non-Repeatable Read와 Lost Update를 직접 재현하고, PostgreSQL 스냅샷과 InnoDB undo log 기반 MVCC의 차이, 같은 REPEATABLE READ가 두 엔진에서 다르게 동작하는 이유를 정리합니다."
 date: 2023-09-11 10:00:00 +0900
 tags: [database, postgresql, transaction, concurrency]
+alt_url: /en/posts/transaction-isolation-level-mvcc/
 mermaid: true
 ---
 

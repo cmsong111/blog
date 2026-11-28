@@ -3,6 +3,7 @@ title: "Micrometer와 OpenTelemetry로 커스텀 비즈니스 메트릭 설계�
 description: "Spring Boot 4에서 Counter·Timer·Gauge로 주문 도메인 비즈니스 메트릭을 설계하고, 카디널리티 제어와 exemplar로 메트릭에서 트레이스로 이동하는 Grafana 패널·알림 구성을 정리합니다."
 date: 2026-02-02 10:00:00 +0900
 tags: [spring-boot, kotlin, observability, prometheus, grafana]
+alt_url: /en/posts/otel-custom-business-metrics/
 mermaid: true
 ---
 

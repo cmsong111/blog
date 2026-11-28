@@ -3,6 +3,7 @@ title: "InnoDB 행 잠금과 넥스트 키 락 및 데드락 진단 방법"
 description: "InnoDB의 레코드 락, 갭 락, 넥스트 키 락이 잠그는 범위와 PostgreSQL의 행 잠금 차이를 비교하고, SHOW ENGINE INNODB STATUS와 pg_locks로 데드락을 진단하며 잠금 순서로 예방하는 방법을 정리합니다."
 date: 2023-09-18 10:00:00 +0900
 tags: [database, transaction, concurrency, troubleshooting]
+alt_url: /en/posts/row-lock-gap-lock-deadlock-diagnosis/
 mermaid: true
 ---
 

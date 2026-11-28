@@ -3,6 +3,7 @@ title: "Spring Boot 구조화 로깅과 traceId 기반 로그 상관관계 구�
 description: "Spring Boot 4의 ECS·Logstash·GELF 구조화 로깅을 비교하고, MDC traceId·spanId를 JSON 로그에 실어 Loki와 Grafana에서 트레이스와 연결하는 준비 과정을 정리합니다."
 date: 2026-01-12 10:00:00 +0900
 tags: [spring-boot, kotlin, logging, observability]
+alt_url: /en/posts/spring-boot-structured-logging-trace-id/
 mermaid: true
 ---
 

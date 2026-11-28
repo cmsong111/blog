@@ -3,6 +3,7 @@ title: "B-Tree 인덱스 구조와 복합 인덱스 컬럼 순서 설계 기준"
 description: "B-Tree 인덱스의 페이지 구조와 탐색 방식, 복합 인덱스의 leftmost prefix 규칙, 선택도와 범위 조건에 따른 컬럼 순서 결정, 커버링 인덱스 활용법을 PostgreSQL 15와 MySQL 8.0 기준으로 정리합니다."
 date: 2023-09-04 10:00:00 +0900
 tags: [database, postgresql, performance]
+alt_url: /en/posts/btree-index-composite-column-order/
 mermaid: true
 ---
 

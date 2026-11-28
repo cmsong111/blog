@@ -29,7 +29,7 @@ I ran each lock implementation three times with 100 items in stock, 200 incoming
 | SETNX spin lock, unlocked outside transaction | 100 × 3 | 0 |
 | `pg_advisory_xact_lock` | 100 × 3 | 0 |
 
-Regardless of which lock I used, releasing inside the transaction always caused overselling. Moving the unlock outside the transaction produced exactly 100 orders across every run. If the update only touched a single Redis key, atomic commands would solve it without a lock—like the pattern in [my post on Redis INCR and Lua scripts (Korean)](/posts/redis-data-structure-ranking-uv-lua/). Here I needed to update both the product stock and the orders table in PostgreSQL, so I reached for a lock.
+Regardless of which lock I used, releasing inside the transaction always caused overselling. Moving the unlock outside the transaction produced exactly 100 orders across every run. If the update only touched a single Redis key, atomic commands would solve it without a lock—like the pattern in [my post on Redis INCR and Lua scripts](/en/posts/redis-data-structure-ranking-uv-lua/). Here I needed to update both the product stock and the orders table in PostgreSQL, so I reached for a lock.
 
 ## Root cause
 
@@ -50,7 +50,7 @@ sequenceDiagram
     B->>D: UPDATE to 9 and COMMIT
 ```
 
-Under PostgreSQL's default `READ COMMITTED` isolation level, Request B reads the pre-commit value from Request A. The same Lost Update anomaly I reproduced in [my post on transaction isolation levels and MVCC (Korean)](/posts/transaction-isolation-level-mvcc/) still happens even with a lock guarding the code.
+Under PostgreSQL's default `READ COMMITTED` isolation level, Request B reads the pre-commit value from Request A. The same Lost Update anomaly I reproduced in [my post on transaction isolation levels and MVCC](/en/posts/transaction-isolation-level-mvcc/) still happens even with a lock guarding the code.
 
 The gap in oversold counts comes down to how fast each lock hands off to the next waiter. Redisson notifies waiting clients over Redis Pub/Sub, and the woken thread runs a Lua script to claim the lock; by the time that round trip finishes, Request A's commit has usually completed. The spin lock retries every 5ms, so it caught the uncommitted window much more often. `pg_advisory_lock` hands off directly inside PostgreSQL, so the next waiter almost always read stale stock before commit. In short, the faster the lock handoff, the worse this boundary bug looks.
 

@@ -3,6 +3,7 @@ title: "HTTP 캐시 헤더(Cache-Control·ETag)와 조건부 요청 설계"
 description: "Cache-Control의 max-age·s-maxage·no-cache·no-store 의미 차이와 ETag 기반 304 조건부 요청, CDN 캐시 계층과 Spring 백엔드 적용 시 주의사항을 정리합니다."
 date: 2024-07-22 12:00:00 +0900
 tags: [networking, caching, cdn, performance, rest-api]
+alt_url: /en/posts/http-caching-cache-control-etag-conditional-requests/
 mermaid: true
 ---
 

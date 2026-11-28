@@ -3,6 +3,7 @@ title: "PostgreSQL EXPLAIN ANALYZE로 실행 계획 읽는 방법"
 description: "PostgreSQL 15의 EXPLAIN ANALYZE와 BUFFERS 출력을 읽는 순서, Seq·Index·Index Only·Bitmap 스캔과 Nested Loop·Hash·Merge 조인의 선택 기준, 예상과 실제 행 수가 어긋날 때 통계를 점검하는 방법을 정리합니다."
 date: 2023-09-25 10:00:00 +0900
 tags: [database, postgresql, performance, troubleshooting]
+alt_url: /en/posts/postgresql-explain-analyze-execution-plan/
 mermaid: true
 ---
 

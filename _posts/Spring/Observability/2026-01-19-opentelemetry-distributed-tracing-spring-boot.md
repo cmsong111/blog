@@ -3,6 +3,7 @@ title: "Spring Boot 4 OpenTelemetry 분산 추적 적용과 컨텍스트 전파"
 description: "Spring Boot 4 네이티브 OTel 스타터와 OTel Java Agent를 비교하고, W3C traceparent 전파, 샘플링, @Async·가상 스레드 컨텍스트 유실 문제와 홈랩 Collector 전송 설정을 정리합니다."
 date: 2026-01-19 10:00:00 +0900
 tags: [spring-boot, kotlin, observability, async]
+alt_url: /en/posts/opentelemetry-distributed-tracing-spring-boot/
 mermaid: true
 ---
 

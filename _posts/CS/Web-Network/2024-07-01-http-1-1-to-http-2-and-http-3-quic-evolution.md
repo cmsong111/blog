@@ -3,6 +3,7 @@ title: "HTTP/1.1부터 HTTP/2와 HTTP/3(QUIC)까지 프로토콜 진화 구조"
 description: "HTTP/1.1의 HOL Blocking 한계부터 HTTP/2 멀티플렉싱·HPACK 헤더 압축, 그리고 UDP 기반 HTTP/3(QUIC)의 0-RTT와 연결 유지 구조까지 비교 정리합니다."
 date: 2024-07-01 12:00:00 +0900
 tags: [networking, https, performance, backend]
+alt_url: /en/posts/http-1-1-to-http-2-and-http-3-quic-evolution/
 mermaid: true
 ---
 

@@ -3,6 +3,7 @@ title: "Jqwik 속성 기반 테스트로 예약·정산 도메인의 경계값 �
 description: "동아리 스터디룸 예약·회비 정산 서비스에 Jqwik 1.9.3과 Kotlin 모듈을 도입해 예제 기반 테스트가 놓친 나머지 금액 누락과 예약 경계 버그를 속성 기반 테스트와 shrinking으로 찾은 과정을 정리합니다."
 date: 2025-06-16 10:00:00 +0900
 tags: [kotlin, testing, gradle, backend]
+alt_url: /en/posts/jqwik-property-based-testing/
 mermaid: true
 ---
 

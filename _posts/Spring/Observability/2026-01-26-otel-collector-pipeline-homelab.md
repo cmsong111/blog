@@ -3,6 +3,7 @@ title: "OpenTelemetry Collector 파이프라인으로 홈랩 관측성 백엔드
 description: "OTel Collector의 receiver·processor·exporter 파이프라인을 홈랩에 구성하고, Tempo·Loki·Prometheus 연동과 Nginx Proxy Manager 뒤 bearer 토큰 인증 엔드포인트를 정리합니다."
 date: 2026-01-26 10:00:00 +0900
 tags: [observability, homelab, docker-compose, grafana]
+alt_url: /en/posts/otel-collector-pipeline-homelab/
 mermaid: true
 ---
 
