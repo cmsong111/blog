@@ -11,18 +11,50 @@
   var FONT_FAMILY =
     "'Pretendard Variable', Pretendard, -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Malgun Gothic', sans-serif";
 
+  var isEn = /^en\b/i.test(document.documentElement.lang || '');
+
+  var UI = isEn
+    ? {
+        defaultLabel: 'Diagram',
+        lightboxAria: 'Expanded diagram view',
+        zoomOutAria: 'Zoom out',
+        zoomInAria: 'Zoom in',
+        reset: 'Reset',
+        close: 'Close',
+        zoom: 'Zoom',
+        zoomTitle: 'Expand diagram (or double-click)',
+        viewCode: 'View code',
+        hideCode: 'Hide code',
+        copy: 'Copy',
+        copied: 'Copied'
+      }
+    : {
+        defaultLabel: '다이어그램',
+        lightboxAria: '다이어그램 확대 보기',
+        zoomOutAria: '축소',
+        zoomInAria: '확대',
+        reset: '초기화',
+        close: '닫기',
+        zoom: '확대',
+        zoomTitle: '다이어그램 확대 보기 (더블클릭 가능)',
+        viewCode: '코드 보기',
+        hideCode: '코드 닫기',
+        copy: '복사',
+        copied: '복사됨'
+      };
+
   var DIAGRAM_LABELS = [
-    { re: /^(flowchart|graph)\b/i, badge: 'FLOWCHART', label: '흐름도 다이어그램' },
-    { re: /^sequenceDiagram\b/i, badge: 'SEQUENCE', label: '시퀀스 다이어그램' },
-    { re: /^stateDiagram(?:-v2)?\b/i, badge: 'STATE', label: '상태 전이 다이어그램' },
-    { re: /^classDiagram\b/i, badge: 'CLASS', label: '클래스 다이어그램' },
-    { re: /^erDiagram\b/i, badge: 'ER DIAGRAM', label: 'ER 다이어그램' },
-    { re: /^xychart-beta\b/i, badge: 'XY CHART', label: '수치 비교 차트' },
-    { re: /^timeline\b/i, badge: 'TIMELINE', label: '타임라인' },
-    { re: /^gantt\b/i, badge: 'GANTT', label: '일정 다이어그램' },
-    { re: /^pie\b/i, badge: 'PIE', label: '비율 차트' },
-    { re: /^mindmap\b/i, badge: 'MINDMAP', label: '마인드맵' },
-    { re: /^architecture(?:-beta)?\b/i, badge: 'ARCHITECTURE', label: '아키텍처 다이어그램' }
+    { re: /^(flowchart|graph)\b/i, badge: 'FLOWCHART', label: isEn ? 'Flowchart' : '흐름도 다이어그램' },
+    { re: /^sequenceDiagram\b/i, badge: 'SEQUENCE', label: isEn ? 'Sequence diagram' : '시퀀스 다이어그램' },
+    { re: /^stateDiagram(?:-v2)?\b/i, badge: 'STATE', label: isEn ? 'State diagram' : '상태 전이 다이어그램' },
+    { re: /^classDiagram\b/i, badge: 'CLASS', label: isEn ? 'Class diagram' : '클래스 다이어그램' },
+    { re: /^erDiagram\b/i, badge: 'ER DIAGRAM', label: isEn ? 'ER diagram' : 'ER 다이어그램' },
+    { re: /^xychart-beta\b/i, badge: 'XY CHART', label: isEn ? 'XY chart' : '수치 비교 차트' },
+    { re: /^timeline\b/i, badge: 'TIMELINE', label: isEn ? 'Timeline' : '타임라인' },
+    { re: /^gantt\b/i, badge: 'GANTT', label: isEn ? 'Gantt chart' : '일정 다이어그램' },
+    { re: /^pie\b/i, badge: 'PIE', label: isEn ? 'Pie chart' : '비율 차트' },
+    { re: /^mindmap\b/i, badge: 'MINDMAP', label: isEn ? 'Mindmap' : '마인드맵' },
+    { re: /^architecture(?:-beta)?\b/i, badge: 'ARCHITECTURE', label: isEn ? 'Architecture diagram' : '아키텍처 다이어그램' }
   ];
 
   var items = [];
@@ -222,7 +254,7 @@
 
     var firstLine = body.split(/\r?\n/)[0].trim();
     var badge = 'MERMAID';
-    var defaultLabel = '다이어그램';
+    var defaultLabel = UI.defaultLabel;
     for (var i = 0; i < DIAGRAM_LABELS.length; i++) {
       if (DIAGRAM_LABELS[i].re.test(firstLine)) {
         badge = DIAGRAM_LABELS[i].badge;
@@ -244,7 +276,7 @@
     overlay.className = 'mermaid-lightbox';
     overlay.setAttribute('role', 'dialog');
     overlay.setAttribute('aria-modal', 'true');
-    overlay.setAttribute('aria-label', '다이어그램 확대 보기');
+    overlay.setAttribute('aria-label', UI.lightboxAria);
     overlay.hidden = true;
 
     overlay.innerHTML =
@@ -252,11 +284,11 @@
       '  <div class="mermaid-lightbox-header">' +
       '    <span class="mermaid-lightbox-title"></span>' +
       '    <div class="mermaid-lightbox-controls">' +
-      '      <button type="button" class="mermaid-card-btn" data-action="zoom-out" aria-label="축소">−</button>' +
+      '      <button type="button" class="mermaid-card-btn" data-action="zoom-out" aria-label="' + UI.zoomOutAria + '">−</button>' +
       '      <span class="mermaid-lightbox-zoom">100%</span>' +
-      '      <button type="button" class="mermaid-card-btn" data-action="zoom-in" aria-label="확대">+</button>' +
-      '      <button type="button" class="mermaid-card-btn" data-action="reset">초기화</button>' +
-      '      <button type="button" class="mermaid-card-btn mermaid-lightbox-close" data-action="close" aria-label="닫기">닫기</button>' +
+      '      <button type="button" class="mermaid-card-btn" data-action="zoom-in" aria-label="' + UI.zoomInAria + '">+</button>' +
+      '      <button type="button" class="mermaid-card-btn" data-action="reset">' + UI.reset + '</button>' +
+      '      <button type="button" class="mermaid-card-btn mermaid-lightbox-close" data-action="close" aria-label="' + UI.close + '">' + UI.close + '</button>' +
       '    </div>' +
       '  </div>' +
       '  <div class="mermaid-lightbox-viewport">' +
@@ -451,15 +483,15 @@
     var zoomBtn = document.createElement('button');
     zoomBtn.type = 'button';
     zoomBtn.className = 'mermaid-card-btn';
-    zoomBtn.textContent = '확대';
-    zoomBtn.title = '다이어그램 확대 보기 (더블클릭 가능)';
+    zoomBtn.textContent = UI.zoom;
+    zoomBtn.title = UI.zoomTitle;
 
     var toggleBtn = document.createElement('button');
     toggleBtn.type = 'button';
     toggleBtn.className = 'mermaid-card-btn';
     toggleBtn.setAttribute('aria-expanded', 'false');
     toggleBtn.setAttribute('aria-controls', sourceId);
-    toggleBtn.textContent = '코드 보기';
+    toggleBtn.textContent = UI.viewCode;
 
     actions.appendChild(badge);
     actions.appendChild(zoomBtn);
@@ -488,13 +520,13 @@
     var copyBtn = document.createElement('button');
     copyBtn.type = 'button';
     copyBtn.className = 'mermaid-card-btn';
-    copyBtn.textContent = '복사';
+    copyBtn.textContent = UI.copy;
     copyBtn.addEventListener('click', function () {
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(source).then(function () {
-          copyBtn.textContent = '복사됨';
+          copyBtn.textContent = UI.copied;
           setTimeout(function () {
-            copyBtn.textContent = '복사';
+            copyBtn.textContent = UI.copy;
           }, 1500);
         });
       }
@@ -523,7 +555,7 @@
       var nextHidden = !sourceWrap.hidden;
       sourceWrap.hidden = nextHidden;
       toggleBtn.setAttribute('aria-expanded', String(!nextHidden));
-      toggleBtn.textContent = nextHidden ? '코드 보기' : '코드 닫기';
+      toggleBtn.textContent = nextHidden ? UI.viewCode : UI.hideCode;
     });
 
     return {

@@ -9,6 +9,12 @@
 (function () {
   'use strict';
 
+  var isEn = /^en\b/i.test(document.documentElement.lang || '');
+
+  var UI = isEn
+    ? { viewJson: 'View JSON', hideJson: 'Hide JSON' }
+    : { viewJson: 'JSON 보기', hideJson: 'JSON 닫기' };
+
   var FONT_FAMILY =
     "'Pretendard Variable', Pretendard, -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Malgun Gothic', sans-serif";
 
@@ -416,7 +422,7 @@
       toggleBtn.className = 'chart-card-toggle';
       toggleBtn.setAttribute('aria-expanded', 'false');
       toggleBtn.setAttribute('aria-controls', sourceId);
-      toggleBtn.textContent = 'JSON 보기';
+      toggleBtn.textContent = UI.viewJson;
 
       actions.appendChild(badge);
       actions.appendChild(toggleBtn);
@@ -445,7 +451,7 @@
         var nextHidden = !sourceWrap.hidden;
         sourceWrap.hidden = nextHidden;
         toggleBtn.setAttribute('aria-expanded', String(!nextHidden));
-        toggleBtn.textContent = nextHidden ? 'JSON 보기' : 'JSON 닫기';
+        toggleBtn.textContent = nextHidden ? UI.viewJson : UI.hideJson;
       });
 
       block.parentNode.insertBefore(figure, block);
