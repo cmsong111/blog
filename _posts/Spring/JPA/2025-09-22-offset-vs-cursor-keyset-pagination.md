@@ -3,6 +3,7 @@ title: "Offset 페이징의 깊은 페이지 병목과 Keyset 커서 페이징 �
 description: "PostgreSQL 500만 건에서 Offset 페이징과 (created_at, id) 복합 커서 Keyset 페이징의 응답 시간을 페이지 깊이별로 측정하고, 실행 계획과 count 쿼리 비용, OR 전개 조건이 인덱스를 못 타는 문제를 정리합니다."
 date: 2025-09-22 10:00:00 +0900
 tags: [jpa, postgresql, performance, database, spring-boot]
+alt_url: /en/posts/offset-vs-cursor-keyset-pagination/
 chart: true
 ---
 

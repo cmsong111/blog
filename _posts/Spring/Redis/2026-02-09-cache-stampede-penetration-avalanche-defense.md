@@ -3,6 +3,7 @@ title: "Redis 캐시 스탬피드·관통·눈사태를 재현하고 DB 조회 �
 description: "핫 키 만료 순간의 캐시 스탬피드, 없는 키 조회로 생기는 관통, 동시 만료로 생기는 눈사태를 로컬에서 재현하고 뮤텍스, PER, Null 캐싱, Bloom 필터, TTL Jitter 적용 전후의 DB 조회 수를 측정했습니다."
 date: 2026-02-09 10:00:00 +0900
 tags: [redis, caching, spring-boot, kotlin, performance]
+alt_url: /en/posts/cache-stampede-penetration-avalanche-defense/
 chart: true
 ---
 

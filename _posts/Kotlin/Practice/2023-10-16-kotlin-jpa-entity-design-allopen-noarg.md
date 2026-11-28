@@ -3,6 +3,7 @@ title: "Kotlin JPA 엔티티 설계와 all-open, no-arg 플러그인 설정"
 description: "Kotlin으로 JPA 엔티티를 만들 때 kotlin-spring, kotlin-jpa 플러그인이 하는 일과 data class 엔티티를 피해야 하는 이유, val/var와 ID nullability 기준을 정리합니다."
 date: 2023-10-16 10:00:00 +0900
 tags: [kotlin, jpa, spring-boot, gradle]
+alt_url: /en/posts/kotlin-jpa-entity-design-allopen-noarg/
 mermaid: true
 ---
 

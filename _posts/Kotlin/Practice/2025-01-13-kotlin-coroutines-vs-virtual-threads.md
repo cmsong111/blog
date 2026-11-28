@@ -3,6 +3,7 @@ title: "Spring Boot에서 Kotlin Coroutines와 Virtual Threads 선택 기준"
 description: "Spring Boot 3.4와 Java 21 환경에서 Kotlin Coroutines와 Virtual Threads의 내부 동작 차이, 블로킹 JDBC·Pinning·MDC 전파 함정, 두 기술을 조합하는 선택 기준을 정리합니다."
 date: 2025-01-13 10:00:00 +0900
 tags: [kotlin, concurrency, spring-boot, async, logging]
+alt_url: /en/posts/kotlin-coroutines-vs-virtual-threads/
 mermaid: true
 ---
 
