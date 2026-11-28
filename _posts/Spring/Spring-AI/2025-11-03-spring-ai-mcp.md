@@ -3,6 +3,7 @@ title: 스프링 AI MCP Server 사용해보기
 description: Spring AI의 Model Context Protocol(MCP) 서버를 STDIO 형식으로 구성해 간단한 예제 서버를 만들어보는 방법을 정리합니다.
 date: 2025-11-03 12:00:00 +0900
 tags: [spring-boot, spring-ai, mcp, ai]
+alt_url: /en/posts/spring-ai-mcp/
 ---
 
 > STDIO와 Streamable HTTP 전송 방식을 모두 다루는 최신 정리는 [Spring Boot 애플리케이션의 MCP Server(STDIO / Streamable HTTP) 구축](/posts/spring-ai-mcp-server-stdio-webmvc/) 글을 참고해 주세요.
