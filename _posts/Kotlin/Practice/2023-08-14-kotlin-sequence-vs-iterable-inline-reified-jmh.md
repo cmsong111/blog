@@ -3,6 +3,7 @@ title: "Kotlin Sequence와 Iterable 성능 차이와 inline 함수 비용 JMH �
 description: "Kotlin 1.9.0과 JDK 17에서 Sequence와 Iterable 파이프라인을 컬렉션 크기·종료 형태별로 JMH와 -prof gc로 측정하고, inline·reified 함수와 일반 람다의 바이트코드 차이를 javap로 비교합니다."
 date: 2023-08-14 10:00:00 +0900
 tags: [kotlin, performance, gradle]
+alt_url: /en/posts/kotlin-sequence-vs-iterable-inline-reified-jmh/
 mermaid: true
 chart: true
 ---

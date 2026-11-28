@@ -3,6 +3,7 @@ title: "readOnly 트랜잭션 기반 Primary와 Replica 데이터소스 라우�
 description: "Spring Boot 4.0과 PostgreSQL 18 복제 환경에서 readOnly 트랜잭션이 Primary로 새는 원인을 재현하고, LazyConnectionDataSourceProxy 적용 결과와 복제 지연에 따른 읽기 불일치를 측정합니다."
 date: 2026-03-02 10:00:00 +0900
 tags: [jpa, spring-boot, postgresql, transaction, database]
+alt_url: /en/posts/readonly-transaction-replica-routing/
 mermaid: true
 ---
 

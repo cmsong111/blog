@@ -3,6 +3,7 @@ title: "Flyway Expand-Contract 패턴으로 무중단 컬럼 이름 변경하기
 description: "PostgreSQL 18과 Flyway 11.14에서 컬럼 이름 변경을 단순 RENAME과 Expand-Contract로 실행해 구버전 오류, ALTER TABLE 락 대기, CREATE INDEX CONCURRENTLY 멈춤을 측정하고 안전한 순서를 정리합니다."
 date: 2026-02-23 10:00:00 +0900
 tags: [database, postgresql, spring-boot, kotlin, architecture]
+alt_url: /en/posts/flyway-expand-contract-zero-downtime-migration/
 mermaid: true
 ---
 

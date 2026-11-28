@@ -3,6 +3,7 @@ title: "Kotlin JDSL 3로 Spring Data JPA 타입 안전 동적 쿼리 작성하�
 description: "QueryDSL의 kapt 코드 생성 없이 Kotlin JDSL 3.x로 검색 조건 기반 동적 쿼리를 작성하는 방법과 JPQL 렌더링 동작 원리, QueryDSL·Criteria API와의 선택 기준을 정리합니다."
 date: 2024-02-05 10:00:00 +0900
 tags: [kotlin, jpa, spring-boot, database]
+alt_url: /en/posts/kotlin-jdsl-type-safe-dynamic-query/
 mermaid: true
 ---
 

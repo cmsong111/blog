@@ -3,6 +3,7 @@ title: "Gradle build-logic 컨벤션 플러그인으로 Kotlin Spring 멀티모�
 description: "subprojects 블록으로 묶었던 Kotlin Spring 멀티모듈을 build-logic 포함 빌드와 프리컴파일드 스크립트 플러그인, 버전 카탈로그로 옮기고 설정 캐시·빌드 캐시에 따른 빌드 시간을 측정했습니다."
 date: 2024-04-15 10:00:00 +0900
 tags: [gradle, kotlin, spring-boot, build-tools, architecture]
+alt_url: /en/posts/gradle-build-logic-convention-plugin-multimodule/
 mermaid: true
 chart: true
 ---

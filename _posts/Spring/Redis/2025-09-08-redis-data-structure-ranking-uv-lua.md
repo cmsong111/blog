@@ -3,6 +3,7 @@ title: "Redis Sorted Set·HyperLogLog·Lua로 랭킹과 UV 집계 구현하기"
 description: "동아리 서비스의 주간 랭킹과 방문자 UV 집계를 Redis Sorted Set·HyperLogLog·Lua 스크립트로 구현하고, Set 대비 메모리, HLL 오차율, 동시 증가 시 유실 건수를 직접 측정한 결과를 정리합니다."
 date: 2025-09-08 10:00:00 +0900
 tags: [redis, spring-boot, kotlin, concurrency, performance]
+alt_url: /en/posts/redis-data-structure-ranking-uv-lua/
 chart: true
 ---
 

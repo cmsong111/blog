@@ -3,6 +3,7 @@ title: "Kotlin Coroutines 구조적 동시성과 CancellationException 처리 �
 description: "catch(e: Exception)과 runCatching이 CancellationException을 삼켜 취소된 코루틴이 계속 도는 현상과 coroutineScope·supervisorScope·withTimeout·GlobalScope 동작을 측정해 정리합니다."
 date: 2025-02-10 10:00:00 +0900
 tags: [kotlin, concurrency, async, spring-boot, troubleshooting]
+alt_url: /en/posts/kotlin-coroutines-structured-concurrency-cancellation/
 mermaid: true
 ---
 

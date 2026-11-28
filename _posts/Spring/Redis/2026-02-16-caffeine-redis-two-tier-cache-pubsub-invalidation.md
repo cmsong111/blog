@@ -3,6 +3,7 @@ title: "Caffeine과 Redis 2단계 캐시와 Pub/Sub 기반 다중 인스턴스 �
 description: "Caffeine L1과 Redis L2를 묶은 2단계 캐시를 두 프로세스로 띄워 L1·L2·DB 조회 지연, Pub/Sub 무효화 전파 시간, 메시지 유실 시 stale 구간을 측정하고 짧은 L1 TTL과 버전 비교로 보완한 결과를 정리합니다."
 date: 2026-02-16 10:00:00 +0900
 tags: [redis, caching, spring-boot, kotlin, architecture]
+alt_url: /en/posts/caffeine-redis-two-tier-cache-pubsub-invalidation/
 mermaid: true
 chart: true
 ---

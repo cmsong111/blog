@@ -3,6 +3,7 @@ title: "JPA 컬렉션 fetch join과 페이징을 함께 쓸 때의 메모리 적
 description: "Hibernate 6.4에서 컬렉션 fetch join과 Pageable을 함께 쓰면 LIMIT 없이 전체 행을 읽어 메모리에서 자르는 현상을 재현하고, ID 선조회와 배치 페치로 바꿨을 때의 쿼리 수·조회 행 수·할당량을 측정합니다."
 date: 2024-03-11 10:00:00 +0900
 tags: [jpa, spring-boot, kotlin, performance, postgresql]
+alt_url: /en/posts/jpa-collection-fetch-join-paging-memory/
 mermaid: true
 chart: true
 ---

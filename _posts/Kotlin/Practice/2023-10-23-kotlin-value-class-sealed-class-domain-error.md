@@ -3,6 +3,7 @@ title: "Kotlin value class와 sealed interface로 도메인 타입과 실패 표
 description: "Kotlin value class의 박싱 규칙과 이름 맹글링, sealed interface 기반 실패 결과 모델링, Result와의 차이, Spring·Jackson 경계에서의 주의점을 예제 코드로 정리합니다."
 date: 2023-10-23 10:00:00 +0900
 tags: [kotlin, ddd, architecture, json]
+alt_url: /en/posts/kotlin-value-class-sealed-class-domain-error/
 mermaid: true
 ---
 
