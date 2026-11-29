@@ -55,9 +55,9 @@ class Page(HTMLParser):
                 self.locale = attrs.get("content", "")
             elif attrs.get("name") == "robots":
                 self.noindex |= "noindex" in attrs.get("content", "").lower()
+            elif attrs.get("name") == "language-switcher":
+                self.switch.append((attrs.get("data-lang"), attrs.get("content")))
         elif tag == "a":
-            if attrs.get("id") == "language-switcher":
-                self.switch.append((attrs.get("hreflang"), attrs.get("href"), self.in_sidebar))
             if "nav-link" in attrs.get("class", "").split():
                 self.nav_links.add(attrs.get("href"))
         elif tag == "script" and "src" in attrs:
@@ -117,8 +117,11 @@ def check_site(root):
             require(other_url == ORIGIN + target and other_page and other_page.lang == other_lang
                     and dict(other_page.alternates) == alternates,
                     f"Missing or non-reciprocal hreflang target: {route} -> {other_url}")
-        require(page.switch == [(other_lang, target, True)] and target in pages,
-                f"Invalid sidebar language switch: {route} -> {target}")
+        switcher_script = "/en/assets/js/language-switcher.js" if english else "/assets/js/language-switcher.js"
+        require(page.switch == [(other_lang, target)] and target in pages,
+                f"Invalid language switch metadata: {route} -> {target}")
+        require(switcher_script in page.scripts,
+                f"Missing language switcher script: {route} -> {switcher_script}")
 
     for prefix in ("", "/en"):
         require({prefix + path for path in CORE_ROUTES[1:]} <= pages[prefix + "/"].nav_links,
@@ -143,7 +146,7 @@ def check_site(root):
     en = root / "en"
     for relative in ("ads.txt", "robots.txt", "assets/images", "plan.html", "AGENTS.html", "tools"):
         require(not (en / relative).exists(), f"Unexpected English artifact: {relative}")
-    for relative in ("assets/css/jekyll-theme-chirpy.css", "assets/js/dist/theme.min.js", "feed.xml"):
+    for relative in ("assets/css/jekyll-theme-chirpy.css", "assets/js/dist/theme.min.js", "assets/js/language-switcher.js", "feed.xml"):
         require((en / relative).is_file(), f"Missing English asset: {relative}")
     search = json.loads((en / "assets/js/data/search.json").read_text(encoding="utf-8"))
     for post in search:

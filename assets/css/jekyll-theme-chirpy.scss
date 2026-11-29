@@ -625,3 +625,20 @@ html[data-mode='dark'] .skip-to-content {
 .table-wrapper > table td .img-link img {
   max-width: none;
 }
+
+/* 사이드바 하단 시스템 설정 그룹(테마 토글 + 언어 전환) 간격을 Chirpy 기본 버튼 간격($sb-btn-gap)과 통일 */
+#sidebar .sidebar-bottom {
+  .btn-group + #language-switcher {
+    margin-left: 0.8rem;
+  }
+
+  #language-switcher:has(+ .icon-border) {
+    margin-right: 0;
+  }
+
+  @media (min-width: 1650px) {
+    .btn-group + #language-switcher {
+      margin-left: 1rem;
+    }
+  }
+}

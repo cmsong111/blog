@@ -19,6 +19,25 @@
   <link rel="alternate" hreflang="x-default" href="{{ korean_url | escape }}">
 {% endif %}
 
+{%- if site.lang == 'en' -%}
+  {%- assign switch_lang = 'ko' -%}
+  {%- assign switch_label = 'Korean' -%}
+  {%- assign switch_home_suffix = ' home' -%}
+{%- else -%}
+  {%- assign switch_lang = 'en' -%}
+  {%- assign switch_label = '영어' -%}
+  {%- assign switch_home_suffix = ' 홈' -%}
+{%- endif -%}
+{%- if alternate_path == empty -%}
+  {%- assign switch_label = switch_label | append: switch_home_suffix -%}
+{%- endif -%}
+<meta
+  name="language-switcher"
+  content="{{ alternate_path | default: site.alternate_language_home | escape }}"
+  data-lang="{{ switch_lang }}"
+  data-label="{{ switch_label | escape }}"
+>
+
 {% if page.noindex %}
   <!-- Prevent thin tag archive and paginated index pages from diluting search indexing -->
   <meta name="robots" content="noindex, follow">
@@ -74,6 +93,9 @@
 
 <!-- Accessibility enhancements (Skip-to-Content link) -->
 <script defer src="{{ '/assets/js/a11y-enhancements.js' | relative_url }}"></script>
+
+<!-- Sidebar language switcher injected beside the theme toggle without overriding Chirpy's sidebar.html -->
+<script defer src="{{ '/assets/js/language-switcher.js' | relative_url }}"></script>
 
 {% if page.mermaid %}
   <!-- Chirpy-native Mermaid card & custom theme enhancer (only loaded on posts with `mermaid: true`) -->
