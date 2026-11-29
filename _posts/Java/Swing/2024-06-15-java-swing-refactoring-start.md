@@ -1,75 +1,78 @@
 ---
-title: Java Swing 음식점 정보 조회 프로젝트 리팩토링 계획
-description: "대학교 Java Swing 음식점 정보 조회 프로젝트의 패키지 구조, Apache HttpClient 보일러플레이트, 전역 상태 문제를 진단하고 리팩토링 계획을 정리합니다."
+title: "대학 과제로 만든 Java Swing 음식점 앱 다시 설계하기"
+description: "대학 과제로 만든 음식점 정보 앱을 다시 열어, 화면별 JFrame과 전역 상태를 공통 창과 화면 상태로 바꾼 과정을 정리합니다. 음식점 목록에서 상세를 열고 돌아오는 흐름을 비교합니다."
 date: 2024-06-15 12:00:00 +0000
-tags: [java, swing, refactoring]
+tags: [java, swing, refactoring, architecture]
 alt_url: /en/posts/java-swing-refactoring-start/
 image:
   path: /assets/images/2024-06-15/java-swing-thumbnail.png
+  alt: Java Swing 음식점 정보 조회 프로젝트
 ---
 
-> 2학년 2학기 Java 수업에서 만든 Swing 음식점 정보 조회 프로그램을 다시 열어 보고, 코드의 문제점과 앞으로 진행할 리팩토링 계획을 정리합니다.
+> 대학 과제로 만든 음식점 정보 앱을 다시 보면서, 목록에서 상세를 열었다가 돌아오는 흐름부터 살폈습니다. 기존 코드에서는 화면을 이동할 때마다 창을 다시 만들었습니다. 리팩토링한 버전에서는 공통 창을 유지하고, 탐색 화면이 자기 검색 상태를 보관합니다.
 
-## 프로젝트 소개
+## 과제로 만들었던 앱
 
-이 프로젝트는 2학년 2학기 Java 수업 과제로 개발한 **Java Swing 기반 음식점 정보 조회 프로그램**입니다.
+2학년 2학기 Java 수업에서 Swing으로 음식점 목록과 상세 화면을 만들었습니다. 당시에는 Spring Boot를 공부하고 있어서 서버도 따로 만들고, Swing 클라이언트에서 HTTP로 호출했습니다. 화면에서 버튼을 누른 뒤 서버 응답이 어디로 돌아오는지 직접 연결해 볼 수 있는 과제였습니다. [수업 프로젝트 클라이언트](https://github.com/cmsong111/Restaurant-information-system/tree/ff4c621b6e7f216b3ef699975270d896296793fc) · [당시 Spring Boot 서버](https://github.com/cmsong111/Restaurant-information-system-server/tree/main)
 
-당시 스프링 부트를 공부하던 중이었기 때문에, 화면만 Swing으로 만들지 않고 별도의 백엔드 서버를 구축해 HTTP로 연동하는 구조를 선택했습니다. 수업 과제로는 다소 욕심을 낸 구성이었지만, 덕분에 클라이언트와 서버를 나눠 설계하는 경험을 처음 해볼 수 있었습니다.
+2024년에 이 글을 처음 썼을 때는 대문자 패키지 이름, 반복되는 HTTP 호출, 일부 화면의 `static` 상태, 분산된 폰트 로딩, 콘솔 출력이 눈에 들어왔습니다. [로깅을 정리한 글](/posts/java-swing-refactoring-logging/)과 [Retrofit을 적용한 글](/posts/java-swing-refactoring-retrofit2/)은 그때 바꾼 부분을 다룹니다. 당시 계획에는 Kotlin 전환도 있었습니다. 이번 글에서 살펴보는 `refactor-v2`의 새 Swing 화면은 Java 17로 작성했습니다. 새 버전은 로컬 H2 카탈로그를 조회하므로, 음식점 목록의 기본 탐색 흐름은 별도 서버에 연결하지 않고 시작할 수 있습니다. [비교 기준인 RSIS 리비전](https://github.com/cmsong111/Restaurant-information-system/tree/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6)
 
-- [음식점 정보 시스템 프로젝트 - 프론트(Swing)](https://github.com/cmsong111/Restaurant-information-system/tree/main)
-- [음식점 정보 시스템 프로젝트 - 백엔드(참고)](https://github.com/cmsong111/Restaurant-information-system-server/tree/main)
+![리팩토링 전 RSIS의 검색 홈](/assets/images/2026-11-30/rsis-legacy-home.png)
+_그림 1. 기존 저장소 README에 남아 있는 검색 홈입니다._
 
-시간이 지나 다시 코드를 열어 보니, 당시에는 동작하는 것만으로 만족했던 부분들이 눈에 많이 걸렸습니다. 그래서 이 프로젝트를 리팩토링 연습 대상으로 삼아 단계적으로 개선해 보기로 했습니다.
+## 상세 화면을 열면 목록의 창이 사라집니다
 
-## 프로젝트 코드 진단
+레거시 `StoreList`는 `JFrame`을 상속합니다. 생성자에서 레이아웃 매니저를 끄고 각 패널의 위치와 크기를 `setBounds()`에 넘깁니다. 목록의 선택이 바뀌면 리스너가 현재 창을 닫고 음식점 ID로 상세 창을 만듭니다. 아래는 이 전환에 필요한 부분을 발췌한 코드입니다. [레거시 목록의 선택 리스너](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/view/store/StoreList.java#L143-L150)
 
-코드를 다시 읽으며 발견한 문제를 다섯 가지로 정리했습니다.
+```java
+int index = list.getSelectedIndex();
+if (index != -1) {
+    StoreHeaderDto store = (StoreHeaderDto) listvalues.getElementAt(index);
+    dispose();
+    new StoreDetail(store.getId());
+}
+```
 
-| 번호 | 문제 | 영향 |
-| :--- | :--- | :--- |
-| 1 | 패키지 구조 부재 | 역할별 코드 위치를 찾기 어려움 |
-| 2 | Apache HttpClient 보일러플레이트 | 요청마다 비슷한 코드가 반복됨 |
-| 3 | 화면 클래스의 `static` 전역 상태 | 데이터 흐름 추적과 테스트가 어려움 |
-| 4 | 리소스 직접 로드 | 폰트 등 리소스 로딩 코드가 흩어짐 |
-| 5 | `System.out` 기반 출력 | 로그 레벨 구분과 파일 기록이 불가능 |
+음식점 ID는 상세를 불러오는 데 충분합니다. 탐색 화면을 되살리는 데는 검색어나 선택한 행, 스크롤 위치가 더 필요합니다. 이 코드는 목록 창을 없애므로 새 목록을 열 때 그런 상태를 전달하는 경로도 따로 만들어야 합니다. 창이 화면마다 달라지면 공통 내비게이션과 크기 정책을 적용할 곳 역시 늘어납니다.
 
-### 1. 패키지 구조가 없습니다
+## 공통 창과 화면별 수명을 분리했습니다
 
-패키지가 `DTO`, `PAGE`, `HTTP` 세 가지로만 나뉘어 있고, 이름도 대문자로 시작합니다. Java 패키지 명명 관례(소문자)에 맞지 않을 뿐 아니라, 화면·통신·모델의 경계가 명확하지 않아 클래스가 늘어날수록 위치를 찾기 어려워집니다.
+새 `MainFrame`에는 사이드바와 본문 영역을 붙였습니다. 화면 전환은 본문에 있는 `CardLayout`에서 일어납니다. 라우터는 화면 타입별로 패널을 한 번 만들고, 같은 타입을 다시 열 때 재사용합니다. 들어갈 때와 떠날 때는 각각 `onEnter()`와 `onLeave()`가 호출됩니다. 공통 창을 구성하고 화면을 등록하는 코드는 [Swing UI 템플릿 글](/posts/java-swing-ui-template/)에서 이어서 살펴봅니다. [라우터의 화면 전환](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/ui/navigation/CardLayoutRouter.java#L106-L125)
 
-### 2. HTTP 통신 코드에 보일러플레이트가 많습니다
+화면을 재사용하면 검색 결과가 들어 있던 목록과 뷰포트도 그대로 둘 수 있습니다. 탐색 화면은 복귀할 때 상태를 다시 구독하고, 결과가 이전과 같으면 기존 목록 모델을 유지합니다. 결과를 표시하던 화면과 진행 중인 작업의 수명은 따로 관리합니다. 예를 들어 상세로 떠날 때 이전 탐색 요청은 취소하고, 중단된 갱신이 있으면 탐색 화면에 돌아온 뒤 다시 시작합니다. [탐색 화면의 수명 관리](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/ui/screens/explore/ExploreScreen.java#L266-L295)
 
-Apache HttpClient로 직접 요청을 만들고, 응답 JSON을 Gson으로 변환하는 코드가 API마다 반복됩니다. 요청 생성, 예외 처리, 역직렬화가 한 메서드 안에 섞여 있어 새로운 API를 추가할 때마다 비슷한 코드를 복사하게 됩니다.
+| 작업 | 레거시 코드 | 리팩토링한 코드 |
+| --- | --- | --- |
+| 음식점 상세 열기 | 현재 창을 닫고 상세 창 생성 | 메인 창을 유지하고 본문 카드 전환 |
+| 탐색으로 돌아가기 | 목록 창과 모델의 상태를 다시 구성할 경로 필요 | 이전 탐색 패널과 목록 모델 재사용 |
+| 지금 보이는 목록 갱신 | 화면 전환과 창 생성이 같은 코드 경로에 있음 | 탐색 컨트롤러가 조건과 진행 상태로 결정 |
 
-### 3. 화면 클래스가 데이터를 static으로 보관합니다
+같은 창 안에서 계속 이어지는 작업에는 카드 전환이 맞았습니다. 독립 문서를 두 개 띄워 나란히 비교하는 도구라면 별도 창을 쓰는 편이 자연스럽습니다. 짧은 확인 작업에는 소유자가 지정된 `JDialog`가 맞습니다. 창 모델은 화면 수보다 사용자가 동시에 봐야 할 작업 단위를 기준으로 정합니다.
 
-`HomePage`, `DetailPage` 클래스가 조회한 데이터를 `static` 필드에 담아 전역으로 공유합니다. 어느 화면에서든 값을 바꿀 수 있기 때문에 데이터가 언제 어디서 변경되는지 추적하기 어렵고, 객체지향적인 설계와도 거리가 멉니다. 안드로이드 등 다른 UI 프레임워크의 상태 관리 방식을 참고해 개선할 계획입니다.
+![공통 사이드바가 있는 RSIS 음식점 탐색 화면](/assets/images/2026-11-30/rsis-explore-light.png)
+_그림 2. 리팩토링한 앱의 탐색 화면입니다. 사이드바 오른쪽에 목록과 선택한 음식점이 함께 표시됩니다._
 
-### 4. 리소스를 직접 로드합니다
+![같은 사이드바를 사용하는 RSIS 음식점 상세 화면](/assets/images/2026-11-30/rsis-detail-menu.png)
+_그림 3. 상세 미리보기입니다. 탐색 화면과 상세 화면을 각각 렌더링해 같은 본문 위치를 비교했습니다._
 
-폰트 같은 리소스를 필요한 곳에서 직접 읽어 오는 코드가 여러 곳에 흩어져 있습니다. 리소스를 한곳에서 관리하는 방법을 찾아 디자인 패턴으로 정리해 보려 합니다.
+## 같은 탐색 흐름을 확인합니다
 
-### 5. 로그를 단순 출력으로 남깁니다
+Java 17이 있는 환경에서 RSIS를 열고 다음 명령을 실행하면 라우터와 탐색 컨트롤러의 동작을 따로 확인할 수 있습니다. 화면은 실행한 앱에서 함께 확인합니다.
 
-디버깅 정보를 `System.out.println`으로 출력하고 있어 로그 레벨을 구분하거나 파일로 남길 수 없습니다. 로깅 라이브러리를 도입하는 것이 가장 먼저 손댈 수 있는 개선점이라고 판단했습니다.
+```shell
+./gradlew test --tests '*CardLayoutRouterTest' --tests '*ExploreControllerTest'
+./gradlew run
+```
 
-## 리팩토링 계획
+1. 탐색 화면에서 지역을 고르고 스크롤합니다. 목록 가운데에 있는 음식점의 이름을 기억합니다.
+2. 음식점 상세를 열고 뒤로 갑니다. 돌아왔을 때 지역, 선택 행, 스크롤 위치를 비교합니다.
+3. 검색 조건을 바꿉니다. 새 검색은 첫 페이지에서 시작하고 결과가 도착하면 목록이 교체되는지 봅니다.
 
-진단 결과를 바탕으로 아래 순서로 리팩토링을 진행할 예정입니다.
+화면만 보고는 복귀 중 같은 조건으로 다시 조회했는지 알기 어렵습니다. 컨트롤러 테스트는 가짜 검색의 호출 기록을 함께 검사합니다. 레이아웃과 포커스는 실제 창에서, 조회와 상태 전이는 결과 순서를 제어할 수 있는 테스트에서 확인합니다. [탐색 컨트롤러 테스트](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/test/java/org/example/rsis/ui/screens/explore/ExploreControllerTest.java#L78-L114)
 
-1. **프로젝트 아키텍처 재설계**: 역할 기준으로 패키지를 다시 나누고 소문자 명명 규칙을 적용합니다.
-2. **MVC 패턴 적용**: 화면(View)과 데이터·로직을 분리해 `static` 전역 상태를 제거합니다.
-3. **Java에서 Kotlin으로 전환**: Kotlin으로 옮기면서 Lombok 의존성도 제거합니다.
-4. **Retrofit2 도입**: 인터페이스 선언만으로 HTTP API를 정의해 통신 보일러플레이트를 줄입니다.
-5. **비동기 처리 적용**: 네트워크 요청이 UI 스레드를 막지 않도록 리액티브 방식이나 Coroutine을 검토합니다.
+## 다음 Swing 화면을 추가할 때 보는 기준
 
-여기에 더해, 진단 5번의 로깅 문제는 비교적 작은 변경으로 해결할 수 있어 첫 작업으로 먼저 진행합니다. 실제 적용 과정은 [Java Swing 프로젝트에 SLF4J와 Logback 도입하기](/posts/java-swing-refactoring-logging/)와 [Swing에 Retrofit2 적용하기](/posts/java-swing-refactoring-retrofit2/)에 정리했습니다.
-
-## 정리
-
-수업 과제로 만든 코드를 다시 보는 일은 조금 부끄럽지만, 무엇이 왜 문제인지 직접 설명해 보는 좋은 연습이 됩니다. 리팩토링을 진행하면서 아래 항목을 기준으로 점검하려고 합니다.
-
-- [ ] 패키지가 역할 기준으로 나뉘고 명명 관례를 지키는가?
-- [ ] 화면 클래스에서 `static` 전역 상태가 제거되었는가?
-- [ ] 새로운 API를 추가할 때 반복 코드 없이 선언만으로 끝나는가?
-- [ ] 로그 레벨을 구분해 콘솔과 파일에 남길 수 있는가?
+- 등록한 화면이 공통 창의 본문에 들어가는지 확인합니다.
+- 검색처럼 사용자가 다시 이어갈 상태의 소유자를 정합니다.
+- 화면을 떠날 때 구독과 조회를 정리하고, 돌아올 때 필요한 작업만 시작합니다.
+- 목록을 지나 상세를 열고 돌아오는 동작을 같은 검색 조건으로 확인합니다.
