@@ -152,18 +152,18 @@
     var isDesktop = window.matchMedia('(min-width: 768px)').matches;
 
     // 1. 본문 중간 광고: h2 섹션 경계에 자동 삽입
-    //    - 데스크톱(>= 768px): 인아티클 광고 (in-article / fluid)
-    //    - 모바일(< 768px): 좌우로 길고 상하로 짧은 공식 슬림 배너(320x100) 고정
+    //    - 데스크톱/모바일 공통: 인아티클 광고 (in-article / fluid)
+    //    - h2 2개 이상이면 2번째 h2 직전, 7개 이상인 긴 글은 68% 지점에 1개 추가(최대 2개)
     var headings = Array.prototype.slice.call(
       content.querySelectorAll(':scope > h2')
     );
     var insertIndices = [];
 
-    if (headings.length >= 4) {
-      insertIndices.push(Math.floor(headings.length * 0.45));
+    if (headings.length >= 2) {
+      insertIndices.push(1);
     }
-    if (headings.length >= 8) {
-      var secondIdx = Math.floor(headings.length * 0.78);
+    if (headings.length >= 7) {
+      var secondIdx = Math.floor(headings.length * 0.68);
       if (secondIdx > insertIndices[0] + 1) {
         insertIndices.push(secondIdx);
       }
@@ -174,28 +174,24 @@
       if (!targetH2 || !targetH2.parentNode) {
         return;
       }
-      var inArticleAd = isDesktop
-        ? createAdContainer('ad-slot-in-article', SLOTS.inArticle, {
-            layout: 'in-article',
-            format: 'fluid',
-            textAlign: 'center'
-          })
-        : createAdContainer(
-            'ad-slot-in-article ad-slot-in-article-mobile',
-            SLOTS.postBottom,
-            {
-              display: 'inline-block',
-              width: '320px',
-              height: '100px'
-            }
-          );
+      var inArticleAd = createAdContainer(
+        isDesktop
+          ? 'ad-slot-in-article'
+          : 'ad-slot-in-article ad-slot-in-article-mobile',
+        SLOTS.inArticle,
+        {
+          layout: 'in-article',
+          format: 'fluid',
+          textAlign: 'center'
+        }
+      );
       targetH2.parentNode.insertBefore(inArticleAd, targetH2);
       pushAd();
     });
 
-    // 2. 포스트 본문 하단(카테고리/태그·댓글 직전) 수평형 광고
+    // 2. 포스트 본문 하단(카테고리/태그·댓글 직전) 광고
     //    - 데스크톱(>= 768px): 본문 폭 내 수평형 (full-width-responsive 비활성화)
-    //    - 모바일(< 768px): 애드센스 공식 슬림 가로 배너(320x100) 고정
+    //    - 모바일(< 768px): 중형 직사각형(300x250) 고정
     if (!document.querySelector('.ad-slot-post-bottom')) {
       var bottomOptions = isDesktop
         ? {
@@ -204,8 +200,8 @@
           }
         : {
             display: 'inline-block',
-            width: '320px',
-            height: '100px'
+            width: '300px',
+            height: '250px'
           };
 
       var bottomAd = createAdContainer(

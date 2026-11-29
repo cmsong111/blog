@@ -149,13 +149,7 @@ html[data-mode='dark'] .skip-to-content {
   text-align: center;
 }
 
-.ad-slot-in-article-mobile .ad-slot-label {
-  max-width: 320px;
-  margin-left: auto;
-  margin-right: auto;
-}
-
-/* 포스트 본문 하단 수평형 광고 */
+/* 포스트 본문 하단 광고 (데스크톱 수평형 / 모바일 300x250) */
 .ad-slot-post-bottom {
   margin: 2.25rem 0 1.25rem;
   padding-top: 0.75rem;
@@ -168,7 +162,7 @@ html[data-mode='dark'] .skip-to-content {
 }
 
 .ad-slot-post-bottom-mobile .ad-slot-label {
-  max-width: 320px;
+  max-width: 300px;
   margin-left: auto;
   margin-right: auto;
 }
