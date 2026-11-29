@@ -6,7 +6,6 @@ ko:
   switch_language_home: 영어 홈
   category_toggle: ':CATEGORY 하위 카테고리 펼치기 또는 접기'
   date_tooltip: '%Y/%m/%d %H:%M %Z'
-  pageviews_unavailable: 조회수를 불러올 수 없습니다.
   not_found_title: 페이지를 찾을 수 없습니다
   not_found_home: 한국어 홈으로 이동
 en:
@@ -17,6 +16,5 @@ en:
   switch_language_home: Korean home
   category_toggle: 'Show or hide subcategories for :CATEGORY'
   date_tooltip: '%a, %b %e, %Y, %l:%M %p %Z'
-  pageviews_unavailable: The view count is unavailable.
   not_found_title: Page not found
   not_found_home: Go to the English home page
