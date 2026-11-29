@@ -3,6 +3,7 @@ title: "선점·비선점·오프라인 잠금을 활용한 애그리거트 트�
 description: "도메인 주도 개발 시작하기 8장을 바탕으로 동시 수정 충돌을 막기 위한 JPA 선점 잠금과 교착 상태 대응, Version 기반 비선점 잠금, 오프라인 선점 잠금 LockManager 구현을 정리합니다."
 date: 2024-09-21 12:00:00 +0900
 tags: [ddd, jpa, kotlin, transaction, concurrency]
+alt_url: /en/posts/ddd-aggregate-transaction-locking-strategies/
 mermaid: true
 image:
   path: /assets/images/2024-09-01/ddd-book.png

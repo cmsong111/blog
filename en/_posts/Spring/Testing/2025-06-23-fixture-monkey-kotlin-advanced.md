@@ -7,7 +7,7 @@ alt_url: /posts/fixture-monkey-kotlin-advanced/
 mermaid: true
 ---
 
-> In my earlier post on [generating dummy data with Fixture Monkey (Korean)](/posts/fixture-monkey/), I covered generating random objects that respect Bean Validation annotations. This post tackles the next hurdle: enforcing cross-field domain rules with Fixture Monkey's Kotlin builder API and combining it with Jqwik so property-based shrinking still works.
+> In my earlier post on [generating dummy data with Fixture Monkey](/en/posts/fixture-monkey/), I covered generating random objects that respect Bean Validation annotations. This post tackles the next hurdle: enforcing cross-field domain rules with Fixture Monkey's Kotlin builder API and combining it with Jqwik so property-based shrinking still works.
 
 > Tested with Fixture Monkey 1.1.12, Jqwik 1.9.3, Kotlin 2.1.21, Spring Boot 3.5.0, and JUnit 5.13.1.
 {: .prompt-info }

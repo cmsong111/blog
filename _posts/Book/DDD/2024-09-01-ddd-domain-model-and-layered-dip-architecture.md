@@ -3,6 +3,7 @@ title: "도메인 모델링 기초와 4계층 DIP 아키텍처의 Kotlin 설계"
 description: "도메인 주도 개발 시작하기 1~2장을 바탕으로 엔티티와 밸류 타입 구분, 불변 객체 설계, 유비쿼터스 언어, 4계층 아키텍처와 DIP 적용을 Kotlin 코드로 정리합니다."
 date: 2024-09-01 12:00:00 +0900
 tags: [ddd, architecture, kotlin, spring]
+alt_url: /en/posts/ddd-domain-model-and-layered-dip-architecture/
 mermaid: true
 image:
   path: /assets/images/2024-09-01/ddd-book.png

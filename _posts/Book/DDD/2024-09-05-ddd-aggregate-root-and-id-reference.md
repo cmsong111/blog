@@ -3,6 +3,7 @@ title: "DDD 애그리거트 경계 설계와 ID 기반 간접 참조 전략"
 description: "도메인 주도 개발 시작하기 3장을 바탕으로 애그리거트 루트 중심의 일관성 유지, 트랜잭션 범위 제한, 객체 직접 참조 대신 ID 참조를 선택하는 이유를 Kotlin으로 정리합니다."
 date: 2024-09-05 12:00:00 +0900
 tags: [ddd, architecture, kotlin, jpa, transaction]
+alt_url: /en/posts/ddd-aggregate-root-and-id-reference/
 mermaid: true
 image:
   path: /assets/images/2024-09-01/ddd-book.png

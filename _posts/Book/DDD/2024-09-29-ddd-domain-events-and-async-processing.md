@@ -3,6 +3,7 @@ title: "도메인 이벤트 기반 시스템 결합도 해소와 비동기 이�
 description: "도메인 주도 개발 시작하기 10장을 바탕으로 도메인 이벤트로 시스템 간 강결합을 낮추는 구조, ApplicationEventPublisher 동기 처리 한계, 메시징과 이벤트 저장소 기반 비동기 처리를 정리합니다."
 date: 2024-09-29 12:00:00 +0900
 tags: [ddd, architecture, spring-boot, async, transaction]
+alt_url: /en/posts/ddd-domain-events-and-async-processing/
 mermaid: true
 image:
   path: /assets/images/2024-09-01/ddd-book.png

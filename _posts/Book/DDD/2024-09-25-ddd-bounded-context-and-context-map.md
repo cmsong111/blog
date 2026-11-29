@@ -3,6 +3,7 @@ title: "바운디드 컨텍스트 경계 설정과 컨텍스트 맵 기반 시�
 description: "도메인 주도 개발 시작하기 9장을 바탕으로 하위 도메인별 바운디드 컨텍스트 분리 기준, REST와 메시징 기반 컨텍스트 통합, ACL과 OHS 등 컨텍스트 맵 관계 패턴을 정리합니다."
 date: 2024-09-25 12:00:00 +0900
 tags: [ddd, architecture, spring-boot, rest-api]
+alt_url: /en/posts/ddd-bounded-context-and-context-map/
 mermaid: true
 image:
   path: /assets/images/2024-09-01/ddd-book.png

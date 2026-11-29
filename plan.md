@@ -26,7 +26,7 @@ Jekyll과 Chirpy Gem으로 한국어와 영어 사이트를 각각 빌드하고,
 
 ### 번역 발행 백로그
 
-미번역 81편은 별도 발행 작업으로 관리합니다. 영문 글에서 이미 참조하는 도메인 이벤트, Fixture Monkey, Redis SETNX 글을 먼저 번역하고, 각 번역을 발행할 때 양쪽 `alt_url`과 참조 링크를 갱신합니다.
+도메인 이벤트 글의 영문판을 먼저 추가한 뒤 남은 80편을 DDD 7편, Dev 8편, Java 23편, Wanted Challenge 11편, Vite 31편으로 나누어 번역했습니다. 한국어와 영어 각 221편을 양방향 `alt_url`로 연결했습니다. 기존 영문 Outbox, jqwik, Fixture Monkey, Redis 글의 참조 링크도 대응 영문판으로 갱신했습니다.
 
 ## 1. 빌드와 배포 구조
 

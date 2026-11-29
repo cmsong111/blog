@@ -3,6 +3,7 @@ title: "DDD 응용 서비스와 도메인 서비스의 책임 경계 및 검증 
 description: "도메인 주도 개발 시작하기 6~7장을 바탕으로 표현 영역과 응용 서비스의 역할, 값 검증과 권한 검사 분담, 여러 애그리거트가 얽힌 로직을 도메인 서비스로 분리하는 기준을 정리합니다."
 date: 2024-09-17 12:00:00 +0900
 tags: [ddd, architecture, spring-boot, kotlin, spring-security]
+alt_url: /en/posts/ddd-application-service-vs-domain-service/
 mermaid: true
 image:
   path: /assets/images/2024-09-01/ddd-book.png

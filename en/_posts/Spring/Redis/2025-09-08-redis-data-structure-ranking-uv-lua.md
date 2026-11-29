@@ -16,7 +16,7 @@ chart: true
 
 On our club's algorithm study site, members earn points for each solved problem, and the home page displays the weekly top 10 alongside today's unique visitor count. Originally, both came straight from PostgreSQL via `ORDER BY score DESC LIMIT 10` and `COUNT(DISTINCT user_id)`. Because every visitor hits the home page, those aggregation queries ran on every request while the visit log table kept growing.
 
-I had already used Redis for [deduplicating view counts with Redis SETNX (Korean)](/posts/Wanted-be-challenge-view-count-redis/), so Redis was the natural next step. This time, the real decision was picking the right data structure for each workload: Sorted Set for rankings, HyperLogLog for unique visitors, and Lua scripts whenever multiple commands must execute atomically.
+I had already used Redis for [deduplicating view counts with Redis SETNX](/en/posts/wanted-be-challenge-view-count-redis/), so Redis was the natural next step. This time, the real decision was picking the right data structure for each workload: Sorted Set for rankings, HyperLogLog for unique visitors, and Lua scripts whenever multiple commands must execute atomically.
 
 ## How each data structure works
 

@@ -3,6 +3,7 @@ title: 서비스별 JWT Payload 구조 비교와 토큰 설계 기준
 description: JWT의 등록·공개·비공개 클레임 분류와 실제 서비스별 JWT Payload 구조를 비교 정리합니다.
 date: 2025-05-08 12:00:00 +0900
 tags: [jwt, security, oauth2]
+alt_url: /en/posts/jwt-payload-compare/
 image:
   path: /assets/images/2025-05-07/jwt-thumbnail.png
 ---

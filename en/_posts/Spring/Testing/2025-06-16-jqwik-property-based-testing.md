@@ -29,7 +29,7 @@ Property-based testing isn't a fit everywhere. Running a test 1,000 times agains
 
 ## Project setup
 
-Jqwik runs as an independent test engine on top of the JUnit Platform. If you've used Fixture Monkey before—which I wrote about in [generating dummy data with Fixture Monkey (Korean)](/posts/fixture-monkey/)—many of Jqwik's `Arbitrary` concepts will feel familiar because Fixture Monkey builds on Jqwik under the hood.
+Jqwik runs as an independent test engine on top of the JUnit Platform. If you've used Fixture Monkey before—which I wrote about in [generating dummy data with Fixture Monkey](/en/posts/fixture-monkey/)—many of Jqwik's `Arbitrary` concepts will feel familiar because Fixture Monkey builds on Jqwik under the hood.
 
 The `jqwik-kotlin` module adds Kotlin-friendly generator extensions and nullable type support. Because Jqwik 1.9.3 is built against JUnit Platform 1.13.1, I bumped Spring Boot 3.5.0's managed JUnit Jupiter version from 5.12.2 to 5.13.1 so both engines share the exact same platform version.
 

@@ -3,6 +3,7 @@ title: "Spring Data JPA 조회 모델 구현과 CQRS 분리 전략"
 description: "도메인 주도 개발 시작하기 5장과 11장을 바탕으로 단일 도메인 모델의 조회 한계를 분석하고 Specification, 동적 인스턴스, Subselect, CQRS 분리 전략을 Kotlin 코드로 정리합니다."
 date: 2024-09-13 12:00:00 +0900
 tags: [ddd, architecture, spring-boot, jpa, performance]
+alt_url: /en/posts/ddd-jpa-query-specification-and-cqrs/
 mermaid: true
 image:
   path: /assets/images/2024-09-01/ddd-book.png

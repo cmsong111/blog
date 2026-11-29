@@ -3,6 +3,7 @@ title: "Spring Data JPA로 구현하는 DDD 리포지터리와 도메인 모델 
 description: "도메인 주도 개발 시작하기 4장을 바탕으로 Kotlin과 Spring Data JPA에서 엔티티, Embeddable 밸류, 컬렉션, AttributeConverter, 로딩 전략과 영속성 전파를 구현하는 방법을 정리합니다."
 date: 2024-09-09 12:00:00 +0900
 tags: [ddd, spring-boot, kotlin, jpa, database]
+alt_url: /en/posts/ddd-spring-data-jpa-repository-mapping/
 mermaid: true
 image:
   path: /assets/images/2024-09-01/ddd-book.png

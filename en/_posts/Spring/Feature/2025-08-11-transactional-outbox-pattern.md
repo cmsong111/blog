@@ -14,7 +14,7 @@ mermaid: true
 
 ## Background
 
-When a member confirms a club event registration, our service sends an HTTP event to a separate notification server, which then dispatches Discord and email alerts. Initially I triggered that HTTP call inside `@TransactionalEventListener(phase = AFTER_COMMIT)`, following the event pattern I wrote about in [domain events and async processing (Korean)](/posts/ddd-domain-events-and-async-processing/).
+When a member confirms a club event registration, our service sends an HTTP event to a separate notification server, which then dispatches Discord and email alerts. Initially I triggered that HTTP call inside `@TransactionalEventListener(phase = AFTER_COMMIT)`, following the event pattern I wrote about in [domain events and async processing](/en/posts/ddd-domain-events-and-async-processing/).
 
 In production, two failure modes kept biting us. First, if a deployment restarted the app right after the database commit finished, the in-memory `AFTER_COMMIT` listener never ran and the user never received a confirmation. Second, when the notification server processed a request slowly and timed out on our side, a retry fired and delivered the same notification twice.
 

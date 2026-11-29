@@ -3,6 +3,7 @@ title: "Spring AI ChatClient와 마크다운 프롬프트 외부화로 구현한
 description: "Spring AI ChatClient와 Google GenAI(Gemini)를 연동해 벤더 종속 없는 말투 분석·변환 기능을 설계하고, TransactionTemplate으로 LLM 호출을 DB 트랜잭션 밖으로 분리한 구조를 정리합니다."
 date: 2024-08-10 12:00:00 +0900
 tags: [spring-boot, spring-ai, gemini, kotlin, prompt-engineering]
+alt_url: /en/posts/wanted-be-challenge-spring-ai-writing-tone/
 mermaid: true
 image:
   path: /assets/images/2024-08-01/wanted-challenge-banner.jpg
