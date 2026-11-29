@@ -1,29 +1,29 @@
 ---
-title: "Read Windows and macOS theme preferences from Swing"
-description: "Read Windows and macOS theme preferences at Swing startup, handle a failed lookup, and let a JVM flag override the system setting."
+title: "Follow the Windows or macOS theme in a Swing app"
+description: "Read the Windows or macOS theme at startup, fall back to the light palette if the lookup fails, and override the theme with a JVM launch option."
 date: 2026-11-30 00:00:04 +0900
 tags: [java, swing, configuration]
 alt_url: /posts/java-swing-os-theme-detection/
 ---
 
-> My Swing restaurant app reads the Windows or macOS appearance preference before it creates the first window. A JVM flag can force either palette, and a failed system lookup leaves the app with a usable light theme.
+> My Swing restaurant app reads the Windows or macOS appearance setting before opening its first window in `SYSTEM` mode. A JVM option can pin either palette, and a failed lookup falls back to light.
 
 The examples come from the Java 17 version of the Restaurant Information System (RSIS).
 
 ## Keep the requested mode and the palette separate
 
-Once I had [two Swing palettes](/en/posts/java-swing-figma-light-dark-theme/), I needed a way to choose one before the first panel was built. The application has two different decisions to represent. A launch setting says whether the app should use light, use dark, or ask the system. The UI itself needs one concrete palette.
+Once I had [two Swing palettes](/en/posts/java-swing-figma-light-dark-theme/), I had to decide which one to load for the first window. At launch, I can pick light or dark, or ask the app to follow the desktop. By the time Swing creates a panel, that choice has to resolve to a palette the panel can paint with.
 
-I use `ThemeMode` for the launch setting and `ResolvedTheme` for the result. That keeps platform checks in the startup code. A panel can receive a fully configured `AppTheme` even when the platform preference was missing. It also makes a run with an explicit theme independent of the machine's desktop settings.
+`ThemeMode` stores the launch preference, and `ResolvedTheme` holds the palette choice. With the lookup in startup code, each panel receives an `AppTheme` that already has the colors it needs. Pinning `LIGHT` or `DARK` also lets me rerun the app on another machine with the same palette.
 
 | JVM option | System lookup | Palette at launch |
 | --- | --- | --- |
 | `-Drsis.theme=LIGHT` | Skipped | Light |
 | `-Drsis.theme=DARK` | Skipped | Dark |
 | `-Drsis.theme=SYSTEM` or omitted | Once at startup | Detected appearance |
-| System mode with a failed or unavailable lookup | Fallback | Light |
+| System mode with a failed or unavailable lookup | Failed or unsupported | Light |
 
-The current implementation accepts a JVM system property. It normalizes case and whitespace, and an unrecognized option resolves to `SYSTEM`. Use an explicit value for screenshots that should be reproducible on different machines. Use system mode to check what a typical launch will look like on a configured desktop. [RSIS theme mode](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/domain/settings/ThemeMode.java#L4-L29)
+RSIS reads `rsis.theme` as a JVM system property. The parser trims the value and converts it to uppercase, so `dark` works too. An empty or unrecognized value selects `SYSTEM`. I pin the theme for screenshots and use `SYSTEM` when I want to see what happens on a particular desktop. [RSIS theme mode](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/domain/settings/ThemeMode.java#L4-L29)
 
 ## Read the current Windows user's app preference
 
@@ -33,25 +33,25 @@ On Windows, RSIS asks the registry for `AppsUseLightTheme` under the current use
 reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" /v AppsUseLightTheme
 ```
 
-The output can include the full registry path, blank lines, and an indented value line. The parser searches for the value name and reads the last whitespace-separated field on that line. For example, `AppsUseLightTheme    REG_DWORD    0x0` resolves to dark. An ending of `0x1` resolves to light. If the command returns text without the value name, the parser returns light.
+The output can include the full registry path, blank lines, and an indented value line. The parser finds the line with `AppsUseLightTheme` and reads its last field. In `AppsUseLightTheme    REG_DWORD    0x0`, the `0x0` means dark. A `0x1` means light. The parser also returns light when it can't find the value name.
 
-The implementation puts this interpretation in a plain Java method. Its JUnit test feeds the method strings for the dark value, the light value, and missing data. This makes the parsing test independent of the host OS and its current settings. Reading the registry on an actual Windows desktop is a separate check you can do when testing startup. [RSIS detector and Windows parser](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/infrastructure/system/WindowsMacOsThemeDetector.java#L24-L55)
+JUnit tests the parser by passing it strings for dark, light, and a missing value. One fixture includes the registry path and blank lines. Another ends in Windows-style `CRLF`. You can run those cases on any development machine. On Windows, you can also compare the live `reg query` output with what the app logs at startup. [RSIS detector and Windows parser](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/infrastructure/system/WindowsMacOsThemeDetector.java#L24-L55)
 
 ## Use the global appearance preference on macOS
 
-The equivalent probe in RSIS is a read through the `defaults` command. The `-g` flag selects the global preferences domain. This is a per-user lookup that the app runs under the same account as the UI. [Apple's preferences domain documentation](https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/UserDefaults/AboutPreferenceDomains/AboutPreferenceDomains.html)
+On macOS, RSIS runs `defaults read -g` under the logged-in account. The `-g` flag reads the user's global preferences, which apps can share. [Apple's preferences domain documentation](https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/UserDefaults/AboutPreferenceDomains/AboutPreferenceDomains.html)
 
 ```bash
 defaults read -g AppleInterfaceStyle
 ```
 
-RSIS trims the output and compares it with `Dark`, ignoring case. A match selects dark. Other output, including a missing key, produces light. Keeping the lookup behind an OS-specific implementation gives the rest of the app a simple result. It also gives the application a place to add another platform probe if one becomes necessary.
+RSIS trims the output and compares it with `Dark`, ignoring case. A match selects dark. Other output, including an error message for a missing key, selects light. Both platforms return `ResolvedTheme`, so the Windows and macOS output formats stay in the detector. Another desktop implementation would need to read its own appearance setting and return the same type.
 
-This approach suits applications that need an initial palette. A desktop application that must update appearance while it is open needs a way to observe changes and reapply its theme to live components. RSIS chooses the palette once during startup, so you can relaunch it after changing the desktop setting.
+RSIS chooses the palette once at startup, so relaunch it after changing the desktop setting. To switch themes while an app is open, you'd also need to listen for preference changes and update the components already on screen.
 
 ## Resolve the palette before entering the EDT
 
-The launch code reads the JVM setting first. That determines whether the external process needs to run at all. The relevant startup excerpt uses the typography that RSIS loads from its bundled fonts.
+Startup reads the JVM property first and runs the detector only for `SYSTEM`. It then builds the `AppTheme` with the palette and typography RSIS loaded from its bundled fonts.
 
 ```java
 ThemeMode mode = ThemeMode.parse(System.getProperty("rsis.theme"));
@@ -61,17 +61,17 @@ ResolvedTheme resolved = mode.resolve(mode == ThemeMode.SYSTEM
 AppTheme theme = AppTheme.of(resolved, typography);
 ```
 
-A system lookup runs through `ProcessBuilder` with a three-second wait limit. A timeout or I/O failure leads to the light fallback. The detector restores the thread's interrupt flag if the wait was interrupted. This work happens on the startup thread. Once the palette is ready, RSIS schedules Swing initialization with `SwingUtilities.invokeLater` and installs the theme defaults before creating its screens. [RSIS startup sequence](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/RsisApplication.java#L120-L147)
+The startup thread launches the OS command with `ProcessBuilder` and waits up to three seconds for it to exit. A timeout or I/O failure selects light. If something interrupts the wait, the detector restores the thread's interrupt flag. Once the palette is ready, RSIS calls `SwingUtilities.invokeLater`. On the event dispatch thread, it installs the theme defaults and builds the screens. [RSIS startup sequence](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/RsisApplication.java#L120-L147)
 
 ![RSIS starts in light mode with SYSTEM on the Linux verification runner](/assets/images/2026-11-30/rsis-start-system-linux.png)
-_Figure 1. On the Linux runner, SYSTEM resolves to the light fallback._
+_Figure 1. On the Linux runner, `SYSTEM` opens the app in the default light theme._
 
 ![RSIS starts in dark mode with an explicit DARK override](/assets/images/2026-11-30/rsis-start-explicit-dark.png)
-_Figure 2. The same runner starts with the dark palette when DARK is set explicitly._
+_Figure 2. The same app starts in dark mode on Linux with an explicit `DARK` setting._
 
 ## Verify the lookup and the override
 
-Set the desktop to dark and try the two launch modes using a checkout of RSIS. Close the first window before launching the second instance. The startup log records both the requested mode and the applied palette. With a working system probe, the first run should open in dark and the second in light. Open the same view in each run so the palette change is easy to compare.
+On Windows or macOS, set the desktop to dark and run each Java command from an RSIS checkout. Close the app between runs. With a working system lookup, `SYSTEM` should open in dark and `LIGHT` should open in light. Compare the same view in both runs. The startup log records the requested mode and the palette that was applied.
 
 ```bash
 ./gradlew shadowJar
@@ -80,7 +80,7 @@ java -Drsis.theme=LIGHT -jar build/libs/restaurant-information-system-2.0.0-SNAP
 ./gradlew test --tests 'org.example.rsis.infrastructure.system.WindowsMacOsThemeDetectorTest'
 ```
 
-In Windows PowerShell, use `.\gradlew.bat` for the Gradle commands and quote JVM options such as `"-Drsis.theme=SYSTEM"`. The parser test lets you check representative Windows outputs from any development machine. The two launches check how the chosen palette reaches the first window.
+In Windows PowerShell, use `.\gradlew.bat` for Gradle and quote JVM options like `"-Drsis.theme=SYSTEM"`. Run the parser test on any development machine to check the Windows output cases without changing the desktop theme.
 
 - [ ] Launch in `SYSTEM` on a dark desktop and check the resolved palette.
 - [ ] Force `LIGHT` on the same desktop and compare the same view.

@@ -1,34 +1,34 @@
 ---
 title: "Swing 화면을 캡처해 GitHub에서 라이트·다크로 보여주기"
-description: "Swing 패널을 헤드리스에서 PNG로 렌더링하고, GitHub Markdown의 picture 요소로 같은 화면의 라이트·다크 스크린샷을 전환합니다."
+description: "Swing 창을 띄우지 않고 같은 화면의 라이트·다크 PNG를 만듭니다. GitHub Markdown에서 테마에 맞는 이미지를 표시하는 방법도 정리합니다."
 date: 2026-11-30 00:00:05 +0900
 tags: [java, swing, github, documentation]
 alt_url: /en/posts/java-swing-github-theme-screenshots/
 ---
 
-> 같은 Swing 화면을 라이트와 다크 PNG로 만들어 두면 GitHub에서 읽는 사람의 테마에 맞춰 한 장을 표시할 수 있습니다. RSIS의 화면 갤러리부터 Markdown의 `<picture>`까지 연결합니다.
+> RSIS 탐색 화면을 창 없이 라이트·다크 PNG 두 장으로 만들었습니다. GitHub Markdown에 `<picture>`로 두 파일을 지정하면 독자의 테마에 맞는 이미지가 표시됩니다.
 
 ## 같은 데이터로 라이트·다크 화면 준비하기
 
-두 테마를 비교하려면 비교하는 화면의 조건부터 맞춰야 합니다. 목록의 검색어와 필터, 선택한 음식점, 창 크기가 바뀌면 색 변화와 상태 변화를 한눈에 분리하기 어렵습니다. 저는 RSIS의 탐색 갤러리에서 같은 시드 데이터를 담은 임시 DB와 같은 화면 상태를 사용하고, 팔레트만 바꿉니다. 두 기본 탐색 화면의 크기는 모두 `1440×920`입니다. 환경의 운영체제 테마와 무관하게 각각의 팔레트를 지정합니다.
+음식점 선택이나 창 크기가 달라지면 목록의 강조색과 필터 배치까지 달라질 수 있습니다. RSIS의 탐색 갤러리는 같은 시드 데이터를 담은 임시 DB와 같은 화면 상태를 사용합니다. 기본 탐색 화면은 둘 다 1,440 × 920픽셀로 그리고, 실행 환경의 테마와 관계없이 팔레트를 한 장씩 직접 지정합니다.
 
 ```bash
 ./gradlew exploreGallery componentGallery
 ```
 
-탐색 화면은 `build/screen-gallery/explore-light.png`, `build/screen-gallery/explore-dark.png`에 생성됩니다. 버튼이나 필터처럼 공통 컴포넌트를 설명할 때는 `build/component-gallery/light.png`와 `dark.png`를 사용합니다. 작업을 처음 정의할 때 팔레트에 넣은 색과 스냅샷을 비교하는 방법은 [Swing 테마 구현](/posts/java-swing-figma-light-dark-theme/)에 정리했습니다. [갤러리 작업과 출력 경로](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/build.gradle#L95-L113) · [탐색 갤러리 입력 데이터](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/test/java/org/example/rsis/dev/ExploreScreenGallery.java#L67-L95)
+`exploreGallery`는 `build/screen-gallery/`에 `explore-light.png`와 `explore-dark.png`를 저장합니다. 버튼과 필터를 따로 보여줄 때는 `componentGallery`가 `build/component-gallery/`에 만든 `light.png`와 `dark.png`를 사용합니다. 두 팔레트에 어떤 색을 넣었는지는 [Swing 테마 구현](/posts/java-swing-figma-light-dark-theme/)에 정리했습니다. [갤러리 작업과 출력 경로](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/build.gradle#L95-L113) · [탐색 갤러리 입력 데이터](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/test/java/org/example/rsis/dev/ExploreScreenGallery.java#L67-L95)
 
-![GitHub Markdown에 사용할 라이트 탐색 화면](/assets/images/2026-11-30/rsis-explore-light.png)
-_그림 1. 갤러리가 생성한 1440×920 라이트 이미지입니다._
+![라이트 테마가 적용된 RSIS 음식점 탐색 화면](/assets/images/2026-11-30/rsis-explore-light.png)
+_그림 1. 탐색 갤러리에서 1,440 × 920픽셀로 그린 라이트 화면입니다._
 
-![GitHub Markdown 다크 조건에 사용할 탐색 화면](/assets/images/2026-11-30/rsis-explore-dark.png)
-_그림 2. 같은 장면의 다크 이미지입니다. 두 파일을 아래 Markdown 예제에 사용할 수 있습니다._
+![다크 테마에서 같은 결과와 선택 항목을 표시한 RSIS 음식점 탐색 화면](/assets/images/2026-11-30/rsis-explore-dark.png)
+_그림 2. 검색 결과와 선택 항목을 그대로 두고 다크 팔레트로 그렸습니다._
 
 ## 창을 만들지 않고 JPanel을 PNG로 그리기
 
-갤러리의 루트는 `JFrame` 대신 `JPanel`입니다. 크기를 준 뒤 컨테이너 트리를 순회하며 `doLayout()`을 호출합니다. 네이티브 창이 없어도 레이아웃 매니저가 자식의 위치와 크기를 계산할 수 있도록 만드는 과정입니다. 화면 트리를 준비하고 그리는 작업은 Swing의 이벤트 디스패치 스레드에서 실행합니다. 마지막으로 `printAll()`에 이미지의 그래픽 객체를 전달하면 컴포넌트와 자식의 그리기 결과가 픽셀로 남습니다. RSIS의 탐색 갤러리는 줄바꿈과 분할 영역의 폭이 결정된 뒤 레이아웃을 한 번 더 수행합니다. [RSIS 렌더링 소스](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/test/java/org/example/rsis/dev/ExploreScreenGallery.java#L103-L150) · [Java 17의 Component.printAll](https://docs.oracle.com/en/java/javase/17/docs/api/java.desktop/java/awt/Component.html#printAll(java.awt.Graphics))
+갤러리는 `JPanel`에 컴포넌트를 붙이고 패널의 크기를 지정합니다. 자식 컨테이너까지 순회하며 `doLayout()`을 호출하면 창을 표시하지 않아도 레이아웃 매니저가 각 컴포넌트의 위치와 크기를 계산합니다. RSIS는 줄바꿈과 분할 패널의 폭을 반영하기 위해 레이아웃을 한 번 더 수행합니다. 패널을 만드는 작업부터 `BufferedImage`의 그래픽 객체를 `printAll()`에 넘겨 그리기까지 Swing 이벤트 디스패치 스레드에서 실행합니다. [RSIS 렌더링 소스](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/test/java/org/example/rsis/dev/ExploreScreenGallery.java#L103-L150) · [Java 17의 Component.printAll](https://docs.oracle.com/en/java/javase/17/docs/api/java.desktop/java/awt/Component.html#printAll(java.awt.Graphics))
 
-Java 17에서 작은 예제를 실행해 그리기 경로만 확인할 수 있습니다. 중첩된 패널은 RSIS 갤러리처럼 각 자식 컨테이너에도 레이아웃을 적용합니다.
+아래 코드를 `PanelCapture.java`로 저장하고 Java 17에서 실행하면 레이블 하나를 담은 PNG 두 장이 생깁니다. 패널 안에 다른 컨테이너를 붙였다면 RSIS 갤러리처럼 자식에게도 `doLayout()`을 호출합니다.
 
 ```java
 import java.awt.*;
@@ -78,7 +78,7 @@ java -Djava.awt.headless=true PanelCapture.java
 
 ## GitHub Markdown에서 테마에 맞는 이미지 선택하기
 
-README 옆 `screenshots/` 디렉터리에 PNG 두 장을 두면 현재 브랜치의 문서에서 상대 경로로 참조할 수 있습니다. `<source>`의 조건을 만족할 때는 다크 이미지를 사용하고, 나머지 경우에는 `<img>`에 지정한 라이트 이미지가 표시됩니다. 두 파일이 같은 정보를 전달하므로 대체 텍스트는 두 이미지에 공통으로 보이는 화면을 설명합니다. [GitHub의 테마 이미지 안내](https://github.blog/developer-skills/github/how-to-make-your-images-in-markdown-on-github-adjust-for-dark-mode-and-light-mode/) · [README 상대 경로 규칙](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-readmes#relative-links-and-image-paths-in-markdown-files)
+README와 같은 경로에 `screenshots/` 디렉터리를 두고 PNG 두 장을 넣으면 해당 브랜치의 파일을 상대 경로로 가리킬 수 있습니다. `<source>`에는 다크 모드에서 쓸 파일을 지정합니다. 조건에 맞는 `<source>`가 없으면 `<img>`의 라이트 이미지가 표시됩니다. `alt`에는 어느 쪽에도 해당하는 검색 필터와 결과 목록을 설명합니다. [GitHub의 테마 이미지 안내](https://github.blog/developer-skills/github/how-to-make-your-images-in-markdown-on-github-adjust-for-dark-mode-and-light-mode/) · [README 상대 경로 규칙](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-readmes#relative-links-and-image-paths-in-markdown-files)
 
 ```html
 <picture>
@@ -89,7 +89,7 @@ README 옆 `screenshots/` 디렉터리에 PNG 두 장을 두면 현재 브랜치
 </picture>
 ```
 
-이슈나 PR에 파일을 첨부했다면 편집기가 삽입한 링크에서 이미지 URL을 확인합니다. 다크 이미지 URL은 `srcset`, 라이트 이미지 URL은 `src`에 넣습니다. 첨부 파일의 접근 범위는 저장소 공개 범위와 연결되므로, 공개 문서에 재사용할 때는 독자가 접근할 수 있는 URL인지 확인합니다. 예를 들어 예제의 상대 경로를 각각 `DARK_ATTACHMENT_URL`과 `LIGHT_ATTACHMENT_URL` 자리에 복사한 URL로 바꿉니다. [GitHub 파일 첨부 안내](https://docs.github.com/en/get-started/writing-on-github/working-with-advanced-formatting/attaching-files)
+이슈나 PR에 PNG를 첨부하면 GitHub 편집기가 이미지 URL을 삽입합니다. 예제의 상대 경로 자리에 그 URL을 복사합니다. 다크 이미지는 `srcset`, 라이트 이미지는 `src`에 넣습니다. 비공개 저장소의 첨부 파일을 공개 문서에 다시 쓸 때는 독자도 URL을 열 수 있는지 확인합니다. [GitHub 파일 첨부 안내](https://docs.github.com/en/get-started/writing-on-github/working-with-advanced-formatting/attaching-files)
 
 ## 캡처 방법과 검증 범위 정하기
 
@@ -99,7 +99,7 @@ README 옆 `screenshots/` 디렉터리에 PNG 두 장을 두면 현재 브랜치
 | 실제 키보드 포커스, 창 장식, 열려 있는 팝업 | 데스크톱에서 앱을 띄운 뒤 캡처하거나 녹화 |
 | 두 테마 차이 자체를 같이 읽어야 하는 글 | 본문에서 두 이미지를 나란히 비교 |
 
-이 방법이 만드는 것은 특정 데이터와 크기에 대한 정지 이미지입니다. 실제 키보드 입력이나 운영체제별 창 동작을 증명해야 한다면 데스크톱에서 직접 검증합니다. GitHub에서는 해당 README나 작성 화면에서 미리보기로 확인한 뒤, 두 테마에서 어떤 이미지가 선택되는지 비교합니다. 앱 시작 시 팔레트를 고르는 절차와 GitHub 페이지의 이미지 선택은 각각 따로 확인할 수 있습니다.
+갤러리로는 고정된 데이터와 화면 크기에서 위젯이 어떻게 그려지는지 확인합니다. 포커스가 이동하거나 팝업이 열리는 장면은 데스크톱에서 앱을 띄워 캡처합니다. README는 GitHub 미리보기에서 연 뒤 페이지의 라이트와 다크를 바꿔 이미지가 교체되는지 봅니다. 이미지가 깨지면 테마 조건을 수정하기 전에 파일 URL부터 직접 열어 봅니다.
 
 ## 게시 전 확인하기
 

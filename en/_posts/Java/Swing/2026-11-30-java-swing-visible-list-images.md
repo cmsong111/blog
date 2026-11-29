@@ -1,29 +1,29 @@
 ---
 title: "Load thumbnails for visible rows in a Swing list"
-description: "Derive image requests from the visible rows of a Swing list, coalesce duplicate loads, and repaint only the affected rows when thumbnails arrive."
+description: "Request thumbnails for the rows you can see in a Swing list, share downloads across rows, and repaint each tile as its image arrives."
 date: 2026-11-30 00:00:09 +0900
 tags: [java, swing, caching, performance]
 alt_url: /posts/java-swing-visible-list-images/
 ---
 
-> In RSIS, the restaurant list displays names and addresses before its photos arrive. I derive thumbnail requests from the viewport and let the cell renderer draw either a cached image or a placeholder.
+> In RSIS, you can read restaurant names and addresses and scroll before the photos arrive. I request thumbnails for visible rows and have the cell renderer draw the cached image or a placeholder.
 
-> The implementation uses Java 17, Swing `JList`, and the OkHttp image service in RSIS `refactor-v2`.
+> The example uses Java 17, Swing `JList`, and the OkHttp image service in RSIS `refactor-v2`.
 {: .prompt-info }
 
-## Let the list exist before its photos
+## Show the list while photos load {#let-the-list-exist-before-its-photos}
 
-The local database can return a page of restaurant names and addresses before a remote image host responds. I want the user to browse that page as soon as the data is available. Each row reserves a fixed tile for the image and draws a store icon while the thumbnail is missing. Swapping the icon for the photo leaves the text and row height in place.
+Restaurant names and addresses come from the local database. The photos come from a remote server, so I let people browse as soon as the page of results is ready. Each row reserves room for a thumbnail and shows a storefront icon until the image arrives. When the photo replaces the icon, the text stays in place and the row keeps its height.
 
-A Swing list obtains a component from its cell renderer to paint a cell. In RSIS the renderer instance is reused for different rows. Painting can happen after scrolling, selecting a row, resizing the frame, or changing focus. If painting started a download, incidental repaints could generate extra work. Synchronous I/O in that path would also block the event dispatch thread (EDT). A cached image lookup leaves the renderer with a small, predictable job. [Java 17 JList](https://docs.oracle.com/en/java/javase/17/docs/api/java.desktop/javax/swing/JList.html)
+Swing asks the cell renderer for a component to paint each row. RSIS reuses the same renderer for several rows. A scroll, a resize, or a focus change can all repaint the list. If the renderer starts a download each time it paints, those routine events can trigger extra requests. Reading a photo synchronously in that code would also block the event dispatch thread (EDT). [Java 17 JList](https://docs.oracle.com/en/java/javase/17/docs/api/java.desktop/javax/swing/JList.html)
 
 ## Subscribe to the URLs in the viewport
 
-The list attaches a change listener when the screen opens. It coalesces repeated notifications while a refresh is already queued, then reads the current first and last visible indices in the next EDT task. It collects URLs only from the rows in that range. Two visible restaurants that share a URL produce one subscription at the list level.
+When the list opens, it listens for viewport changes. Several notifications can arrive before the EDT runs the next refresh. A flag keeps them from scheduling extra work. The refresh reads the first and last visible indices and gathers the URLs between them. If two visible rows share a URL, the list subscribes once.
 
-Each refresh compares the new URL set with its previous subscriptions. It closes subscriptions for URLs that left the viewport and starts new ones only for URLs that entered. The [return path from restaurant details](/en/posts/java-swing-restore-list-state/) keeps the list and viewport alive while closing active image subscriptions when the card is hidden.
+When the visible range changes, I keep the existing subscriptions for URLs still in view. I close subscriptions for URLs that have scrolled out and start new ones for the URLs that have scrolled in. When the user leaves the list to open details, I close the image subscriptions and [keep the list and its viewport for the return trip](/en/posts/java-swing-restore-list-state/).
 
-In `RestaurantList.refreshVisibleImages()`, the subscription's completion callback asks the list to repaint current rows for its URL. A saved index could point to a different restaurant by the time the response arrives.
+`RestaurantList.refreshVisibleImages()` registers a callback for each new URL. When an image arrives, the list looks up which visible rows currently use that URL. A row index captured at the start of the request could point to another restaurant by then.
 
 ```java
 urls.forEach(url -> visibleImages.computeIfAbsent(url,
@@ -34,45 +34,45 @@ urls.forEach(url -> visibleImages.computeIfAbsent(url,
         })));
 ```
 
-RSIS recalculates visibility in `repaintImageRows()`, checks the current URL, and passes the matching cell bounds to `repaint()`. A photo that completed during a fast scroll won't be painted into an unrelated row. [RSIS viewport and repaint code](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/ui/components/widget/RestaurantList.java#L137-L198)
+`repaintImageRows()` reads the current visible range, checks each row's URL, and passes the bounds of each match to `repaint()`. At render time, each row reads the cached photo for the URL it currently displays. [RSIS viewport and repaint code](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/ui/components/widget/RestaurantList.java#L137-L198)
 
-## Give painting a memory-only path
+## Read thumbnails from the in-memory cache {#give-painting-a-memory-only-path}
 
-The list draws the tile at 44 logical pixels and requests an 88-pixel square thumbnail. Downloading and decoding run in the image service on worker threads. Once the image is available, the renderer calls `getCachedSync()` to look up the prepared size. This method only reads the in-memory cache. On a miss, the renderer paints a store icon in the same tile.
+The list paints a square tile 44 logical pixels wide and requests an 88×88 thumbnail. The image service downloads and decodes photos on worker threads, then stores the resized images in memory. The renderer uses `getCachedSync()` to look up the URL and dimensions. A cache miss leaves the storefront icon in the same tile.
 
-When a photo is missing or invalid, the placeholder gives the row a complete layout. Users can still read the address and open the detail view. [RSIS cell renderer](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/ui/components/widget/RestaurantList.java#L247-L270) · [RSIS memory lookup](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/infrastructure/media/DefaultImageService.java#L55-L60)
+A missing or invalid photo still leaves a usable row. You can read the address and open the restaurant details while the icon is in place. [RSIS cell renderer](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/ui/components/widget/RestaurantList.java#L247-L270) · [RSIS memory lookup](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/infrastructure/media/DefaultImageService.java#L55-L60)
 
 ## Share downloads and cache each rendered size
 
-The same photo can appear in the list and in a larger detail tile. I use the URL to identify an in-flight download. While the download is active, subscribers for other sizes can join it. The worker decodes the requested sizes from those downloaded bytes and caches each result under `(URL, width, height)`. One response can therefore supply the two tiles at their respective dimensions.
+A single URL can serve the list and a larger tile in the detail view. I use the URL to look up a download that's already in progress. A request for a second size can join that download. The service decodes both sizes from the bytes it received and caches each image under `(URL, width, height)`. Each view can then find the thumbnail at the dimensions it asked for.
 
-The service delivers a result through its UI executor. In the running app that executor posts to Swing with `SwingUtilities::invokeLater`. It checks cancellation again when the callback runs, since a listener may have closed after the callback entered the EDT queue. Closing one subscription leaves the shared download available to other subscribers. Closing the last one lets the service remove a queued job or attempt to cancel its active HTTP call. [RSIS image service](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/infrastructure/media/DefaultImageService.java#L62-L117) · [Application wiring](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/RsisApplication.java#L225-L239)
+The callback runs on the service's UI executor. RSIS supplies `SwingUtilities::invokeLater` to post that callback to the EDT. The service checks whether the subscription is still open when the callback runs, since the row may have scrolled out while it waited. A shared download continues as long as it has another subscriber. When the last subscription closes, the service removes queued work or attempts to cancel the active HTTP call. [RSIS image service](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/infrastructure/media/DefaultImageService.java#L62-L117) · [Application wiring](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/RsisApplication.java#L225-L239)
 
 | Image source | Strategy | Cost |
 | --- | --- | --- |
 | A few small assets shipped with the app | Load once and reuse | Little benefit from tracking the viewport |
 | Remote photos in a long list | Request images in the visible range | Placeholders can appear during a fast scroll |
-| Remote photos where early arrival matters | Prefetch a small range around the viewport | Background work competes for bandwidth and cache capacity |
+| Thumbnails should appear soon after scrolling | Prefetch a few rows around the viewport | Background work uses bandwidth and cache capacity |
 
-I start with visible rows. Prefetching makes sense when you can bound the extra work and give the currently visible range priority. For a few bundled icons, the subscription machinery adds coordination to resources that are already cheap to reuse.
+I request images for the visible rows first. If you add prefetching, limit how many requests can queue so thumbnails already on screen still get priority. A few icons shipped with the app can be loaded once and reused without tracking which rows are visible.
 
 ![Placeholder icons remain visible after scrolling while the thumbnail response is blocked](/assets/images/2026-11-30/rsis-list-images-pending.png)
-_Figure 1. The list reaches the bottom rows while the local thumbnail server holds the responses._
+_Figure 1. I scrolled to the bottom of the list while the local test server held the thumbnail responses. The rows still show storefront icons._
 
 ![The same visible rows now show thumbnails returned by the local server](/assets/images/2026-11-30/rsis-list-images-loaded.png)
-_Figure 2. Once the server releases the responses, thumbnails fill the visible rows. The server records one request for the URL shared by the final two rows._
+_Figure 2. Once the server answered, the same rows showed thumbnails. The server received one request for the URL shared by the last two rows._
 
 ## Verify the requests and then watch the list
 
-The RSIS test uses MockWebServer to hold one download open while two different sizes subscribe. It checks the dimensions of both results and that the server receives one request. It also closes a third subscription before the release and checks that this listener receives no callback.
+An RSIS test holds one MockWebServer response open while two calls request the same URL at different sizes. It checks that the server receives one request and that both images have the requested dimensions. The test closes a third subscription before releasing the response and checks that it gets no callback.
 
 ```bash
 ./gradlew test --tests '*DefaultImageServiceTest'
 ```
 
-For a visual check, use a local test server with a deliberate response delay and point two list rows at the same image. Check that text appears immediately, scroll while the photos are pending, and watch which visible tiles update once the server responds. Scroll back to see how a cached thumbnail behaves. The existing explore gallery uses `ImageService.NONE`, so run an image-enabled application or reproduction window for this check. [RSIS image test](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/test/java/org/example/rsis/infrastructure/media/DefaultImageServiceTest.java#L34-L68) · [RSIS gallery setup](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/test/java/org/example/rsis/dev/ExploreScreenGallery.java#L103-L120)
+To see the behavior in a window, point two list rows at the same image on a local server and hold the response. Check that the text appears, then scroll down while the photos are still loading. Let the server respond and watch the tiles currently on screen. Scroll back to see whether the list already has a cached thumbnail. The Explore gallery uses `ImageService.NONE`, so use an app or test window with the real image service wired in. [RSIS image test](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/test/java/org/example/rsis/infrastructure/media/DefaultImageServiceTest.java#L34-L68) · [RSIS gallery setup](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/test/java/org/example/rsis/dev/ExploreScreenGallery.java#L103-L120)
 
 - [ ] A missing image leaves a placeholder and preserves row size.
-- [ ] The renderer reads prepared memory without network or disk I/O.
+- [ ] The renderer reads thumbnails from memory, with no network or disk I/O.
 - [ ] Viewport updates release stale subscriptions and repaint current rows.
-- [ ] Tests verify both duplicate downloads and size-specific cached results.
+- [ ] Check how many times the shared URL was downloaded and whether each requested size is cached.

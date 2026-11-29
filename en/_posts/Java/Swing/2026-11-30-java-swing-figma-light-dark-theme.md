@@ -1,18 +1,18 @@
 ---
 title: "Build Swing light and dark themes from Figma tokens"
-description: "Map Figma color tokens to Swing defaults and custom painting, then compare the palette with a design snapshot and render both themes."
+description: "Use Figma color tokens in Swing’s built-in controls and custom buttons. Compare both palettes with a design snapshot and render them side by side."
 date: 2026-11-30 00:00:03 +0900
 tags: [java, swing, configuration, testing]
 alt_url: /posts/java-swing-figma-light-dark-theme/
 ---
 
-> I use the same design color roles in both RSIS themes. Swing defaults and custom controls read those roles through different mechanisms, so I can keep their colors in step.
+> I mapped Figma’s color tokens to a Swing palette for each theme. Standard controls read shared defaults from `UIManager`, and custom controls use the palette when they paint.
 
-The project uses Java 17 and the Metal Look and Feel. The examples below use the palette from the RSIS `refactor-v2` branch.
+These examples use Java 17, Metal, and the palette from the RSIS `refactor-v2` branch.
 
 ## Keep color roles stable across themes
 
-Two UI states can look alike in one mode and need different colors in another. In the RSIS light palette, the primary action and the focus border both use `#176346`. In the dark palette the action uses `#21825b` and focus uses `#4ac991`. One property for “the green” would tie those choices together. I separate the roles because the solid fill and the focus outline serve different parts of the interface. [Figma values checked into RSIS](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/test/resources/design/rsis-semantic-colors.tsv#L3-L20)
+In the light theme, a primary button and a focus border both use `#176346`. The dark theme uses `#21825b` for the button fill and `#4ac991` for focus. I gave each role its own token so a change to the focus border doesn’t also change the button. [Figma values checked into RSIS](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/test/resources/design/rsis-semantic-colors.tsv#L3-L20)
 
 | Figma variable | Java accessor | Light | Dark |
 | --- | --- | --- | --- |
@@ -25,13 +25,13 @@ Two UI states can look alike in one mode and need different colors in another. I
 
 ## Install defaults for standard Swing controls
 
-`AppThemeDefaults.install()` writes roles to the keys read by Swing's UI delegates. It maps the canvas to `Panel.background`, panel surfaces to text fields and lists, and the selection role to list and table selection backgrounds. I use the same Metal Look and Feel on each platform so those keys reach a consistent set of delegates. Check the keys and component states again if you install a different Look and Feel. [AppThemeDefaults](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/ui/theme/AppThemeDefaults.java#L26-L100)
+`AppThemeDefaults.install()` writes roles to the keys read by Swing's UI delegates. For example, it sets `Panel.background` from the canvas color and uses the panel surface for text-field and list backgrounds. List and table selection backgrounds get their own token. I use the same Metal Look and Feel on each platform so those keys reach a consistent set of delegates. Check the keys and component states again if you install a different Look and Feel. [AppThemeDefaults](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/ui/theme/AppThemeDefaults.java#L26-L100)
 
-I wrap colors and fonts in `ColorUIResource` and `FontUIResource`. The interface tells a Swing UI delegate that a value belongs to the Look and Feel and can be replaced when the delegate installs its defaults. An ordinary color explicitly set by a component can persist as an override. For an existing window, `SwingUtilities.updateComponentTreeUI(...)` refreshes the delegates under the window after I write the defaults. It doesn't change a palette field owned by a custom component. [JDK 17 UIManager](https://docs.oracle.com/en/java/javase/17/docs/api/java.desktop/javax/swing/UIManager.html) · [JDK 17 UIResource](https://docs.oracle.com/en/java/javase/17/docs/api/java.desktop/javax/swing/plaf/UIResource.html)
+I wrap colors and fonts in `ColorUIResource` and `FontUIResource`. Both classes implement `UIResource`, which marks a value the UI delegate can replace when it installs its defaults. A color set directly on a component can persist as an override. Once I’ve set the new defaults, I call `SwingUtilities.updateComponentTreeUI(...)` to refresh the delegates in the existing window. A custom component that stores a palette in a field needs to receive the new palette separately. [JDK 17 UIManager](https://docs.oracle.com/en/java/javase/17/docs/api/java.desktop/javax/swing/UIManager.html) · [JDK 17 UIResource](https://docs.oracle.com/en/java/javase/17/docs/api/java.desktop/javax/swing/plaf/UIResource.html)
 
 ## Pass the same palette to custom paint code
 
-`RsisButton` computes its style from the button tone and `ButtonModel`. A primary button pulls its normal fill from `action().primary()` and its rollover or pressed fill from `action().hover()`. The disabled state reads the disabled surface and muted text. Keyboard focus adds an outline and a ring. The existing Swing button model still supplies state transitions. The custom painter maps them to a look that matches the design. [RsisButton style and paint methods](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/ui/components/base/RsisButton.java#L80-L119)
+`RsisButton` computes its style from the button tone and `ButtonModel`. A primary button pulls its normal fill from `action().primary()` and its rollover or pressed fill from `action().hover()`. A disabled button uses the disabled surface and muted text colors. Keyboard focus adds an outline and a ring. Swing still manages the button state, and the paint method uses that state to choose the colors. [RsisButton style and paint methods](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/ui/components/base/RsisButton.java#L80-L119)
 
 | Control or requirement | Where I apply the palette |
 | --- | --- |
@@ -143,13 +143,13 @@ public class PaletteDemo {
 }
 ```
 
-The demo exposes a live switch to show the two update paths. In this RSIS revision, startup resolves `-Drsis.theme=LIGHT|DARK|SYSTEM` before building the screen. The [OS theme detection walkthrough](/en/posts/java-swing-os-theme-detection/) covers how it reaches that decision. [RSIS startup](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/RsisApplication.java#L120-L148)
+The demo lets you switch themes while the window is open so you can see both updates. In this RSIS revision, the app reads `-Drsis.theme=LIGHT|DARK|SYSTEM` before it creates the window. The [OS theme detection article](/en/posts/java-swing-os-theme-detection/) shows how RSIS selects a palette at startup. [RSIS startup](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/RsisApplication.java#L120-L148)
 
 ## Compare 37 tokens and both rendered screens
 
-The Figma snapshot lists each token alongside its light and dark values. `AppPaletteFigmaSyncTest` checks that the snapshot contains 37 roles and resolves each role to the corresponding accessor. It compares both values, including the alpha channel on the overlay. A mismatch names the variable, mode, design value, and code value. That gives me a precise place to start when a design value changes. [Palette snapshot test](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/test/java/org/example/rsis/ui/theme/AppPaletteFigmaSyncTest.java#L23-L77)
+The Figma snapshot is a TSV with one row per token and a column for each theme. `AppPaletteFigmaSyncTest` expects 37 roles. For each role it finds the matching Java accessor and compares both colors, including the alpha channel for translucent overlays. On a mismatch, the assertion reports the variable, theme, expected color, and actual color. [Palette snapshot test](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/test/java/org/example/rsis/ui/theme/AppPaletteFigmaSyncTest.java#L23-L77)
 
-The test verifies the palette values. I use the gallery to inspect where those values appear. A selected row can still read the wrong token even if the token table is correct. The Explore gallery draws both themes with the same data at `1440×920`, so canvas, cards, and list controls can be compared in the same positions. The [GitHub screenshot walkthrough](/en/posts/java-swing-github-theme-screenshots/) uses these files as a documentation example. [Explore gallery](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/test/java/org/example/rsis/dev/ExploreScreenGallery.java#L73-L91)
+I also check the rendered screen, where it’s easier to spot a selected row using the wrong token. The Explore gallery draws both themes with the same data at `1440×920`. That puts the cards, search field, and list controls in the same places for comparison. I use these PNGs again in the [GitHub screenshot article](/en/posts/java-swing-github-theme-screenshots/). [Explore gallery](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/test/java/org/example/rsis/dev/ExploreScreenGallery.java#L73-L91)
 
 ```bash
 ./gradlew test --tests org.example.rsis.ui.theme.AppPaletteFigmaSyncTest
@@ -157,14 +157,14 @@ The test verifies the palette values. I use the gallery to inspect where those v
 ```
 
 ![The RSIS Explore gallery in the light palette](/assets/images/2026-11-30/rsis-explore-light.png)
-_Figure 1. The light rendering of Explore._
+_Figure 1. Explore in the light theme, with white result cards and a pale green selection._
 
 ![The same RSIS Explore gallery with the dark palette applied](/assets/images/2026-11-30/rsis-explore-dark.png)
-_Figure 2. The dark rendering keeps the same size, restaurant data, and selection. Compare the sidebar, search field, and selected row._
+_Figure 2. The same Explore screen in the dark theme. The search field and list are darker, and a lighter border marks the selected row._
 
 ## Before updating a theme
 
 - Compare roles with the design snapshot in both modes.
-- Update Swing defaults and custom control state on the EDT.
+- Update the Swing defaults and pass the new palette to custom controls on the EDT.
 - Check a selected row, a focused button, and a disabled input in each mode.
 - Recheck the UI delegate mappings when changing the base Look and Feel.

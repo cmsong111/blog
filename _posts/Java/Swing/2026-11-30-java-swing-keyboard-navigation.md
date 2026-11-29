@@ -1,18 +1,18 @@
 ---
 title: "Swing 커스텀 UI를 키보드만으로 조작하기"
-description: "RSIS의 검색 필터, 음식점 목록, 상세 탭을 키보드로 조작합니다. Swing 키 바인딩과 포커스 링, 접근 가능한 이름을 연결하는 방법을 설명합니다."
+description: "검색 필터에서 음식점 목록을 거쳐 상세 탭까지 키보드로 이동합니다. RSIS에서 키를 연결한 범위와 포커스 링, 접근 가능한 이름을 살펴봅니다."
 date: 2026-11-30 00:00:06 +0900
 tags: [java, swing, testing]
 alt_url: /en/posts/java-swing-keyboard-navigation/
 ---
 
-> RSIS에서 키보드로 검색하고, 지역 필터를 고르고, 음식점 상세의 탭을 옮기는 흐름을 만듭니다. Swing의 키 바인딩에 각 동작을 연결하고, 포커스 위치와 선택 상태가 화면에서 구분되게 합니다.
+> RSIS의 지역 필터를 열고 검색 결과에서 음식점을 고른 뒤, 상세 화면의 탭까지 키보드로 바꿀 수 있습니다. 위젯마다 필요한 키를 연결하고, 다음 키 입력을 받을 위치에 포커스 링을 표시했습니다.
 
 예제는 Java 17의 Swing을 사용합니다.
 
 ## 탐색 흐름부터 정하기
 
-커스텀 필터 칩과 탭을 그렸다면 키보드로 화면을 어떻게 지나갈지도 정해야 합니다. 저는 음식점 이름을 입력한 뒤 지역 조건을 바꾸고, 결과 목록의 행을 열고, 상세 화면에서 다른 탭을 보는 작업을 기준으로 삼았습니다. 이 흐름에서는 `Tab`과 `Shift+Tab`으로 컴포넌트 사이를 이동합니다. 화살표나 `Enter`는 현재 포커스를 가진 위젯 안의 동작에 씁니다.
+필터 칩과 탭을 만든 뒤 키보드로 끝낼 수 있어야 할 동작을 정했습니다. 음식점 이름을 검색하고 지역을 고른 뒤, 결과 한 행을 열어 상세 화면의 다른 탭까지 이동하는 흐름입니다. `Tab`과 `Shift+Tab`은 다음이나 이전 컴포넌트로 포커스를 옮깁니다. 화살표와 `Enter`는 현재 포커스가 있는 위젯에서 동작합니다.
 
 | 포커스 위치 | 키 | 동작 |
 | --- | --- | --- |
@@ -20,15 +20,15 @@ alt_url: /en/posts/java-swing-keyboard-navigation/
 | 음식점 결과 목록 | `↑`, `↓`, `Enter` | 행 이동, 선택한 상세 열기 |
 | 상세 탭 바 | `←`, `→`, `Home`, `End` | 인접 탭, 처음 탭 또는 마지막 탭 선택 |
 
-필터가 열리면 RSIS는 현재 선택한 항목을 Swing 메뉴의 선택 경로에 올립니다. 목록에서는 기존 `JList`가 행 이동을 맡고 `Enter`만 추가합니다. 상세 탭은 한 개의 컴포넌트가 여러 탭을 그리므로, 화살표를 눌렀을 때 선택 인덱스를 직접 바꿉니다. [필터 칩](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/ui/components/base/FilterChip.java#L44-L67) · [메뉴 선택 경로](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/ui/components/base/DropdownMenu.java#L67-L94)
+필터 메뉴를 열 때는 현재 값에 해당하는 항목을 Swing의 메뉴 선택 경로에 넣습니다. 그러면 그 항목부터 화살표로 이동할 수 있습니다. 결과 목록은 `JList`의 행 이동을 그대로 쓰고 `Enter`에 상세 열기를 연결합니다. 상세 탭은 컴포넌트 하나가 모두 그리므로 화살표를 누를 때 선택 인덱스를 직접 바꿉니다. [필터 칩](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/ui/components/base/FilterChip.java#L44-L67) · [메뉴 선택 경로](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/ui/components/base/DropdownMenu.java#L67-L94)
 
 ## InputMap과 ActionMap으로 키를 연결하기
 
-`InputMap`은 `KeyStroke`를 동작 이름에 연결하고, `ActionMap`은 그 이름에 해당하는 `Action`을 찾습니다. 같은 동작을 다른 키에서도 호출할 수 있습니다. 필터의 `Enter`와 `↓`가 같은 `open` 동작에 연결되는 이유입니다. 범위는 현재 위젯이 포커스를 가진 `WHEN_FOCUSED`로 제한합니다. 그래야 검색창에서 화살표를 쓰거나 다른 버튼에서 `Enter`를 눌렀을 때 각 위젯의 동작이 유지됩니다.
+Swing은 `InputMap`에서 `KeyStroke`에 연결된 이름을 찾고, 그 이름으로 `ActionMap`의 `Action`을 실행합니다. 필터에서는 `Enter`와 `↓`를 둘 다 `open`에 연결했습니다. `WHEN_FOCUSED`에 등록하면 필터에 포커스가 있을 때만 메뉴가 열립니다. 검색창의 화살표나 다른 버튼의 `Enter`는 각 컴포넌트에서 원래 동작대로 처리합니다.
 
-포커스를 가진 위젯에 적절한 바인딩이 없다면 Swing은 상위 컨테이너와 포커스된 창 범위도 확인합니다. 자식 여러 개에 공통으로 적용해야 하는 동작에는 상위 컨테이너 바인딩을 고려하고, 창 전체에서 쓰는 단축키에는 충돌이 없는 조합을 고릅니다. 기존 `JList`나 `JTabbedPane`의 키 동작으로 요구사항을 충족한다면 기본 동작을 유지하는 게 좋습니다. [Oracle Swing 키 바인딩 문서](https://docs.oracle.com/javase/tutorial/uiswing/misc/keybinding.html)
+Swing은 포커스가 있는 컴포넌트에서 키를 처리하지 못하면 상위 컨테이너와 현재 창의 바인딩도 검색합니다. 여러 자식이 공유하는 동작이라면 상위 컨테이너를, 어느 컴포넌트에서든 실행할 단축키라면 창 범위를 사용합니다. 같은 창에서 여러 위젯이 동일한 키를 등록하면 충돌할 수 있습니다. `JList`나 `JTabbedPane`에 필요한 동작이 이미 있다면 그 바인딩을 그대로 씁니다. [Oracle Swing 키 바인딩 문서](https://docs.oracle.com/javase/tutorial/uiswing/misc/keybinding.html)
 
-아래를 `ListKeys.java`로 저장해 `java ListKeys.java`로 실행합니다. 목록에 포커스를 두고 위아래 화살표로 행을 바꾼 뒤 `Enter`를 누르면 상태 레이블이 바뀝니다. 목록의 선택이 비어 있으면 아무 음식점도 열지 않습니다.
+아래 코드를 `ListKeys.java`로 저장하고 `java ListKeys.java`로 실행합니다. 목록에 포커스를 옮기고 화살표로 음식점을 고릅니다. `Enter`를 누르면 하단 레이블에 선택한 이름이 표시됩니다. 선택한 행이 없으면 레이블은 그대로입니다.
 
 ```java
 import java.awt.BorderLayout;
@@ -70,19 +70,19 @@ class ListKeys {
 
 ## 선택과 포커스를 각각 표시하기
 
-선택은 어느 데이터가 활성 상태인지 나타내고, 포커스는 다음 키 입력이 어디로 갈지 나타냅니다. 상세 탭에서 다른 버튼으로 `Tab` 이동했을 때, 선택한 탭은 그대로 보이면서 탭의 포커스 링은 사라져야 합니다. RSIS의 `TabBar`는 포커스를 얻거나 잃을 때 다시 그립니다. 링을 그리는 기준은 실제 포커스 소유 여부라 마우스 클릭으로 포커스를 받은 경우에도 표시될 수 있습니다.
+리뷰 탭을 연 채 `Tab`으로 다른 버튼에 이동해도 리뷰는 계속 보입니다. 탭에서 사라지는 것은 다음 키 입력 위치를 표시하던 포커스 링입니다. RSIS의 `TabBar`는 포커스를 받거나 잃을 때 화면을 다시 그립니다. 마우스로 탭을 눌러 포커스를 받아도 링이 표시됩니다.
 
-탭 이름과 순서도 접근성 정보에 반영합니다. RSIS는 탭 바에 `PAGE_TAB_LIST` 역할을 지정하고 현재 탭 이름과 위치를 접근 가능한 이름으로 제공하며, 필터 칩에는 필터의 이름과 현재 값을 붙입니다. 코드로 이 값들을 확인할 수 있고, 보조 기술이 실제로 어떻게 읽는지는 사용 환경에서 확인합니다. [TabBar 접근성 컨텍스트](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/ui/components/base/TabBar.java#L164-L180)
+RSIS는 탭 바의 접근성 역할을 `PAGE_TAB_LIST`로 지정합니다. 접근 가능한 이름에는 선택한 탭의 이름과 순서를 넣고, 필터 칩에는 필터 이름과 현재 값을 넣습니다. 코드에서는 그 값이 설정됐는지 확인하고, 스크린 리더가 실제로 어떻게 읽는지는 데스크톱에서 확인합니다. [TabBar 접근성 컨텍스트](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/ui/components/base/TabBar.java#L164-L180)
 
-![키보드로 열어 첫 항목에 포커스가 있는 RSIS 구·군 필터](/assets/images/2026-11-30/rsis-keyboard-filter.png)
-_그림 1. Enter를 눌렀을 때 구·군 선택지가 열린 실제 창입니다._
+![RSIS 구·군 메뉴가 열리고 첫 선택지가 강조된 화면](/assets/images/2026-11-30/rsis-keyboard-filter.png)
+_그림 1. 구·군 필터에서 `Enter`로 메뉴를 열었습니다._
 
-![오른쪽 화살표로 이동한 RSIS 리뷰 탭에 포커스 링이 표시된 화면](/assets/images/2026-11-30/rsis-keyboard-review-tab.png)
-_그림 2. 목록에서 Enter로 상세를 열고, 탭에 포커스를 둔 뒤 오른쪽 화살표로 리뷰 탭을 선택했습니다._
+![RSIS 상세 화면에서 리뷰 탭을 둘러싼 포커스 링](/assets/images/2026-11-30/rsis-keyboard-review-tab.png)
+_그림 2. 목록에서 `Enter`로 상세를 열었습니다. 탭에 포커스를 둔 다음 `→`로 리뷰를 선택했습니다._
 
 ## 로직 테스트와 데스크톱 동작 확인하기
 
-아래 테스트는 선택한 행을 열도록 `ActionMap`의 동작을 직접 호출합니다. 이렇게 하면 데스크톱 없이 콜백을 확인할 수 있습니다. 실제 키가 그 동작에 도달하는지, 필터를 닫은 뒤 탐색을 계속할 수 있는지, 화면을 바꾼 뒤 포커스 링이 보이는지는 앱을 열고 별도로 확인합니다. [RSIS 컴포넌트 테스트](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/test/java/org/example/rsis/ui/components/ComponentsTest.java#L109-L124)
+테스트는 행을 선택하고 `ActionMap`에서 `open`을 직접 실행합니다. 창을 띄우지 않고도 콜백이 선택한 음식점을 받는지 확인할 수 있습니다. 실제 창에서는 `Enter`가 그 동작을 호출하는지 살핍니다. 필터를 닫은 뒤 키보드 탐색을 이어갈 수 있는지, 상세 화면에서 포커스 링이 보이는지도 확인합니다. [RSIS 컴포넌트 테스트](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/test/java/org/example/rsis/ui/components/ComponentsTest.java#L109-L124)
 
 ```bash
 ./gradlew test --tests 'org.example.rsis.ui.components.ComponentsTest.restaurantListSelectsByIdAndOpensOnEnter'
