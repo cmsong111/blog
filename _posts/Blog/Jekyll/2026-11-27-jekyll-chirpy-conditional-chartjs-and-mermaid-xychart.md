@@ -3,6 +3,7 @@ title: "Jekyll Chirpy 테마에 조건부 Chart.js와 Mermaid 차트 적용하�
 description: "Jekyll Chirpy v7.6에서 내장 Mermaid xychart-beta와 Front Matter 조건부 Chart.js 4 렌더러를 적용하고 다크모드 동기화와 정적 QA까지 구성하는 방법을 정리합니다."
 date: 2026-11-27 12:00:00 +0900
 tags: [jekyll, chirpy, frontend, css, performance]
+alt_url: /en/posts/jekyll-chirpy-conditional-chartjs-and-mermaid-xychart/
 mermaid: true
 chart: true
 ---

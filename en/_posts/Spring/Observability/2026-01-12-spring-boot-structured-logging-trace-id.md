@@ -16,7 +16,7 @@ mermaid: true
 
 During production incident response, root-cause analysis is rarely the slowest step. Gathering the right logs is. When a single user request fans out across an API server, internal HTTP calls, and background tasks, plain-text logs interleave in timestamp order. You end up cross-referencing timestamps and user IDs by eye just to reconstruct what happened.
 
-At work, we already correlate traces and logs through OpenTelemetry, but the setup is split across shared internal libraries maintained by different teams. Because the wiring was spread out, I couldn't see the whole picture at once. I decided to rebuild the entire pipeline from scratch in my homelab, starting with the first building block: **emitting structured JSON logs with a trace ID on every line**. I had previously set up [centralized container logging with Docker and the ELK stack (Korean)](/posts/docker-elk-centralized-log-management-kibana/), but back then I had no way to tie an individual log line back to the exact request that produced it.
+At work, we already correlate traces and logs through OpenTelemetry, but the setup is split across shared internal libraries maintained by different teams. Because the wiring was spread out, I couldn't see the whole picture at once. I decided to rebuild the entire pipeline from scratch in my homelab, starting with the first building block: **emitting structured JSON logs with a trace ID on every line**. I had previously set up [centralized container logging with Docker and the ELK stack](/en/posts/docker-elk-centralized-log-management-kibana/), but back then I had no way to tie an individual log line back to the exact request that produced it.
 
 ```mermaid
 flowchart TD

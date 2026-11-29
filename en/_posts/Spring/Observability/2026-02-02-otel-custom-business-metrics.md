@@ -199,7 +199,7 @@ histogram_quantile(0.95,
 sum by (reason) (increase(order_refund_total[1h]))
 ```
 
-For notifications, I reused the Contact Point from my [homelab Grafana dashboard and alerting setup (Korean)](/posts/grafana-homelab-dashboard-alerting-setup/) and set a 5-minute pending window on the checkout failure rate rule so brief payment-gateway blips don't page me unnecessarily.
+For notifications, I reused the Contact Point from my [homelab Grafana dashboard and alerting setup](/en/posts/grafana-homelab-dashboard-alerting-setup/) and set a 5-minute pending window on the checkout failure rate rule so brief payment-gateway blips don't page me unnecessarily.
 
 > Keep your `rate()` lookback window at least 4× the OTLP export `step`. With a 30-second `step`, querying `rate(...[1m])` leaves two samples or fewer per window, causing gaps and broken lines on your graphs.
 {: .prompt-warning }

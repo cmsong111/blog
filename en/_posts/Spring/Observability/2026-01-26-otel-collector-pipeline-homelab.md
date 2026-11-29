@@ -16,7 +16,7 @@ mermaid: true
 
 In our production setup at work, applications never talk directly to observability backends—every signal goes through an OpenTelemetry Collector first. At first glance, that looks like an extra hop to maintain. In practice, it pays for itself the first time you swap a storage backend or adjust a sampling policy without touching or redeploying a single service.
 
-I wanted that same architecture in my homelab. I was already [collecting homelab system metrics with Prometheus and Node Exporter (Korean)](/posts/prometheus-node-exporter-homelab-system-metrics/) and visualizing them in Grafana. The goal here was to add a trace store (Tempo) and a log store (Loki), then unify all telemetry ingestion behind a single authenticated Collector endpoint.
+I wanted that same architecture in my homelab. I was already [collecting homelab system metrics with Prometheus and Node Exporter](/en/posts/prometheus-node-exporter-homelab-system-metrics/) and visualizing them in Grafana. The goal here was to add a trace store (Tempo) and a log store (Loki), then unify all telemetry ingestion behind a single authenticated Collector endpoint.
 
 ```mermaid
 flowchart TD
@@ -235,7 +235,7 @@ datasources:
 
 ## Step 3: Reverse proxy and verification
 
-Because the Collector joins the `npm-network` I created in my [Cloudflare DDNS and Nginx Proxy Manager wildcard SSL setup (Korean)](/posts/cloudflare-ddns-nginx-proxy-manager-wildcard-ssl/), the proxy host forwards directly to the container name:
+Because the Collector joins the `npm-network` I created in my [Cloudflare DDNS and Nginx Proxy Manager wildcard SSL setup](/en/posts/cloudflare-ddns-nginx-proxy-manager-wildcard-ssl/), the proxy host forwards directly to the container name:
 
 - **Domain Names**: `otel.namju.kim`
 - **Forward**: `http` / `otel-collector` / `4318`
