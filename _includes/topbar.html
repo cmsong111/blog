@@ -1,11 +1,18 @@
 <!-- The Top Bar -->
 
-<header id="topbar-wrapper" class="flex-shrink-0" aria-label="Top Bar">
+{% assign ui = site.data.ui[site.lang] %}
+{% assign search_label = site.data.locales[include.lang].search.hint | capitalize %}
+<header
+  id="topbar-wrapper"
+  class="flex-shrink-0"
+  aria-label="{{ ui.topbar | escape }}"
+  {% if page.layout == 'categories' %}data-category-toggle-label="{{ ui.category_toggle | escape }}"{% endif %}
+>
   <div
     id="topbar"
     class="d-flex align-items-center justify-content-between px-lg-3 h-100"
   >
-    <nav id="breadcrumb" aria-label="Breadcrumb">
+    <nav id="breadcrumb" aria-label="{{ ui.breadcrumb | escape }}">
       {% assign paths = page.url | split: '/' %}
 
       {% if paths.size == 0 or page.layout == 'home' %}
@@ -54,14 +61,14 @@
     </nav>
     <!-- endof #breadcrumb -->
 
-    <button type="button" id="sidebar-trigger" class="btn btn-link" aria-label="Sidebar">
+    <button type="button" id="sidebar-trigger" class="btn btn-link" aria-label="{{ ui.sidebar | escape }}">
       <i class="fas fa-bars fa-fw"></i>
     </button>
 
     <div id="topbar-title">
       {% if page.layout == 'home' %}
         {{- site.data.locales[include.lang].title | default: site.title -}}
-      {% elsif page.collection == 'tabs' or page.layout == 'page' %}
+      {% elsif page.collection == 'tabs' or page.layout == 'page' or page.layout == 'not-found' %}
         {%- capture tab_key -%}{{ page.url | split: '/' }}{%- endcapture -%}
         {{- site.data.locales[include.lang].tabs[tab_key] | default: page.title -}}
       {% elsif page.layout == 'post' and page.categories.size > 0 %}
@@ -71,7 +78,9 @@
       {% endif %}
     </div>
 
-    <button type="button" id="search-trigger" class="btn btn-link" aria-label="Search">
+    {% include language-switcher.html %}
+
+    <button type="button" id="search-trigger" class="btn btn-link" aria-label="{{ search_label | escape }}">
       <i class="fas fa-search fa-fw"></i>
     </button>
 
@@ -81,9 +90,9 @@
         class="form-control"
         id="search-input"
         type="search"
-        aria-label="search"
+        aria-label="{{ search_label | escape }}"
         autocomplete="off"
-        placeholder="{{ site.data.locales[include.lang].search.hint | capitalize }}..."
+        placeholder="{{ search_label | escape }}..."
       >
     </search>
     <button type="button" class="btn btn-link text-decoration-none" id="search-cancel">

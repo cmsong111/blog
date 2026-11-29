@@ -1,0 +1,19 @@
+---
+layout: page
+---
+
+<div id="not-found" class="content">
+  <p class="lead">404</p>
+  <section lang="{{ site.lang }}">
+    <h1>{{ site.data.ui[site.lang].not_found_title }}</h1>
+    <p>{{ site.data.locales[site.lang].not_found.statement }}</p>
+    <p><a href="{{ '/' | relative_url }}">{{ site.data.ui[site.lang].not_found_home }}</a></p>
+  </section>
+  {% if site.lang == 'ko' %}
+    <section lang="en">
+      <h2>{{ site.data.ui.en.not_found_title }}</h2>
+      <p>{{ site.data.locales.en.not_found.statement }}</p>
+      <p><a href="{{ site.alternate_language_home }}" hreflang="en">{{ site.data.ui.en.not_found_home }}</a></p>
+    </section>
+  {% endif %}
+</div>

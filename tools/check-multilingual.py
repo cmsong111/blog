@@ -12,6 +12,10 @@ from xml.etree import ElementTree
 ORIGIN = "https://namju.kim"
 CORE_ROUTES = ("/", "/about/", "/archives/", "/categories/", "/tags/")
 SITEMAP_NS = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
+HOME_UI = {
+    "/": ({"홈", "카테고리", "태그", "아카이브", "정보"}, "검색", "og-default.png"),
+    "/en/": ({"HOME", "CATEGORIES", "TAGS", "ARCHIVES", "ABOUT"}, "Search", "og-default-en.png"),
+}
 
 
 class Page(HTMLParser):
@@ -23,6 +27,13 @@ class Page(HTMLParser):
         self.has_english_empty_state = False
         self.lang = ""
         self.locale = ""
+        self.og_image = ""
+        self.search_input = None
+        self.sidebar_text = set()
+        self.section_languages = set()
+        self.links = set()
+        self.dates = []
+        self.has_client_dates = False
         self.canonical = []
         self.alternates = []
         self.switch = []
@@ -53,13 +64,25 @@ class Page(HTMLParser):
         elif tag == "meta" and self.in_head:
             if attrs.get("property") == "og:locale":
                 self.locale = attrs.get("content", "")
+            elif attrs.get("property") == "og:image":
+                self.og_image = attrs.get("content", "")
             elif attrs.get("name") == "robots":
                 self.noindex |= "noindex" in attrs.get("content", "").lower()
-            elif attrs.get("name") == "language-switcher":
-                self.switch.append((attrs.get("data-lang"), attrs.get("content")))
+        elif tag == "input" and attrs.get("id") == "search-input":
+            self.search_input = (attrs.get("aria-label"), attrs.get("placeholder"))
+        elif tag == "section" and "lang" in attrs:
+            self.section_languages.add(attrs["lang"])
+        elif "data-ts" in attrs:
+            self.has_client_dates = True
+        elif tag == "time" and "datetime" in attrs:
+            self.dates.append(attrs["datetime"])
         elif tag == "a":
-            if "nav-link" in attrs.get("class", "").split():
-                self.nav_links.add(attrs.get("href"))
+            href = attrs.get("href")
+            self.links.add(href)
+            if attrs.get("id") == "language-switcher":
+                self.switch.append((attrs.get("hreflang"), href, attrs.get("aria-label")))
+            if self.in_sidebar and "nav-link" in attrs.get("class", "").split():
+                self.nav_links.add(href)
         elif tag == "script" and "src" in attrs:
             self.scripts.add(urlsplit(attrs["src"]).path)
 
@@ -68,6 +91,10 @@ class Page(HTMLParser):
             self.in_head = False
         elif tag == "aside":
             self.in_sidebar = False
+
+    def handle_data(self, data):
+        if self.in_sidebar:
+            self.sidebar_text.add(data.strip())
 
 
 def require(condition, message):
@@ -92,19 +119,37 @@ def check_site(root):
             require(path in pages, f"Missing page: {path}")
             require(dict(pages[path].alternates) == alternates, f"Wrong language pair: {path}")
 
+    for route, (labels, search, image) in HOME_UI.items():
+        page = pages[route]
+        require(labels <= page.sidebar_text, f"Sidebar labels use the wrong language: {route}")
+        require(page.search_input == (search, search + "..."), f"Search input uses the wrong language: {route}")
+        require(urlsplit(page.og_image).path.endswith("/" + image), f"Wrong social preview image: {route}")
+
+    for route, languages, links in (
+        ("/404.html", {"ko", "en"}, {"/", "/en/"}),
+        ("/en/404.html", {"en"}, {"/en/"}),
+    ):
+        require(route in pages, f"Missing error page: {route}")
+        page = pages[route]
+        require(page.noindex and languages == page.section_languages and links <= page.links,
+                f"Missing localized 404 content: {route}")
+
     for route, page in pages.items():
         if not (page.has_sidebar or page.switch or page.alternates):
             continue
 
         english = route.startswith("/en/")
         lang, other_lang = ("en", "ko") if english else ("ko", "en")
+        localized_route = route.removeprefix("/en") if english else route
         require(page.lang == lang, f"Wrong HTML language: {route}")
         if english:
             require(page.locale == "en_US", f"Wrong Open Graph locale: {route}")
             require("/en/app.min.js" not in page.scripts, f"Unexpected English PWA app: {route}")
 
+        is_home_fallback = True
         target = "/" if english else "/en/"
         if page.alternates:
+            is_home_fallback = False
             alternates = dict(page.alternates)
             require(len(page.alternates) == 3 and alternates.keys() == {"ko", "en", "x-default"}
                     and alternates["x-default"] == alternates["ko"],
@@ -117,9 +162,23 @@ def check_site(root):
             require(other_url == ORIGIN + target and other_page and other_page.lang == other_lang
                     and dict(other_page.alternates) == alternates,
                     f"Missing or non-reciprocal hreflang target: {route} -> {other_url}")
+        elif re.fullmatch(r"/(categories|tags)/[^/]+/", localized_route):
+            archive_target = localized_route if english else "/en" + localized_route
+            if archive_target in pages:
+                is_home_fallback = False
+                target = archive_target
+
+        if localized_route.startswith("/posts/"):
+            require(page.dates and all(date.endswith("+09:00") for date in page.dates),
+                    f"Missing Seoul date on post: {route}")
+        require(not page.has_client_dates, f"Browser can override site date: {route}")
+
+        switch_label = ("Korean home" if is_home_fallback else "Korean") if english else (
+            "영어 홈" if is_home_fallback else "영어"
+        )
         switcher_script = "/en/assets/js/language-switcher.js" if english else "/assets/js/language-switcher.js"
-        require(page.switch == [(other_lang, target)] and target in pages,
-                f"Invalid language switch metadata: {route} -> {target}")
+        require(page.switch == [(other_lang, target, switch_label)] and target in pages,
+                f"Invalid rendered language switch link: {route} -> {target}")
         require(switcher_script in page.scripts,
                 f"Missing language switcher script: {route} -> {switcher_script}")
 

@@ -11,7 +11,9 @@
   var FONT_FAMILY =
     "'Pretendard Variable', Pretendard, -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Malgun Gothic', sans-serif";
 
-  var isEn = /^en\b/i.test(document.documentElement.lang || '');
+  var pageLocale = document.documentElement.lang || 'en';
+  var isEn = /^en\b/i.test(pageLocale);
+  var zoomFormat = new Intl.NumberFormat(pageLocale, { style: 'percent' });
 
   var UI = isEn
     ? {
@@ -26,7 +28,9 @@
         viewCode: 'View code',
         hideCode: 'Hide code',
         copy: 'Copy',
-        copied: 'Copied'
+        copied: 'Copied',
+        copyFailed: 'Copy failed',
+        renderFailed: 'The diagram could not be displayed. The source is available below.'
       }
     : {
         defaultLabel: '다이어그램',
@@ -40,7 +44,9 @@
         viewCode: '코드 보기',
         hideCode: '코드 닫기',
         copy: '복사',
-        copied: '복사됨'
+        copied: '복사됨',
+        copyFailed: '복사 실패',
+        renderFailed: '다이어그램을 표시할 수 없습니다. 아래에서 코드를 확인할 수 있습니다.'
       };
 
   var DIAGRAM_LABELS = [
@@ -285,7 +291,7 @@
       '    <span class="mermaid-lightbox-title"></span>' +
       '    <div class="mermaid-lightbox-controls">' +
       '      <button type="button" class="mermaid-card-btn" data-action="zoom-out" aria-label="' + UI.zoomOutAria + '">−</button>' +
-      '      <span class="mermaid-lightbox-zoom">100%</span>' +
+      '      <span class="mermaid-lightbox-zoom"></span>' +
       '      <button type="button" class="mermaid-card-btn" data-action="zoom-in" aria-label="' + UI.zoomInAria + '">+</button>' +
       '      <button type="button" class="mermaid-card-btn" data-action="reset">' + UI.reset + '</button>' +
       '      <button type="button" class="mermaid-card-btn mermaid-lightbox-close" data-action="close" aria-label="' + UI.close + '">' + UI.close + '</button>' +
@@ -315,7 +321,7 @@
     function applyTransform() {
       state.canvas.style.transform =
         'translate(' + state.tx + 'px, ' + state.ty + 'px) scale(' + state.scale + ')';
-      state.zoomEl.textContent = Math.round(state.scale * 100) + '%';
+      state.zoomEl.textContent = zoomFormat.format(state.scale);
     }
 
     function setScale(next) {
@@ -416,43 +422,53 @@
     return state;
   }
 
+  function showRenderError(item) {
+    var fallback = document.createElement('div');
+    fallback.className = 'w-100';
+    var message = document.createElement('p');
+    message.setAttribute('role', 'status');
+    message.textContent = UI.renderFailed;
+    var source = document.createElement('pre');
+    source.className = 'mermaid-fallback';
+    source.textContent = item.source;
+    fallback.append(message, source);
+    item.stage.replaceChildren(fallback);
+    item.zoom.disabled = true;
+  }
+
   function renderOne(item, seq) {
     var id = 'mmd-svg-' + item.idx + '-' + seq;
-    try {
-      var res = window.mermaid.render(id, item.source);
-      Promise.resolve(res)
-        .then(function (out) {
-          var svg = typeof out === 'string' ? out : out && out.svg;
-          if (!svg) return;
-          item.stage.innerHTML = svg;
-          if (out && typeof out.bindFunctions === 'function') {
-            out.bindFunctions(item.stage);
-          }
-          var svgEl = item.stage.querySelector('svg');
-          if (svgEl) {
-            svgEl.style.height = 'auto';
-          }
-        })
-        .catch(function () {
-          item.stage.innerHTML = '<pre class="mermaid-fallback"></pre>';
-          item.stage.firstChild.textContent = item.source;
-        });
-    } catch (err) {
-      item.stage.innerHTML = '<pre class="mermaid-fallback"></pre>';
-      item.stage.firstChild.textContent = item.source;
-    }
+    Promise.resolve()
+      .then(function () { return window.mermaid.render(id, item.source); })
+      .then(function (out) {
+        if (seq !== renderSeq) return;
+        var svg = typeof out === 'string' ? out : out && out.svg;
+        if (!svg) throw new Error('Missing Mermaid SVG');
+        item.stage.innerHTML = svg;
+        if (out && typeof out.bindFunctions === 'function') {
+          out.bindFunctions(item.stage);
+        }
+        var svgEl = item.stage.querySelector('svg');
+        if (svgEl) svgEl.style.height = 'auto';
+        item.zoom.disabled = !svgEl;
+      })
+      .catch(function () {
+        if (seq === renderSeq) showRenderError(item);
+      });
   }
 
   function renderAll(force) {
-    if (typeof window.mermaid === 'undefined' || typeof window.mermaid.initialize !== 'function') {
-      return;
-    }
     var dark = isDarkMode();
     if (!force && lastDark === dark) return;
     lastDark = dark;
     renderSeq += 1;
 
-    window.mermaid.initialize(buildMermaidConfig(dark));
+    try {
+      window.mermaid.initialize(buildMermaidConfig(dark));
+    } catch (err) {
+      items.forEach(showRenderError);
+      return;
+    }
     var currentSeq = renderSeq;
     items.forEach(function (item) {
       renderOne(item, currentSeq);
@@ -484,6 +500,7 @@
     zoomBtn.type = 'button';
     zoomBtn.className = 'mermaid-card-btn';
     zoomBtn.textContent = UI.zoom;
+    zoomBtn.disabled = true;
     zoomBtn.title = UI.zoomTitle;
 
     var toggleBtn = document.createElement('button');
@@ -521,18 +538,28 @@
     copyBtn.type = 'button';
     copyBtn.className = 'mermaid-card-btn';
     copyBtn.textContent = UI.copy;
+    var copyStatus = document.createElement('span');
+    copyStatus.setAttribute('role', 'status');
+    copyStatus.className = 'visually-hidden';
+    var copyTimer;
+
     copyBtn.addEventListener('click', function () {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(source).then(function () {
-          copyBtn.textContent = UI.copied;
-          setTimeout(function () {
-            copyBtn.textContent = UI.copy;
-          }, 1500);
+      copyBtn.disabled = true;
+      copyStatus.textContent = '';
+      clearTimeout(copyTimer);
+      Promise.resolve()
+        .then(function () { return navigator.clipboard.writeText(source); })
+        .then(function () { return UI.copied; }, function () { return UI.copyFailed; })
+        .then(function (message) {
+          copyBtn.textContent = message;
+          copyStatus.textContent = message;
+          copyBtn.disabled = false;
+          copyTimer = setTimeout(function () { copyBtn.textContent = UI.copy; }, 2500);
         });
-      }
     });
     sourceBar.appendChild(sourceLabel);
     sourceBar.appendChild(copyBtn);
+    sourceBar.appendChild(copyStatus);
 
     var pre = document.createElement('pre');
     var code = document.createElement('code');
@@ -562,16 +589,12 @@
       idx: idx,
       source: source,
       figure: figure,
-      stage: stage
+      stage: stage,
+      zoom: zoomBtn
     };
   }
 
   function enhanceMermaidBlocks() {
-    if (typeof window.mermaid === 'undefined') return;
-
-    // Prevent Chirpy's default startOnLoad from rendering with ugly default theme
-    window.mermaid.initialize(buildMermaidConfig(isDarkMode()));
-
     var targets = [];
 
     // Case 1: Chirpy post.min.js already converted <pre><code class="language-mermaid"> into <pre class="mermaid">

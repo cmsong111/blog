@@ -1,5 +1,7 @@
 {%- if page.alt_url -%}
   {{- page.alt_url -}}
+{%- elsif include.navigation and page.archive_alt_url -%}
+  {{- page.archive_alt_url -}}
 {%- elsif page.layout == 'home' -%}
   {%- assign home_path = page.url | strip_index -%}
   {%- if home_path == '/' -%}

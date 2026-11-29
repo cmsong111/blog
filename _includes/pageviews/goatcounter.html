@@ -1,0 +1,25 @@
+<!-- Display GoatCounter pageviews -->
+<script>
+  document.addEventListener('DOMContentLoaded', () => {
+    const views = document.getElementById('pageviews');
+    if (!views) return;
+
+    const path = location.pathname.replace(/\/$/, '');
+    const url = `https://{{ site.analytics.goatcounter.id }}.goatcounter.com/counter/${encodeURIComponent(path)}.json`;
+
+    fetch(url)
+      .then((response) => {
+        if (!response.ok) throw new Error('GoatCounter request failed');
+        return response.json();
+      })
+      .then((data) => {
+        const count = data.count.replace(/\D/g, '');
+        if (!count) throw new Error('Missing GoatCounter count');
+        views.textContent = new Intl.NumberFormat(document.documentElement.lang).format(count);
+      })
+      .catch(() => {
+        views.textContent = '—';
+        views.title = {{ site.data.ui[site.lang].pageviews_unavailable | jsonify }};
+      });
+  });
+</script>

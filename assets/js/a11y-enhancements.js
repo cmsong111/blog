@@ -31,9 +31,27 @@
     document.body.insertBefore(skipLink, document.body.firstChild);
   }
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', injectSkipLink);
-  } else {
+  function enhanceAccessibility() {
     injectSkipLink();
+
+    var topbar = document.querySelector('[data-category-toggle-label]');
+    if (!topbar) return;
+
+    var label = topbar.getAttribute('data-category-toggle-label');
+    document.querySelectorAll('.card.categories a.category-trigger').forEach(function (trigger) {
+      var category = trigger.closest('.card-header').querySelector('a');
+      if (category) {
+        trigger.setAttribute('aria-label', label.replace(':CATEGORY', function () {
+          return category.textContent.trim();
+        }));
+        trigger.setAttribute('aria-controls', trigger.hash.slice(1));
+      }
+    });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', enhanceAccessibility);
+  } else {
+    enhanceAccessibility();
   }
 })();

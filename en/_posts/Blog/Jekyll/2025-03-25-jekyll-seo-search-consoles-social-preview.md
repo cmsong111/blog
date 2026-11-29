@@ -7,7 +7,7 @@ alt_url: /posts/jekyll-seo-search-consoles-social-preview/
 mermaid: true
 image:
   path: /assets/images/2025-03-25/sns-opengraph-card-preview.png
-  alt: OpenGraph rich link preview card rendered in messenger apps
+  alt: Open Graph link preview with the Korean blog title and description
 ---
 
 > Writing a thorough troubleshooting post does little good if search engines never index it or if link previews show up as bare URLs in Slack and messaging apps. This guide covers registering a Jekyll Chirpy blog with Google, Bing, and Naver, injecting extra verification tags cleanly via `_includes/metadata-hook.html`, verifying `sitemap.xml`, and configuring OpenGraph preview cards.
@@ -181,8 +181,8 @@ Confirm that your verification tokens and absolute `og:image` URL appear inside 
 
 Next, paste a post URL into a private Slack channel or messenger chat to check how the card renders.
 
-![OpenGraph large thumbnail preview cards rendered in messenger apps](/assets/images/2025-03-25/sns-opengraph-card-preview.png)
-_Figure 3. OpenGraph preview card displaying the post title, description, and cover image._
+![Open Graph link preview with a large cover image and Korean site metadata](/assets/images/2025-03-25/sns-opengraph-card-preview.png)
+_Figure 3. A link preview from the Korean edition with the site title, description, and cover image._
 
 If you updated an image or description and the old preview is stuck, flush the platform's OpenGraph cache:
 

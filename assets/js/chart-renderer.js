@@ -9,11 +9,22 @@
 (function () {
   'use strict';
 
-  var isEn = /^en\b/i.test(document.documentElement.lang || '');
+  var pageLocale = document.documentElement.lang || 'en';
+  var isEn = /^en\b/i.test(pageLocale);
 
   var UI = isEn
-    ? { viewJson: 'View JSON', hideJson: 'Hide JSON' }
-    : { viewJson: 'JSON 보기', hideJson: 'JSON 닫기' };
+    ? {
+        viewJson: 'View JSON',
+        hideJson: 'Hide JSON',
+        fallbackTitle: 'Chart',
+        renderFailed: 'The chart could not be displayed. The source is available below.'
+      }
+    : {
+        viewJson: 'JSON 보기',
+        hideJson: 'JSON 닫기',
+        fallbackTitle: '차트',
+        renderFailed: '차트를 표시할 수 없습니다. 아래에서 원본을 확인할 수 있습니다.'
+      };
 
   var FONT_FAMILY =
     "'Pretendard Variable', Pretendard, -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Malgun Gothic', sans-serif";
@@ -184,6 +195,7 @@
     var nonCartesian = isPie || isRadar;
 
     config.options = config.options || {};
+    config.options.locale = config.options.locale || pageLocale;
     config.options.responsive = true;
     config.options.maintainAspectRatio = false;
 
@@ -374,14 +386,23 @@
     return null;
   }
 
+  function showRenderError(block) {
+    var status = document.createElement('p');
+    status.className = 'text-muted';
+    status.setAttribute('role', 'status');
+    status.textContent = UI.renderFailed;
+    block.before(status);
+  }
+
   function renderCharts() {
+    var blocks = document.querySelectorAll('.chart-js');
     if (typeof window.Chart === 'undefined') {
+      blocks.forEach(showRenderError);
       return;
     }
 
     var tokens = themeTokens();
     syncGlobalDefaults(tokens);
-    var blocks = document.querySelectorAll('.chart-js');
     blocks.forEach(function (block, idx) {
       var codeEl =
         block.querySelector('td.rouge-code pre') ||
@@ -393,11 +414,16 @@
       try {
         config = JSON.parse(codeEl.textContent);
       } catch (err) {
+        showRenderError(block);
+        return;
+      }
+      if (!config || typeof config !== 'object' || Array.isArray(config)) {
+        showRenderError(block);
         return;
       }
 
-      var titleText = extractTitle(config);
-      var chartType = (config.type || 'chart').toUpperCase();
+      var titleText = extractTitle(config) || UI.fallbackTitle;
+      var chartType = typeof config.type === 'string' ? config.type.toUpperCase() : 'CHART';
       var sourceId = 'chart-source-' + idx;
 
       var figure = document.createElement('figure');
@@ -408,7 +434,7 @@
 
       var titleEl = document.createElement('span');
       titleEl.className = 'chart-card-title';
-      titleEl.textContent = titleText || chartType + ' Chart';
+      titleEl.textContent = titleText;
 
       var actions = document.createElement('div');
       actions.className = 'chart-card-actions';
@@ -437,7 +463,7 @@
       }
 
       var canvas = document.createElement('canvas');
-      canvas.setAttribute('aria-label', titleText || chartType + ' Chart');
+      canvas.setAttribute('aria-label', titleText);
       canvas.setAttribute('role', 'img');
       body.appendChild(canvas);
       figure.appendChild(body);
@@ -455,13 +481,21 @@
       });
 
       block.parentNode.insertBefore(figure, block);
+      try {
+        var chart = new window.Chart(canvas.getContext('2d'), applyTheme(config, tokens));
+        instances.push(chart);
+      } catch (err) {
+        var partialChart = window.Chart.getChart(canvas);
+        if (partialChart) partialChart.destroy();
+        figure.remove();
+        showRenderError(block);
+        return;
+      }
+
       block.classList.remove('chart-js');
       block.classList.add('chart-source-block');
       sourceWrap.appendChild(block);
       figure.appendChild(sourceWrap);
-
-      var chart = new window.Chart(canvas.getContext('2d'), applyTheme(config, tokens));
-      instances.push(chart);
     });
 
     if (instances.length > 0) {

@@ -7,7 +7,7 @@ alt_url: /posts/chirpy-toc-always-open/
 mermaid: true
 image:
   path: /assets/images/2025-03-02/after.png
-  alt: Jekyll Chirpy right-hand table of contents kept permanently expanded
+  alt: Expanded Chirpy table of contents with Korean headings
 ---
 
 > On long technical posts, the right-hand table of contents (TOC) acts as a live outline. By default, Jekyll Chirpy collapses inactive subsections as you scroll, hiding the rest of the structure. Here is why that happens inside `tocbot` and how to keep the TOC permanently expanded using Chirpy's official SCSS override entry point.
@@ -28,8 +28,10 @@ Once I started writing longer troubleshooting and architecture posts, the defaul
 
 | Before (Chirpy default) | After (always expanded) |
 | :---: | :---: |
-| ![Chirpy TOC with inactive subsections collapsed](/assets/images/2025-03-02/before.png) | ![Chirpy TOC with all headings expanded](/assets/images/2025-03-02/after.png) |
+| ![Korean table of contents with inactive subsections collapsed](/assets/images/2025-03-02/before.png) | ![Korean table of contents with all headings expanded](/assets/images/2025-03-02/after.png) |
 | *Inactive subsections collapse as you scroll* | *The full post outline stays visible at all times* |
+
+_Figure 1. The same post on the Korean edition before and after the TOC change._
 
 I wanted the entire heading tree visible at a glance while keeping the active-section highlight as you scroll.
 

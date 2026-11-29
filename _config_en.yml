@@ -7,6 +7,7 @@ alternate_language_home: /
 title: Namju's Commit Log
 tagline: Engineering notes, troubleshooting, and things learned along the way.
 description: Notes on backend engineering, infrastructure, and lessons from building software.
+social_preview_image: /assets/img/og-default-en.png
 
 social:
   name: Namju Kim

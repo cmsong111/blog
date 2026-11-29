@@ -1,0 +1,20 @@
+{%- capture alternate_path -%}{% include alternate-language-url.html navigation=true %}{%- endcapture -%}
+{%- assign switch_language = site.data.ui[site.lang].switch_language -%}
+{%- if alternate_path == empty -%}
+  {%- assign alternate_path = site.alternate_language_home -%}
+  {%- assign switch_language = site.data.ui[site.lang].switch_language_home -%}
+{%- endif -%}
+{%- assign target_lang = 'en' -%}
+{%- if site.lang == 'en' -%}
+  {%- assign target_lang = 'ko' -%}
+{%- endif -%}
+<a
+  id="language-switcher"
+  class="btn btn-link"
+  href="{{ alternate_path | escape }}"
+  hreflang="{{ target_lang }}"
+  aria-label="{{ switch_language | escape }}"
+  title="{{ switch_language | escape }}"
+>
+  <i class="fas fa-globe" aria-hidden="true"></i>
+</a>

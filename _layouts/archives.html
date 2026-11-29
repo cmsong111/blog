@@ -1,0 +1,25 @@
+---
+layout: page
+---
+
+{% include lang.html %}
+{% assign month_format = site.data.locales[lang].df.archives.strftime | default: '/ %m' %}
+
+<div id="archives" class="pl-xl-3">
+  {% for post in site.posts %}
+    {% assign site_date = post.date | site_time %}
+    {% assign year = site_date | date: '%Y' %}
+    {% if year != last_year %}
+      {% unless forloop.first %}</ul>{% endunless %}
+      <time class="year lead d-block">{{ year }}</time>
+      <ul class="list-unstyled">
+      {% assign last_year = year %}
+    {% endif %}
+    <li>
+      <span class="date day">{{ site_date | date: '%d' }}</span>
+      <span class="date month small text-muted ms-1">{{ site_date | date: month_format }}</span>
+      <a href="{{ post.url | relative_url }}">{{ post.title }}</a>
+    </li>
+    {% if forloop.last %}</ul>{% endif %}
+  {% endfor %}
+</div>

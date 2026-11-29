@@ -7,7 +7,7 @@ alt_url: /posts/config-chirpy/
 mermaid: true
 image:
   path: /assets/images/2025-03-02/sidebar-profile-config.png
-  alt: Jekyll Chirpy sidebar profile and social links configuration
+  alt: Chirpy sidebar profile on the Korean edition of the blog
 ---
 
 > Jekyll Chirpy controls almost all site-wide branding, localization, comments, and analytics from a single `_config.yml` file at the project root. This guide covers the four core configuration blocks you should set right after initializing your repository.
@@ -89,8 +89,8 @@ social:
 avatar: /assets/img/avatar.png # Local path or full image URL
 ```
 
-![Chirpy sidebar showing avatar, title, tagline, and social icons](/assets/images/2025-03-02/sidebar-profile-config.png)
-_Figure 1. Chirpy left sidebar after configuring author metadata, avatar, and social links._
+![Chirpy sidebar showing the avatar, Korean title, and Korean tagline](/assets/images/2025-03-02/sidebar-profile-config.png)
+_Figure 1. The sidebar on the Korean edition after I configured the author metadata, avatar, and social links._
 
 Two small details to keep in mind:
 - The first entry in `social.links` becomes the default target when a reader clicks your name in the footer or JSON-LD author schema.
