@@ -42,7 +42,7 @@ Jekyll과 Chirpy Gem으로 한국어와 영어 사이트를 각각 빌드하고,
 ### Phase 1. 영어 설정과 컬렉션
 
 - `_config_en.yml`에 `lang: en`, `locale: en_US`, `baseurl: /en`, `collections_dir: en`, `pwa.enabled: false`를 설정합니다. 영어 `title`, `tagline`, `description`, `social.name`, `author.name`을 지정하고, `author.url`은 `https://namju.kim/en/about/`로 설정합니다.
-- `_config.yml`의 `exclude`에 `en`을 추가합니다. Jekyll은 설정 파일 간 `exclude` 배열을 교체하므로, 영어 오버라이드에는 기존 공통 제외 목록 전체와 영어 빌드에서 제외할 루트 전용 항목(`_posts`, `_drafts`, `robots.txt`, `ads.txt`)을 명시합니다. 영어 탭은 `collections_dir: en`으로 선택합니다. Jekyll은 영어 탭에도 `_tabs/` 기준으로 제외 규칙을 적용하므로, 영어 제외 목록에서 `_tabs`와 `en`을 빼둡니다. 공통 제외 항목을 변경할 때 두 목록을 함께 갱신합니다.
+- `_config.yml`의 `exclude`에 `en`을 추가합니다. Jekyll은 설정 파일 간 `exclude` 배열을 교체하므로, 영어 오버라이드에는 기존 공통 제외 목록 전체와 영어 빌드에서 제외할 루트 전용 항목(`_posts`, `_drafts`, `ads.txt`)을 명시합니다. 영어 탭은 `collections_dir: en`으로 선택합니다. Jekyll은 영어 탭에도 `_tabs/` 기준으로 제외 규칙을 적용하므로, 영어 제외 목록에서 `_tabs`와 `en`을 빼둡니다. 공통 제외 항목을 변경할 때 두 목록을 함께 갱신합니다.
 - 한국어 PWA의 `pwa.cache.deny_paths`에 `/en`을 추가합니다. 최종 산출물에서 루트 서비스 워커의 캐시 제외 동작과 영어 페이지의 서비스 워커 미등록을 확인합니다.
 - `en/_tabs/`에 `about.md`, `archives.md`, `categories.md`, `tags.md`를 작성합니다. 영문 글은 `en/_posts/{대분류}/{중분류}/YYYY-MM-DD-slug.md`에 둡니다.
 
@@ -58,7 +58,7 @@ Jekyll과 Chirpy Gem으로 한국어와 영어 사이트를 각각 빌드하고,
 - `metadata-hook.html`에서 현재 페이지는 `page.url | absolute_url`에 `strip_index`를 적용하고, 번역 대상은 `site.url`과 `alt_url`을 결합합니다. `alt_url`에는 공개 경로에 필요한 접두사가 이미 포함되어 있으므로 Jekyll의 `relative_url`과 `absolute_url` 필터 적용 대상에서 제외합니다.
 - 두 번역 페이지의 `<head>`에 동일한 `ko`, `en`, `x-default` 절대 URL 세트를 출력합니다. `x-default`는 해당 쌍의 한국어 URL을 가리킵니다. 각 페이지의 canonical은 자기 URL을 가리키며, 대응 페이지가 없는 글에는 `hreflang`을 출력하지 않습니다.
 - 기존 `_includes/topbar.html`에 키보드로 접근할 수 있는 언어 전환 링크를 렌더링합니다. 스크립트가 로드되면 사이드바의 테마 전환 옆으로 옮깁니다. 대응 페이지가 없으면 링크에 홈 이동임을 표시합니다.
-- 루트 `robots.txt`에 `https://namju.kim/sitemap.xml`과 `https://namju.kim/en/sitemap.xml`을 모두 명시합니다. 각 사이트맵은 해당 언어 빌드의 색인 대상 URL을 담습니다.
+- 저장소의 `assets/robots.txt`는 같은 경로의 Chirpy 파일을 대체하고 공개 경로 `/robots.txt`에 출력됩니다. 루트 `robots.txt`에 한국어와 영어 사이트맵 URL을 모두 표시합니다.
 
 ### Phase 4. CI와 배포 산출물
 
@@ -70,7 +70,7 @@ Jekyll과 Chirpy Gem으로 한국어와 영어 사이트를 각각 빌드하고,
   bundle exec jekyll build -d "$en_dest" --config _config.yml,_config_prod.yml,_config_ci.yml,_config_en.yml
   ```
 
-- 영어 결과를 `$pages_dest/en/`으로 복사할 때 `assets/images/`, `robots.txt`, `ads.txt`를 제외합니다. `rsync` 필터는 영어 산출물 루트를 기준으로 적용합니다. 이 단계에서 플러그인이 재생성한 영어 `robots.txt`도 걸러냅니다. 영어의 CSS·JS 등은 `/en/assets/…`에서 제공합니다. 이미지 원본은 빌드 중 크기 계산에 사용할 수 있게 두고, 프로덕션 영어 페이지에서 CDN URL을 사용하는지 확인합니다. CDN을 사용하지 않는 로컬 병합 결과에는 영어 이미지도 포함합니다.
+- 영어 결과를 `$pages_dest/en/`으로 복사할 때 `assets/images/`, `robots.txt`, `ads.txt`를 제외합니다. `rsync` 필터는 영어 산출물 루트를 기준으로 적용합니다. 영어 빌드의 `robots.txt`는 이 단계에서 제외돼 배포 결과의 루트에만 남습니다. 영어의 CSS·JS 등은 `/en/assets/…`에서 제공합니다. 이미지 원본은 빌드 중 크기 계산에 사용할 수 있게 두고, 프로덕션 영어 페이지에서 CDN URL을 사용하는지 확인합니다. CDN을 사용하지 않는 로컬 병합 결과에는 영어 이미지도 포함합니다.
 - 병합 후 기존 HTMLProofer 검사와 별도의 SEO 검사를 실행하고, 모두 통과한 산출물만 업로드합니다. `qa_check.py`는 `en/_posts/`까지 검사하도록 확장해 Front Matter, 이미지 경로, Mermaid를 검사합니다. 번역 대상의 실재 여부와 상호 참조는 최종 HTML에서 검사합니다.
 
 ### Phase 5. 파일럿 발행

@@ -1,0 +1,10 @@
+---
+permalink: /robots.txt
+---
+User-agent: *
+Disallow: /norobots/
+
+Sitemap: {{ '/sitemap.xml' | absolute_url }}
+{%- unless site.lang == 'en' %}
+Sitemap: {{ '/en/sitemap.xml' | absolute_url }}
+{%- endunless %}

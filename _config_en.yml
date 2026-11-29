@@ -39,5 +39,4 @@ exclude:
   - "package*.json"
   - _posts
   - _drafts
-  - robots.txt
   - ads.txt
