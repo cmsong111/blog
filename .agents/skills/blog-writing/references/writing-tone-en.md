@@ -96,7 +96,7 @@ Use **4–7 top-level `<h2>` (`##`) sections** so both the Chirpy TOC and manual
 1. **Opening summary (`> ...`)**: Why this tool/approach is useful and what you'll build.
 2. **`## Why this approach`**: Context, comparison table against alternatives, and **when not to use it**.
 3. **`## Project setup`**: Versions, `build.gradle.kts`, `application.yml`, or `compose.yaml`.
-4. **`## Step 1: ...` / `## Step 2: ...`**: Focused implementation steps with complete, copy-pasteable snippets.
+4. Show the core snippets from the tested example. Tell readers where each snippet goes and what it needs to run.
 5. **`## Verification`**: Running tests, sample requests, or inspecting output.
 6. **`## Production caveats and summary`**: Edge cases, checklist, and references.
 
@@ -123,7 +123,7 @@ When adapting an existing post from `_posts/` into `en/_posts/`:
 2. **Keep technical depth intact**:
    - Preserve all version numbers, internals, benchmarks, error logs, trade-off tables, and production caveats. Do not condense a detailed Korean post into a thin English summary.
 3. **Localize code comments, diagrams, charts, and captions**:
-   - Translate Korean comments inside code blocks, Mermaid node/edge labels, Chart.js titles/labels, and terminal output mockups into concise English.
+   - Translate Korean comments inside code blocks, Mermaid node and edge labels, and Chart.js titles and labels into concise English. Keep captured terminal output faithful to the run and explain it in the caption.
    - Replace `_그림 1. ..._` captions with `_Figure 1. ..._`.
    - Use English alt text on all images.
 4. **Adapt external references**:
@@ -165,7 +165,9 @@ When adapting an existing post from `_posts/` into `en/_posts/`:
 - [ ] **Voice check**: Reads like a calm, direct first-person engineer (Namju Kim), with natural contractions and active voice—no stiff third-person or chatty slang.
 - [ ] **Zero AI-slop scan**: No banned filler openers (`"In today's..."`, `"Let's dive in"`), no hype words (`"seamlessly"`, `"robust"`, `"game-changer"`, `"leverage"`), and no clickbait title.
 - [ ] **Title & description**: Sentence-case title (40–65 chars), concise meta description (100–160 chars), opening blockquote summary (`> ...`), and 4–7 `<h2>` sections.
-- [ ] **Technical depth**: Includes environment/versions, one-layer-deeper internals, trade-off table + "when not to use it", copy-pasteable code or diagnostic commands, and production caveats + checklist.
+- [ ] **Technical depth** includes the relevant internals, trade-offs, and production caveats.
+- [ ] For posts that explain executable behavior, follow section 1.E of the [blog-writing skill](../SKILL.md). Run a minimal example, report the versions and observed result, publish only the relevant snippets, and remove the temporary project.
+- [ ] For UI examples, capture the running interface. Include an external service screenshot or API result when it supports a claim. Label the environment in the caption and check the final image for sensitive data.
 - [ ] **Full localization**: Code comments, Mermaid labels, Chart.js labels, image `alt` text, and `_Figure N. ..._` captions are all in clean English (no leftover Korean strings).
 - [ ] **Multilingual metadata**: `categories` omitted (auto-injected from `en/_posts/{Cat}/{Sub}/`), 3–5 lowercase `kebab-case` tags from `tag-taxonomy.md`, reciprocal `alt_url` set on both KO and EN posts if paired (or omitted if EN-only), and valid `/en/posts/...` internal links.
 - [ ] **Automated verification**: Both `python3 .agents/skills/blog-writing/scripts/qa_check.py` and the dual-build verification in `SKILL.md` Section 5 (KO + EN build with `rsync` merge, `htmlproofer`, and `python3 tools/check-multilingual.py /tmp/_site`) pass with 0 errors.
