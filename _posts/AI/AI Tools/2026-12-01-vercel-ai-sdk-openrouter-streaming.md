@@ -1,0 +1,65 @@
+---
+title: "Vercel AI SDK로 릴리스 노트 요약을 실시간으로 보여주기"
+description: "Next.js와 Vercel AI SDK 7에서 OpenRouter 무료 라우터로 Jekyll 릴리스 노트를 요약했습니다. 수신 중과 완료 화면, 실제 모델과 비용이 담긴 로그를 확인합니다."
+date: 2026-12-01 00:00:00 +0900
+tags: [ai, llm, typescript, sse]
+alt_url: /en/posts/vercel-ai-sdk-openrouter-streaming/
+---
+
+> Jekyll 4.4.0 릴리스 노트를 입력하면 요약이 도착하는 순서대로 브라우저에 표시됩니다. Next.js의 서버 라우트에서 OpenRouter를 호출하고, Vercel AI SDK 7의 스트리밍 응답을 `useChat`으로 받았습니다.
+
+> 실행 환경은 Node.js 22.23.3, Next.js 16.4.6, `ai` 7.0.185, `@ai-sdk/react` 4.0.190, `@openrouter/ai-sdk-provider` 3.1.0입니다.
+{: .prompt-info }
+
+## 릴리스 노트 요약을 브라우저로 옮기기
+
+[두 모델에 같은 릴리스 노트를 보낸 실습](/posts/openrouter-compare-models/)에서 쓴 Jekyll 4.4.0 발췌문을 입력란에 미리 채웠습니다. 이번에는 요약을 기다리는 동안 일부 문장부터 읽을 수 있게 했습니다. 브라우저는 `/api/chat`에 텍스트를 보내고, Next.js 서버가 OpenRouter에 요청합니다. 서버는 모델 출력을 UI 메시지 이벤트로 돌려주고, 브라우저가 도착한 이벤트를 반영합니다.
+
+| 화면에서 필요한 동작 | 쓰는 방식 |
+| --- | --- |
+| 응답을 다 받은 뒤 결과 한 건 표시 | 일반 HTTP 응답 |
+| 생성 중 텍스트와 요청 상태 표시 | AI SDK의 UI 메시지 스트림과 `useChat` |
+
+요약은 화면에서 읽는 텍스트로 받습니다. 결과를 다음 프로그램으로 넘길 때는 [JSON 스키마로 응답을 검증한 예제](/posts/openrouter-json-schema-structured-output/)처럼 필드와 타입을 확인하는 단계가 필요합니다.
+
+## 무료 모델로 실행한 조건
+
+로컬 테스트 앱에서 OpenRouter 워크스페이스의 **키** 메뉴를 열어 1시간 후 만료되는 실습 키를 발급했습니다. 키는 Next.js 서버에서만 읽도록 했습니다. 브라우저가 전송하는 데이터는 입력란의 릴리스 노트이며, 모델 호출은 서버에서 처리합니다. [OpenRouter 키 발급](https://learn.openrouter.ai/courses/first-request/create-an-api-key)
+
+요청에는 `openrouter/free`를 지정했습니다. 이 ID는 요청에 맞는 가용 무료 모델을 고르는 라우터라 실행마다 선택되는 모델이 달라질 수 있습니다. 요청 한도도 적용됩니다. 화면에는 요청한 ID를 표시하고, 실제로 응답한 모델은 OpenRouter 로그에서 확인했습니다. [무료 모델 라우터](https://openrouter.ai/docs/guides/routing/routers/free-router)
+
+## 서버에서 UI 메시지 스트림 반환하기
+
+서버는 사용자 메시지 한 건에서 비어 있지 않은 텍스트를 읽었습니다. 입력란에도 길이 제한을 뒀고 서버에서 같은 기준을 검사했습니다. 검사를 통과한 텍스트는 모델 메시지로 변환해 OpenRouter로 전송했습니다. 브라우저 연결이 끊기면 모델 호출에도 취소 신호를 전달하도록 연결했습니다.
+
+서버에서 받은 모델 스트림을 `toUIMessageStream`으로 UI 메시지 이벤트로 바꿨습니다. `createUIMessageStreamResponse`는 그 이벤트를 서버 전송 이벤트(SSE) 응답으로 보냅니다. Next.js 라우트와 React 화면 사이에서 주고받는 이벤트 형식은 AI SDK가 맡습니다. v7에서는 이 두 함수를 독립적으로 사용할 수 있습니다. [스트림 프로토콜](https://ai-sdk.dev/docs/ai-sdk-ui/stream-protocol) · [AI SDK 7 마이그레이션](https://ai-sdk.dev/docs/migration-guides/migration-guide-7-0)
+
+## 브라우저에서 받은 텍스트와 상태 표시하기
+
+새 요약을 시작할 때는 기존 결과를 비우고 현재 입력만 보냈습니다. 응답을 받는 동안 React의 `useChat`이 메시지 상태를 갱신합니다. 화면은 마지막 어시스턴트 응답의 텍스트 조각을 이어 붙여 표시합니다. 이 방식에서는 아직 생성이 끝나지 않은 문장도 먼저 볼 수 있습니다. [AI SDK 채팅 UI](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot)
+
+수신 중에는 **수신 중지** 버튼을 표시했습니다. 처음에는 이 버튼이 **요약 시작**으로 돌아가는 순간 폼이 다시 제출되는 경우가 있었습니다. 중지 클릭의 기본 동작을 취소한 뒤, 모의 스트림을 중간에 끊었을 때 새 요청이 시작되지 않고 기존 텍스트와 **수신 중지됨** 상태가 남는 것을 확인했습니다.
+
+## 실제 브라우저 응답과 요청 로그 확인하기
+
+2026년 12월 1일 00:12(한국 시간)에 로컬 브라우저에서 요약을 요청했습니다. 응답이 들어오는 중에는 버전과 첫 번째 문장의 일부가 먼저 보였습니다.
+
+![응답 수신 중 상태에서 Jekyll 버전과 첫 번째 요약 항목의 일부가 표시된 화면](/assets/images/2026-12-01/vercel-ai-sdk-streaming.webp)
+_그림 1. 첫 번째 변경 사항이 완성되기 전에도 도착한 텍스트가 표시됩니다._
+
+스트림이 끝나자 **요약 완료**가 표시됐습니다. 최소 지원 Ruby 2.7, Liquid 코드 블록 강조 줄 선택, 런타임 gem 의존성 세 가지가 각각 요약에 남았습니다.
+
+![요약 완료 상태에서 Jekyll 4.4.0의 변경 사항 세 가지가 표시된 화면](/assets/images/2026-12-01/vercel-ai-sdk-summary-complete.webp)
+_그림 2. 응답을 모두 받은 뒤 요약에 세 가지 변경 사항이 표시됩니다._
+
+OpenRouter 요청 로그에서 이 실행은 **Particle-1 (free)** 모델과 **Particle AI** 제공업체로 기록됐습니다. 입력 196토큰, 출력 190토큰, 비용 US$0.00은 이 요청 한 건의 값입니다.
+
+![OpenRouter 로그에서 Particle-1 무료 모델과 Particle AI 제공업체 및 US$0.00 비용이 표시된 행](/assets/images/2026-12-01/openrouter-free-request-log.webp)
+_그림 3. 앱에서 보낸 모델 ID는 openrouter/free였고, 로그에서 실제 추론 모델과 비용을 확인했습니다._
+
+## 요청과 화면을 따로 점검하기
+
+정상 요약은 실제 무료 모델로 확인했습니다. 오류 검증에서는 키가 없는 경우 서버가 503을 반환하고, 빈 입력이나 허용 범위를 벗어난 메시지는 모델에 전달하기 전에 400으로 거절하는 것을 확인했습니다. 모의 제공업체 응답으로 호출 한도를 초과한 상황을 재현했을 때는 화면에 오류 안내가 표시됐고, 다음 요약은 정상적으로 완료됐습니다.
+
+- 브라우저의 Network 탭에서는 응답 형식이 `text/event-stream`인지 확인할 수 있습니다. 이번 실행에서는 응답이 끝나기 전에 첫 문장의 일부가 화면에 표시됐습니다.
+- 화면의 완료 표시만으로 어떤 모델이 응답했는지 알기 어려웠습니다. 요청한 모델 ID와 실제 모델, 비용은 OpenRouter 로그에서 비교했습니다. [OpenRouter 오류 처리](https://openrouter.ai/docs/api_reference/errors-and-debugging)
