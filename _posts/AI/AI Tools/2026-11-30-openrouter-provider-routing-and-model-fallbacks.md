@@ -1,130 +1,83 @@
 ---
-title: "OpenRouter에서 추론 제공업체를 고르고 대체 모델을 지정하기"
-description: "OpenRouter에서 같은 모델의 추론 제공업체를 선택하는 설정과 대체 모델로 넘어가는 폴백 설정을 나누어 구성하고, 실제 응답 모델과 제공업체를 확인합니다."
+title: "OpenRouter에서 제공업체 순서와 대체 모델 정하기"
+description: "OpenRouter에서 제공업체 순서와 허용 범위를 정하고 대체 모델을 지정하는 요청을 구성합니다. 공개 엔드포인트와 모의 응답에서 실제 경로를 확인할 필드를 짚습니다."
 date: 2026-11-30 14:00:00 +0900
 tags: [ai, llm, architecture, rest-api]
 alt_url: /en/posts/openrouter-provider-routing-and-model-fallbacks/
 ---
 
-> OpenRouter에서 모델을 고른 뒤에는 그 모델을 실행할 제공업체를 정할 수 있습니다. Jekyll 릴리스 노트를 같은 모델의 여러 제공업체로 보내는 요청과, 필요할 때 다른 모델로 넘어가는 요청을 만들어 각각 어디로 갔는지 확인합니다.
+> OpenRouter에서 같은 모델의 제공업체가 바뀌는 경우와 다른 모델로 폴백하는 경우를 구분합니다. Jekyll 릴리스 노트 요약 요청을 두 가지로 구성하고, 응답에서 실제로 선택된 모델과 제공업체를 읽습니다.
 
-> 실습은 OpenRouter Chat Completions API v1과 Bash, curl 7.76 이상, jq를 사용합니다. 모델과 엔드포인트는 2026년 11월 30일 공개 목록을 기준으로 골랐습니다.
+> 공개 엔드포인트 목록은 2026년 12월 1일 확인했습니다. Bash와 jq 1.7.1에서 본문의 요청 구성과 응답 처리를 실행했고, curl의 HTTP 응답은 모의 데이터로 대체했습니다. 명령을 실제로 보낼 때는 curl 7.76 이상이 필요합니다.
 {: .prompt-info }
 
-## 모델과 제공업체를 구분하기
+## 모델과 제공업체를 따로 기록하는 이유
 
-`google/gemma-4-31b-it`는 모델 ID입니다. `kt`와 `crusoe`는 OpenRouter에서 그 모델을 실행하는 제공업체의 슬러그입니다. 모델을 개발한 조직과 요청을 받아 추론하는 업체가 꼭 일치하지는 않습니다. 같은 모델이라도 제공업체의 요율과 양자화, 지원 파라미터는 달라질 수 있습니다. 제공업체의 표시 이름을 보고 요청 값을 추측하기보다 모델의 엔드포인트 목록에서 `tag`를 확인합니다.
+[OpenRouter 요청에서 실제 모델과 사용량을 확인한 실습](/posts/openrouter-compare-models/)에서는 응답의 `model`과 `provider`를 함께 읽었습니다. 둘을 같이 보면 요청을 처리한 곳이 바뀌었는지, 모델 자체가 달라졌는지 구분할 수 있습니다. 여기서 `google/gemma-4-31b-it`는 모델 ID이고, `kt`와 `crusoe`는 그 모델을 실행하는 제공업체의 태그입니다. [OpenRouter 제공업체 라우팅](https://openrouter.ai/docs/guides/routing/provider-selection) · [OpenRouter 폴백 동작](https://openrouter.ai/blog/insights/reliability-failover/)
 
-| 원하는 동작 | 설정 | 확인할 값 |
+| 원하는 동작 | 요청 설정 | 응답에서 볼 값 |
 | --- | --- | --- |
-| 모델을 고정하고 제공업체를 우선순위대로 선택 | `model`과 `provider.order` | `provider`와 `model` |
-| 정해진 제공업체 범위 내에서만 요청 처리 | `provider.only` | 허용 목록과 실제 제공업체 |
-| 기본 모델로 처리할 수 없을 때 다른 모델로 전환 | 우선순위대로 나열한 `models` | 배열의 첫 모델과 실제 응답 `model` |
+| 같은 모델을 실행하는 제공업체에 우선순위 지정 | `model`과 `provider.order` | `provider` |
+| 허용한 제공업체에만 전송 | `provider.only` | `provider`와 허용 목록 |
+| 기본 모델로 처리할 수 없을 때 대체 모델 시도 | 순서대로 나열한 `models` | 요청 첫 모델과 응답 `model` |
 
-`provider.order`는 라우팅 순서를 지정합니다. 기본값인 `allow_fallbacks: true`에서는 순서에 적은 제공업체가 요청을 처리하지 못하면 목록 밖의 적격 제공업체도 시도할 수 있습니다. `provider.only`는 후보 범위를 거르는 허용 목록입니다. `only`만 설정하고 후보가 둘 이상 남으면 기본 라우팅이 그중 하나를 선택합니다. `order`와 `only`를 함께 설정하면 순서와 허용 범위를 모두 지정할 수 있습니다. [OpenRouter 제공업체 라우팅](https://openrouter.ai/docs/guides/routing/provider-selection)
+## 공개 목록에서 요청에 쓸 태그 확인하기
 
-## 엔드포인트를 조회하고 요청 준비하기
-
-먼저 공개 엔드포인트 목록을 조회합니다. 출력에는 요청에 쓸 수 있는 태그와 사람이 읽기 쉬운 업체명이 함께 표시됩니다. 목록은 바뀔 수 있으니 `kt`와 `crusoe` 중 하나가 사라졌다면 같은 모델의 현재 태그 두 개를 골라 다음 예제를 조정합니다.
+OpenRouter의 공개 엔드포인트 응답에서 Gemma에 `kt`와 `crusoe`가 있는 것을 확인했습니다. 표시 이름은 각각 **KT**, **Crusoe**였습니다. 아래 명령으로 태그와 표시 이름을 나란히 읽을 수 있습니다. 목록 조회에는 API 키가 필요하지 않습니다. 시간이 지나 제공업체가 달라지면 현재 응답에 있는 태그를 사용합니다. [Gemma 공개 엔드포인트 응답](https://openrouter.ai/api/v1/models/google/gemma-4-31b-it/endpoints) · [엔드포인트 목록 API](https://openrouter.ai/docs/api/api-reference/endpoints/list-endpoints)
 
 ```bash
+set -o pipefail
 curl --silent --show-error --fail-with-body \
   'https://openrouter.ai/api/v1/models/google/gemma-4-31b-it/endpoints' |
   jq -r '.data.endpoints[] | [.tag, .provider_name] | @tsv'
 ```
 
-[두 모델을 비교한 실습](/posts/openrouter-compare-models/)에서 사용한 공개 릴리스 노트의 발췌 요약을 그대로 넣습니다. 이 글에서는 입력과 출력 토큰 상한을 유지하고, 요청에 넣는 라우팅 설정만 바꿉니다. 아래 블록을 Bash에서 실행한 다음 같은 세션에서 두 요청을 실행합니다. API 키는 입력할 때 화면에 표시되지 않습니다. 앞의 목록 조회와 달리 모델 호출에는 크레딧이 사용될 수 있습니다. [Jekyll 4.4.0 릴리스](https://github.com/jekyll/jekyll/releases/tag/v4.4.0) · [OpenRouter 요금 및 사용량](https://openrouter.ai/docs/cookbook/administration/usage-accounting)
+제공업체에 기본·지역·서비스 등급별 엔드포인트가 여러 개 있을 수 있습니다. 특정 엔드포인트만 써야 한다면 카탈로그의 세부 태그를 확인합니다. 공개 목록에 표시돼도 계정의 제한 정책이나 현재 가용 상태 때문에 요청 후보에서 빠질 수 있습니다. [제공업체 슬러그와 엔드포인트](https://openrouter.ai/docs/guides/routing/provider-selection)
+
+## 같은 모델의 제공업체에 순서와 범위 지정하기
+
+Bash에서 `OPENROUTER_API_KEY`를 설정하고, 앞에서 링크한 글의 Jekyll 발췌문을 `release-notes.md`로 저장합니다. 아래 요청은 Gemma에 KT를 우선하고 Crusoe를 다음 후보로 둡니다. `order`로 우선순위를 정하고 `only`로 허용 범위를 제한합니다. 실제 모델 호출에는 크레딧이 사용될 수 있습니다. [Jekyll 4.4.0 릴리스](https://github.com/jekyll/jekyll/releases/tag/v4.4.0) · [OpenRouter 사용량 집계](https://openrouter.ai/docs/cookbook/administration/usage-accounting)
 
 ```bash
-read -r -s -p 'OpenRouter API key: ' OPENROUTER_API_KEY
-printf '\n'
 set -o pipefail
-
-release_notes='Jekyll 4.4.0
-
-The minimum supported Ruby version moved to 2.7.
-Projects can select which lines to highlight in a code block through Liquid.
-Jekyll now declares csv, base64, and json as runtime gem dependencies.
-'
-
 openrouter_chat() {
   curl --silent --show-error --fail-with-body --max-time 60 \
     'https://openrouter.ai/api/v1/chat/completions' \
-    -H "Authorization: Bearer ${OPENROUTER_API_KEY:?OpenRouter API key required}" \
-    -H 'Content-Type: application/json' --data-binary @-
+    -H "Authorization: Bearer ${OPENROUTER_API_KEY:?Set OPENROUTER_API_KEY}" \
+    -H 'Content-Type: application/json' --data-binary @- |
+    jq '{id, model, provider, cost: .usage.cost,
+         finish_reason: .choices[0].finish_reason,
+         error: (.error // .choices[0].error)}'
 }
 
-route_result() {
-  jq '{
-    id, model, provider,
-    finish_reason: .choices[0].finish_reason,
-    cost: .usage.cost,
-    summary: .choices[0].message.content,
-    error: (.error // .choices[0].error)
-  }'
-}
-```
-
-## 같은 모델의 제공업체 우선순위 지정하기
-
-먼저 `model`에 Gemma ID 하나를 넣습니다. 아래 설정에서는 KT를 우선하고 Crusoe를 다음 후보로 둡니다. `only`에도 두 슬러그를 넣어서 다른 제공업체로 요청이 나가는 것을 막습니다. 각 제공업체의 안에서 어떤 엔드포인트까지 사용할지 제어해야 한다면 기본 슬러그 대신 카탈로그에서 복사한 세부 태그를 사용합니다.
-
-```bash
-jq -n --arg notes "$release_notes" '{
+jq -n --rawfile notes release-notes.md '{
   model: "google/gemma-4-31b-it",
   provider: {order: ["kt", "crusoe"], only: ["kt", "crusoe"]},
-  messages: [{
-    role: "user",
-    content: ("Summarize these release notes in two bullets:\n\n" + $notes)
-  }],
+  messages: [{role: "user", content: ("Summarize in two bullets:\n\n" + $notes)}],
   max_completion_tokens: 512
-}' | openrouter_chat | route_result
+}' | openrouter_chat
 ```
 
-성공 응답에서는 `model`에 Gemma가 표시됩니다. `provider`에 Crusoe가 나오면 이 요청을 Crusoe가 처리했다는 뜻입니다. 앞선 후보의 상태는 이 값만으로 구분하기 어렵습니다. 제공업체가 응답에서 빠졌다면 아래 명령에서 응답의 `id`를 입력해 `data.provider_name`을 조회합니다. [생성 요청 메타데이터 API](https://openrouter.ai/docs/api/api-reference/generations/get-generation)
+응답에 `model=google/gemma-4-31b-it`, `provider=Crusoe`가 함께 나온다면 Crusoe가 Gemma를 실행한 것입니다. 이 두 필드는 최종 결과를 알려줍니다. KT가 후보에서 제외됐는지, 요청을 받은 뒤 실패했는지까지 구분하려면 해당 요청의 라우팅 기록이 필요합니다. 응답에 제공업체가 없으면 생성 ID로 메타데이터를 조회해 `data.provider_name`을 확인할 수 있습니다. [생성 요청 메타데이터 API](https://openrouter.ai/docs/api/api-reference/generations/get-generation)
+
+## 대체 모델로 넘어갔는지 응답에서 확인하기
+
+같은 Bash 세션에서 아래 요청을 실행합니다. 메시지와 출력 토큰 한도는 유지하고, `models`에 Gemma와 Gemini를 순서대로 넣습니다. 기본 모델을 처리할 수 없으면 OpenRouter가 다음 모델을 시도할 수 있습니다. 응답이 Gemma이면 주 모델이 처리한 것이고, Gemini이면 대체 모델이 처리한 것입니다. [OpenRouter 모델 폴백](https://openrouter.ai/docs/guides/routing/model-fallbacks)
 
 ```bash
-read -r -p 'Generation ID from the response: ' generation_id
-curl --silent --show-error --fail-with-body --get \
-  'https://openrouter.ai/api/v1/generation' \
-  -H "Authorization: Bearer ${OPENROUTER_API_KEY:?OpenRouter API key required}" \
-  --data-urlencode "id=${generation_id:?Generation ID required}" |
-  jq '.data | {model, provider_name}'
-```
-
-한 곳의 응답만 비교할 때는 `only`를 하나로 좁힐 수 있습니다. `allow_fallbacks: false`만 설정하면 `order`가 없을 때는 최상위 후보 하나를 선택합니다. `order`가 있으면 목록 안의 제공업체를 순서대로 시도할 수 있으며, 접근 권한이 있는 비공개 엔드포인트도 남을 수 있습니다. 운영에서 후보를 명시적으로 제한하려면 `only`와 계정의 제공업체 정책을 함께 확인합니다. [OpenRouter 제공업체 라우팅](https://openrouter.ai/docs/guides/routing/provider-selection)
-
-## 대체 모델을 지정하기
-
-이번 요청은 제공업체를 따로 제한하지 않고 `models` 배열에 Gemma와 Gemini를 순서대로 넣습니다. 아래 코드에서는 배열의 첫 항목이 주 모델이고 두 번째 항목이 대체 모델입니다. 일반적인 기본 경로에서는 주 모델의 가용한 제공업체가 요청을 처리할 수 없을 때 다음 모델을 고려합니다. 두 모델에 같은 제공업체 허용 목록을 강제하려면 그 목록이 대체 모델도 실행할 수 있는지 먼저 확인해야 합니다.
-
-```bash
-jq -n --arg notes "$release_notes" '{
+jq -n --rawfile notes release-notes.md '{
   models: ["google/gemma-4-31b-it", "google/gemini-3.1-flash-lite"],
-  messages: [{
-    role: "user",
-    content: ("Summarize these release notes in two bullets:\n\n" + $notes)
-  }],
+  messages: [{role: "user", content: ("Summarize in two bullets:\n\n" + $notes)}],
   max_completion_tokens: 512
-}' | openrouter_chat | route_result
+}' | openrouter_chat
 ```
 
-정상 요청에서는 첫 모델이 응답할 수 있습니다. 이 경우 `models`를 보내는 요청이 받아들여졌음을 확인한 것이고, 폴백이 실제로 일어났는지는 응답 `model`이 배열의 두 번째 값일 때 확인할 수 있습니다. 비용은 응답을 처리한 모델의 요율에 따라 달라집니다. 폴백은 라우팅 오류에 대응하는 기능이므로 모델이 답변을 성공적으로 반환했지만 내용이 부실한 경우에는 별도 품질 검사가 필요합니다. [OpenRouter 모델 폴백](https://openrouter.ai/docs/guides/routing/model-fallbacks)
+모의 테스트에서는 첫 요청에 Crusoe가 실행한 Gemma 응답을, 둘째에는 Gemini 응답을 넣었습니다. 요청 본문에는 의도한 제공업체 목록과 모델 순서가 각각 들어갔고, 두 결과에서 `model`과 `provider`를 읽었습니다. HTTP 503을 흉내 낸 응답에서는 오류 본문과 실패 종료 코드가 남았습니다. HTTP 200의 선택지에 넣은 오류도 출력의 `error`에 나타났습니다. `--fail-with-body`는 HTTP 오류에서 본문을 유지하고, `pipefail`은 앞선 명령의 실패가 파이프라인의 종료 코드에 반영되게 합니다. OpenRouter의 실제 장애 전환은 인증된 요청의 기록에서 확인해야 합니다. [curl 옵션 설명](https://curl.se/docs/manpage.html#--fail-with-body) · [OpenRouter 오류 형식](https://openrouter.ai/docs/api_reference/errors-and-debugging)
 
-응답을 처리하는 쪽의 로직은 장애를 기다리지 않고 점검할 수 있습니다. 아래는 로컬에서 만든 대체 모델 응답이며, 통과하면 `true`가 출력됩니다. 검증 범위는 응답에서 대체 모델 ID를 읽는 경로입니다.
+## 폴백을 켜기 전에 확인할 조건
 
-```bash
-printf '%s\n' '{"id":"local-fixture","model":"google/gemini-3.1-flash-lite"}' |
-  route_result |
-  jq -e '.model == "google/gemini-3.1-flash-lite" and .error == null'
-```
+제공업체 제한을 대체 모델에도 적용한다면 그 허용 범위 안에서 대체 모델을 실행할 수 있는지 확인합니다. 같은 모델을 고정해야 하는 평가에서는 모델 ID 하나를 쓰고 실행한 제공업체도 기록합니다. 폴백으로 가용성을 높이는 요청에서는 대체 모델이 요약 길이와 품질 기준을 어느 정도 만족하는지 따로 평가할 수 있습니다. 성공 응답의 내용이 부실한 경우도 평가에서 다룹니다. [OpenRouter 모델 폴백](https://openrouter.ai/docs/guides/routing/model-fallbacks)
 
-## 운영에서 남겨야 할 기록
-
-요청한 모델과 응답의 `model`, 생성 ID, 실제 제공업체, 비용을 한 건으로 묶어 기록합니다. 제공업체와 모델 전환율을 따로 보면 비용이 바뀌었을 때 원인을 좁힐 수 있습니다. 요약이 중간에 끊겼다면 `finish_reason`도 확인합니다.
-
-- 데이터 제공업체에 대한 제약이 있으면 `provider.only`와 계정 정책부터 확인합니다.
-- 도구 호출이나 구조화 응답이 필수라면 각 대체 모델의 엔드포인트 지원 목록을 확인하고 `require_parameters: true`를 검토합니다. 반환 데이터도 애플리케이션에서 검증합니다.
-- 같은 모델로 결과를 재현해야 하는 평가에서는 모델 폴백 배열을 빼고 모델을 고정합니다. 서비스에서 폴백을 켜는 경우에는 대체 모델까지 같은 입력으로 검증합니다.
-
-{% linkpreview "https://openrouter.ai/docs/guides/routing/provider-selection" %}
+- 요청한 모델 또는 `models` 배열과 실제 `model`, `provider`, 생성 ID를 함께 남깁니다.
+- `usage.cost`가 없으면 비용을 확인할 수 없는 상태로 기록합니다.
+- 출력 형식에 의존하는 앱에서는 대체 모델의 지원 여부와 [반환 JSON의 스키마 검증](/posts/openrouter-json-schema-structured-output/)을 확인합니다.

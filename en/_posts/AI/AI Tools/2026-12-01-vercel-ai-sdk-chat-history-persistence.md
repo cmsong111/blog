@@ -1,14 +1,14 @@
 ---
-title: "Restoring chat history after a reload with Vercel AI SDK"
+title: "Keeping chat history across reloads with Vercel AI SDK"
 description: "Save a Jekyll release summary conversation by chat ID, restore it after reload, and decide when to keep an interrupted response."
 date: 2026-12-01 00:50:00 +0900
 tags: [ai, typescript, storage, sse]
 alt_url: /posts/vercel-ai-sdk-chat-history-persistence/
 ---
 
-> Save a Jekyll 4.4.0 release-note conversation by chat ID, then load the original input and answer into a fresh chat. I also checked what the store returns after stopping a follow-up response partway through.
+> Save a Jekyll 4.4.0 release-note conversation by chat ID, then reload the same URL to restore the original input and answer. I also stopped a follow-up response and checked what came back on the next reload.
 
-> I used Node.js 22.23.3, `ai` 7.0.185, and `@ai-sdk/react` 4.0.190. The test uses the SDK’s `MockLanguageModelV4` for deterministic responses and a JSON file for the conversation store. [AI SDK testing guide](https://ai-sdk.dev/docs/ai-sdk-core/testing)
+> I used Node.js 22.23.3, Next.js 16.4.6, `ai` 7.0.185, and `@ai-sdk/react` 4.0.190. The Chrome test ran locally with `MockLanguageModelV4` responses and a temporary JSON file for the conversation store. [AI SDK testing guide](https://ai-sdk.dev/docs/ai-sdk-core/testing)
 {: .prompt-info }
 
 ## Give the conversation a durable identity
@@ -23,9 +23,42 @@ I store `UIMessage[]`, which holds each message’s role, ID, and parts. These f
 
 The client submits the chat ID and the latest user message. The server loads the existing history, appends that message, and checks the combined array with `safeValidateUIMessages`. It then uses `convertToModelMessages` for the model call. It also passes the combined UI messages to `toUIMessageStream` as `originalMessages`. That gives the stream adapter the original conversation and the new turn, so the completion callback can return the whole history plus the new assistant message. [Validate and store UI messages](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-message-persistence)
 
+When the page opens, the server component reads the saved messages for the ID in the URL. The client uses that same ID and passes the saved list to `useChat` as its initial messages.
+
+```jsx
+// app/history/[id]/page.jsx — after checking the chat ID
+const messages = await loadChat(id);
+return <HistoryChat key={id} id={id} initialMessages={messages} />;
+```
+
+```jsx
+// app/history/[id]/history-chat.jsx — inside HistoryChat
+const { messages, sendMessage, status, stop } = useChat({
+  id,
+  messages: initialMessages,
+  transport,
+});
+```
+
 ## Save the turn when the answer completes
 
 I chose to save a user request and its completed answer as one turn. The client still displays text fragments while the response is streaming. On the server, the standalone `toUIMessageStream` helper calls `onEnd`. My fixture checks for a `completed` outcome and a finish reason of `stop` before writing the history file. I used both checks because the callback can also run after an abort. [Save messages when a stream ends](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-message-persistence)
+
+```js
+// app/api/chat/route.js — after starting the model call
+return createUIMessageStreamResponse({
+  stream: toUIMessageStream({
+    stream: result.stream,
+    originalMessages,
+    generateMessageId: randomUUID,
+    async onEnd({ messages, outcome, finishReason }) {
+      if (outcome.status === 'completed' && finishReason === 'stop') {
+        await saveChat(id, messages);
+      }
+    },
+  }),
+});
+```
 
 | Event | What the test store returns |
 | --- | --- |
@@ -35,11 +68,14 @@ I chose to save a user request and its completed answer as one turn. The client 
 
 This save policy fits the summary exercise. An app that should keep every question can store the user message at submission and attach the answer’s state separately. That design gives a retry screen an explicit question to work from and a way to show that its answer was interrupted.
 
-## Check the restored state and a stopped request
+## Reload the same chat URL
 
-I sent the same Jekyll 4.4.0 input from the earlier posts through the SDK transport. The file contained one user message and one assistant message. A fresh `Chat` with the same ID read the original note and the complete summary from disk, with the same message IDs. The mock model had been called once by that point. The check recreates the persistent state a page can load after a reload.
+I completed the Jekyll 4.4.0 summary in Chrome and reloaded the same URL. The page showed **불러온 메시지 2개** (two loaded messages) and displayed the release note and its answer. Both message IDs matched the saved records. The server read the file on reload, and the log showed one model call for the original summary.
 
-For the follow-up request, I confirmed that the model received the roles in order: user, assistant, user. The mock produced one fragment and waited. After the fragment appeared in the client’s message state, I called `stop()`. The server callback reported `aborted`. Reading the file again restored the two messages from the completed turn. [Mock model and stream testing](https://ai-sdk.dev/docs/ai-sdk-core/testing)
+For the follow-up request, the mock model received the user, assistant, and user messages in that order. I clicked **응답 중지** (Stop response) after the first fragment appeared. On that browser run, the server callback recorded `isCancelled: true` and `outcome.status: 'unknown'`. The completion check skipped the save. The next reload displayed the original two messages again.
+
+![Browser showing the restored Jekyll 4.4.0 question and answer under the same chat ID](/assets/images/2026-12-01/vercel-ai-sdk-chat-history-restored.webp)
+_Figure 1. After stopping the follow-up and reloading the URL, the browser displays the first completed turn._
 
 ## Resume an active stream when the product needs it
 

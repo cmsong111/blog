@@ -1,59 +1,38 @@
 ---
-title: "Validating OpenRouter responses with JSON Schema"
-description: "Turn Jekyll release notes into structured output with OpenRouter, then validate the JSON in Python and handle truncated responses and missing fields."
+title: "Handling truncated JSON and missing fields in OpenRouter"
+description: "Request JSON Schema output from OpenRouter and use Python to distinguish a truncated completion, malformed JSON, and missing required fields."
 date: 2026-11-30 16:00:00 +0900
 tags: [ai, llm, structured-output, json-schema]
 alt_url: /posts/openrouter-json-schema-structured-output/
 ---
 
-> Turn the Jekyll 4.4.0 release notes into a JSON object with a version, features, and breaking changes. Request the shape from OpenRouter and validate the returned data in Python before passing it downstream.
+> A Chat Completions request can carry a JSON Schema. Before storing the result, check how generation ended and whether the returned JSON contains the fields the application needs. I use the Jekyll 4.4.0 release notes to show which check catches each failure.
 
-> The example uses Python 3.10 or later, OpenAI Python SDK 3.60.0, and jsonschema 4.26.0. [OpenAI Python SDK](https://pypi.org/project/openai/3.60.0/) · [jsonschema package](https://pypi.org/project/jsonschema/4.26.0/)
+> I ran the snippets with Python 3.14.7, OpenAI Python SDK 3.60.0, and jsonschema 4.26.0 against mock HTTP responses. I checked model support in the public endpoint catalog on December 1, 2026. [OpenAI Python SDK](https://pypi.org/project/openai/3.60.0/) · [jsonschema package](https://pypi.org/project/jsonschema/4.26.0/)
 {: .prompt-info }
 
-## Define what the next program needs
+## Define the format the next program will read
 
-In the [two-model comparison](/en/posts/openrouter-compare-models/), I treated the summary as prose and compared it with the release notes by hand. Suppose a second program needs to show compatibility changes under their own heading. I give it a version string and two lists. `features` holds changes that don’t break existing installations. `breaking_changes` holds changes that can. Both keys remain present when their lists are empty, so the program can treat an empty list as a result and a missing key as an error.
+In my [OpenRouter release-note walkthrough](/en/posts/openrouter-compare-models/), I read the summaries as prose. If another program needs to show compatibility changes under a separate heading, I want a stable shape. The example uses a version string and two string arrays named `features` and `breaking_changes`. A release can have an empty list. Keeping the key present gives the application a way to distinguish that result from a missing field. [Jekyll 4.4.0 release](https://github.com/jekyll/jekyll/releases/tag/v4.4.0)
 
-| What will read the response | Format to start with |
+| Result you need | Request format |
 | --- | --- |
-| A person reading a summary | Free-form text |
-| Code that needs a JSON object with flexible keys | `response_format.type: json_object` |
-| Code that expects known keys and types | `response_format.type: json_schema` followed by local validation |
+| A summary for a person | Free-form text |
+| A JSON object with flexible keys | `response_format.type: json_object` |
+| Fixed keys and types | `response_format.type: json_schema` and application validation |
 
-JSON mode requests JSON format. A schema also describes the fields and their types. With Chat Completions there are two layers to read. The HTTP response body is JSON, and the model’s output arrives as text in `choices[0].message.content`. The release-summary schema applies to the parsed contents of that string. The other fields in the API response still tell you how generation ended and what route was used. [OpenRouter structured outputs](https://openrouter.ai/docs/guides/features/structured-outputs) · [Chat Completions API](https://openrouter.ai/docs/api/api-reference/chat/create-a-chat-completion)
+There are two JSON layers on this request path. The outer Chat Completions HTTP body is a JSON object. The model's generated text is inside `choices[0].message.content`. Parse that string before applying the schema. This division also gives an error handler enough context to tell a malformed API body from broken JSON in the generated text. [OpenRouter structured outputs](https://openrouter.ai/docs/guides/features/structured-outputs) · [Chat Completions API](https://openrouter.ai/docs/api/api-reference/chat/create-a-chat-completion)
 
-## Reuse the release notes and pick an endpoint
+## Check which endpoints advertise structured output
 
-Keep the same release fixture as the first exercise. This uses a short paraphrase of the official Jekyll entry, with the compatibility change and two other changes close enough to check manually. Install the pinned libraries and create the file in the working directory. It will be read as UTF-8 when the script makes a request. [Jekyll 4.4.0 release](https://github.com/jekyll/jekyll/releases/tag/v4.4.0)
+The public GPT-6 Luna endpoint response listed `response_format` and `structured_outputs` in `supported_parameters` for the endpoint tagged `openai`. I use those fields to identify a candidate that advertises the feature. An authenticated completion response identifies the route and result for an actual request. In the request below, `provider.require_parameters: true` narrows routing to providers that support the request parameters. [GPT-6 Luna endpoint response](https://openrouter.ai/api/v1/models/openai/gpt-6-luna/endpoints) · [Provider routing](https://openrouter.ai/docs/guides/routing/provider-selection)
 
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install 'openai==3.60.0' 'jsonschema==4.26.0'
+## Reuse the same schema in the request and validator
 
-cat > release-notes.md <<'EOF'
-Jekyll 4.4.0
-
-The minimum supported Ruby version moved to 2.7.
-Projects can select which lines to highlight in a code block through Liquid.
-Jekyll now declares csv, base64, and json as runtime gem dependencies.
-EOF
-```
-
-I use `openai/gpt-6-luna` again. Its public endpoint catalog shows `structured_outputs` in `supported_parameters` as of November 30, 2026. Check that list if you substitute a model. The `provider.require_parameters` flag restricts routing to endpoints that support the request parameters. Within the requested format, `strict: true` asks the provider to enforce the schema. Provider support for strict enforcement and individual keywords varies, so I keep this schema to ordinary objects, strings, and arrays. [GPT-6 Luna endpoints](https://openrouter.ai/api/v1/models/openai/gpt-6-luna/endpoints) · [Provider parameter requirements](https://openrouter.ai/docs/guides/routing/provider-selection) · [Structured output support](https://openrouter.ai/docs/guides/features/structured-outputs)
-
-## Use the same schema in the request and the app
-
-Save the script as `structured_release_notes.py`. The object schema requires all three fields and rejects any undeclared keys. Each element in either array must be a string. The same Python dictionary goes into the OpenRouter request and the local `Draft202012Validator`. That keeps the contract in one place when an app adds or removes a field. The API key and the client are only used inside `main`, so the parser can be imported for the offline check. [JSON Schema object rules](https://json-schema.org/understanding-json-schema/reference/object) · [jsonschema validation API](https://python-jsonschema.readthedocs.io/en/stable/validate/)
+Set up an OpenAI Python SDK client with `base_url` set to `https://openrouter.ai/api/v1` and read the key from the environment. I disabled retries for the tests. Prepare `messages` with the Jekyll excerpt and an instruction to preserve the version and put compatibility-breaking changes under `breaking_changes`. The first block uses that client and message list. A live completion with this model can use credits. [OpenRouter quickstart](https://openrouter.ai/docs/quickstart) · [GPT-6 Luna model details](https://openrouter.ai/openai/gpt-6-luna)
 
 ```python
-# structured_release_notes.py
-import json
-import os
-from pathlib import Path
-
-from jsonschema import Draft202012Validator, ValidationError
+from jsonschema import Draft202012Validator
 
 SCHEMA = {
     "type": "object",
@@ -65,182 +44,72 @@ SCHEMA = {
     "required": ["version", "features", "breaking_changes"],
     "additionalProperties": False,
 }
-VALIDATOR = Draft202012Validator(SCHEMA)
+validator = Draft202012Validator(SCHEMA)
 
+response = client.chat.completions.with_raw_response.create(
+    model="openai/gpt-6-luna",
+    messages=messages,
+    response_format={
+        "type": "json_schema",
+        "json_schema": {"name": "release_summary", "strict": True, "schema": SCHEMA},
+    },
+    extra_body={"provider": {"require_parameters": True}},
+    max_completion_tokens=1024,
+)
+```
+
+I request strict application of the schema with `strict: true`. All three properties are required, and `additionalProperties: false` rejects extra keys. The local `Draft202012Validator` gets the same schema object. A change to the app's expected fields can then be made in one place. Provider support for individual keywords can vary, so check the endpoint before extending the schema. [JSON Schema object rules](https://json-schema.org/understanding-json-schema/reference/object) · [jsonschema validation API](https://python-jsonschema.readthedocs.io/en/stable/validate/)
+
+## Read the finish reason before parsing text
+
+Check for errors on the response envelope and its first choice. Then read the finish reason and look for a refusal or missing text. The Python SDK raises `APIStatusError` for HTTP error statuses. This fragment handles the body of a successful HTTP response, including a provider error that may still appear inside it. [OpenRouter error handling](https://openrouter.ai/docs/api_reference/errors-and-debugging)
+
+```python
+import json
 
 def parse_completion(body):
-    if not isinstance(body, dict):
-        raise ValueError("Expected an object in the API response body")
-    if body.get("error"):
-        raise ValueError("Provider error in the completion body")
+    if not isinstance(body, dict) or body.get("error"):
+        raise ValueError("Invalid or failed completion response")
 
     choices = body.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         raise ValueError("No valid completion choice")
-
     choice = choices[0]
     if choice.get("error"):
-        raise ValueError("Provider error inside the completion choice")
-
-    message = choice.get("message")
-    if isinstance(message, dict) and message.get("refusal"):
-        raise ValueError("The model refused the request")
+        raise ValueError("Provider error in completion choice")
 
     reason = choice.get("finish_reason")
     if reason != "stop":
-        raise ValueError(f"Completion ended with finish_reason={reason}")
+        raise ValueError(f"Completion finished with {reason}")
+    message = choice.get("message")
+    if not isinstance(message, dict) or message.get("refusal"):
+        raise ValueError("Missing message or model refusal")
 
-    content = message.get("content") if isinstance(message, dict) else None
+    content = message.get("content")
     if not isinstance(content, str) or not content.strip():
         raise ValueError("No text content to parse")
-
     summary = json.loads(content)
-    VALIDATOR.validate(summary)
+    validator.validate(summary)
     return summary
 
-
-def main():
-    from openai import APIError, APIStatusError, OpenAI
-
-    api_key = os.environ.get("OPENROUTER_API_KEY")
-    if not api_key:
-        raise SystemExit("Set OPENROUTER_API_KEY before sending a request.")
-
-    notes = Path("release-notes.md").read_text(encoding="utf-8")
-    with OpenAI(
-        base_url="https://openrouter.ai/api/v1",
-        api_key=api_key,
-        timeout=30.0,
-        max_retries=0,
-    ) as client:
-        try:
-            response = client.chat.completions.with_raw_response.create(
-                model="openai/gpt-6-luna",
-                messages=[
-                    {
-                        "role": "system",
-                        "content": (
-                            "Use only facts in the release notes. Copy the version. "
-                            "Put changes that can break existing installations in "
-                            "breaking_changes and other changes in features. "
-                            "Use an empty list when a category has no changes."
-                        ),
-                    },
-                    {"role": "user", "content": notes},
-                ],
-                response_format={
-                    "type": "json_schema",
-                    "json_schema": {
-                        "name": "release_summary",
-                        "strict": True,
-                        "schema": SCHEMA,
-                    },
-                },
-                extra_body={"provider": {"require_parameters": True}},
-                max_completion_tokens=1024,
-            )
-            try:
-                body = response.http_response.json()
-            except ValueError:
-                raise ValueError("Invalid JSON in the API response body") from None
-            summary = parse_completion(body)
-        except APIStatusError as exc:
-            raise SystemExit(f"HTTP error {exc.status_code}") from None
-        except APIError as exc:
-            raise SystemExit(type(exc).__name__) from None
-        except json.JSONDecodeError as exc:
-            raise SystemExit(
-                f"Invalid JSON in model output at line {exc.lineno}, column {exc.colno}"
-            ) from None
-        except ValidationError as exc:
-            raise SystemExit(
-                f"Schema validation failed at {exc.json_path}: {exc.validator}"
-            ) from None
-        except ValueError as exc:
-            raise SystemExit(str(exc)) from None
-
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
-
-
-if __name__ == "__main__":
-    main()
+summary = parse_completion(response.http_response.json())
 ```
 
-To make a live request, enter your OpenRouter key at the hidden prompt. The model can use credits. The script prints the JSON object after it passes validation and exits with a nonzero status on failure. [GPT-6 Luna model details](https://openrouter.ai/openai/gpt-6-luna)
+## Compare the failures on a fixed response set
 
-```bash
-printf 'OpenRouter API key: '
-IFS= read -r -s OPENROUTER_API_KEY
-printf '\n'
-export OPENROUTER_API_KEY
-python structured_release_notes.py
-```
+I passed mock HTTP responses through the actual OpenAI SDK. The requests contained the schema and the provider parameter requirement. I then changed the returned body to check where a failure was caught.
 
-## Identify which check failed
-
-| What arrives | What to do |
+| Mock response | Observed result |
 | --- | --- |
-| An HTTP error or an error inside the body | Treat it as a request or generation failure. Even HTTP 200 can carry a top-level or choice-level `error`. |
-| A refusal, empty content, or `finish_reason=length` | Stop before parsing. A fragment can look like useful JSON while still representing an incomplete result. |
-| An API response body that can’t be parsed as JSON | Report a response format error. |
-| `stop` with broken JSON syntax in the model output | Report the line and column in the model output. |
-| Valid JSON that violates the required keys or types | Report the data path and the schema rule that failed. |
+| `stop` with all three expected fields | Returns the parsed object |
+| JSON looks complete but the finish reason is `length` | Raises `ValueError` before parsing |
+| `stop` with malformed generated JSON | Raises `JSONDecodeError` |
+| Missing `breaking_changes` or a number in `features` | Raises `ValidationError` |
+| Correct shape with version `4.5.0` | Returns the object. A source check must catch the version mismatch. |
 
-A finish reason of `stop` says how generation ended. The script still checks the response and then runs both parsing and schema validation. For recurring failures, I’d keep the response ID, returned model, finish reason, and schema version in the request log. Those are enough to distinguish a change in the route from a new validation error without logging the whole prompt or output. [OpenRouter error formats](https://openrouter.ai/docs/api_reference/errors-and-debugging) · [Refusals in OpenAI structured outputs](https://developers.openai.com/api/docs/guides/structured-outputs)
+A string field describes a type. Check separately that the value matches the release in the input. Here the source version is `4.4.0`, and the raised minimum Ruby version can break an existing deployment. When logging a parsing failure, keep the stage with the exception type. Both decoding the outer HTTP body and parsing the generated string can raise `JSONDecodeError`. The stage tells you which input to inspect. If you [configure fallback models](/en/posts/openrouter-provider-routing-and-model-fallbacks/), check structured-output support for each candidate and apply the same validation to every response.
 
-## Reproduce the cases locally
-
-This test supplies handwritten completion bodies to the same parser. It needs no key and makes no network request. The successful object checks what the downstream program will receive. The other cases cover a generation that hit its token limit, broken syntax after a reported `stop`, a missing field, an unexpected field, and an array item of the wrong type.
-
-```bash
-python - <<'PY'
-import json
-
-from jsonschema import ValidationError
-
-from structured_release_notes import parse_completion
-
-valid = {
-    "version": "4.4.0",
-    "features": [
-        "Select the lines to highlight in a code block through Liquid.",
-        "Declare csv, base64, and json as runtime gem dependencies.",
-    ],
-    "breaking_changes": ["Raise the minimum supported Ruby version to 2.7."],
-}
-
-
-def completion(text, reason="stop"):
-    return {"choices": [{"finish_reason": reason, "message": {"content": text}}]}
-
-
-assert parse_completion(completion(json.dumps(valid))) == valid
-
-cases = [
-    ("token limit", completion('{"version":', "length"), ValueError),
-    ("invalid JSON", completion('{"version":'), json.JSONDecodeError),
-    ("missing field", completion('{"version":"4.4.0","features":[]}'), ValidationError),
-    ("extra field", completion(json.dumps(dict(valid, confidence=0.9))), ValidationError),
-    ("wrong item type", completion(json.dumps(dict(valid, features=[42]))), ValidationError),
-]
-for name, body, expected in cases:
-    try:
-        parse_completion(body)
-    except expected as exc:
-        assert type(exc) is expected, name
-        print(f"{name}: {type(exc).__name__}")
-    else:
-        raise AssertionError(f"Expected failure: {name}")
-
-wrong = {**valid, "version": "4.5.0"}
-assert parse_completion(completion(json.dumps(wrong)))["version"] != valid["version"]
-print("Schema check passed. Source version check failed.")
-PY
-```
-
-The final assertion accepts `4.5.0` because it’s a string. The source says `4.4.0`, so the content is wrong even though its shape is valid. The same problem can arise when a compatibility change lands in `features`. Raising the minimum supported Ruby version to 2.7 affects installations running an older version, so it belongs under `breaking_changes` in this exercise.
-
-- Check the returned version against the expected value when the source version is already known.
-- Compare compatibility claims with the source, or evaluate the categorization against inputs with expected answers attached.
-- When you [add fallback models to the route](/en/posts/openrouter-provider-routing-and-model-fallbacks/), confirm each candidate supports the format and test each with the same schema.
+- Keep HTTP errors, errors inside a completion, and output parsing errors separate.
+- Check the output cap and request conditions when you see `finish_reason=length`.
+- Verify the version and claims against the source after the shape passes validation.
 

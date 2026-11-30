@@ -1,5 +1,5 @@
 ---
-title: "Vercel AI SDK에서 도구 호출 결과를 채팅 카드로 표시하기"
+title: "Vercel AI SDK 채팅에서 릴리스 조회 결과를 카드로 보여주기"
 description: "Jekyll 버전 조회 도구의 호출과 결과를 Vercel AI SDK의 메시지 조각으로 읽고, 채팅에서 대기와 성공, 실패 상태를 카드로 보여줍니다."
 date: 2026-12-01 00:30:00 +0900
 tags: [ai, typescript, tool-calling, frontend]
@@ -34,8 +34,34 @@ alt_url: /en/posts/vercel-ai-sdk-tool-result-cards/
 
 `input-streaming`에서도 일부 필드가 먼저 보일 수 있습니다. 그 값은 조립 중인 입력이므로 카드에 버전을 확정해서 표시하는 시점을 `input-available`로 잡았습니다. 부분 입력 이벤트를 제공하는 모델에서는 준비 상태를 볼 수 있고, 입력이 한 번에 오면 완성된 인자부터 표시할 수 있습니다. `output-available`은 도구가 결과를 돌려줬다는 뜻입니다. 그 결과를 어떻게 보여줄지는 `found` 값으로 판단했습니다. [AI SDK 채팅 도구 사용](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-tool-usage)
 
+메시지의 `parts`에서 `type`이 `tool-lookupRelease`인 조각을 이 컴포넌트에 넘깁니다. 호출별로 카드를 유지하려면 컴포넌트를 렌더링하는 곳에서 `toolCallId`를 `key`로 사용합니다. `lookup-tools`에서는 서버의 도구 정의로부터 `InferUITools<typeof tools>`를 사용해 `LookupTools` 타입을 내보냅니다. 아래 코드는 브라우저에 보낼 조회 결과의 버전과 링크만 사용하는 카드입니다.
+
+```tsx
+import type { ToolUIPart } from 'ai';
+import type { LookupTools } from './lookup-tools';
+
+export function ReleaseLookupCard({ part }: { part: ToolUIPart<LookupTools> }) {
+  switch (part.state) {
+    case 'input-streaming':
+      return <p>Preparing lookup…</p>;
+    case 'input-available':
+      return <p>Looking up Jekyll {part.input.version}…</p>;
+    case 'output-available':
+      return part.output.found
+        ? <a href={part.output.url}>Jekyll {part.output.version} release notes</a>
+        : <p>No release found.</p>;
+    case 'output-error':
+      return <p>Release lookup failed.</p>;
+    default:
+      return null;
+  }
+}
+```
+
+읽기 전용 실습이라 승인 상태는 기본 분기로 처리합니다. 승인하는 흐름을 추가하면 승인 요청과 결정 상태에도 별도의 화면을 둡니다. [채팅 도구 상태](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-tool-usage)
+
 ![로컬 모의 모델의 Jekyll 조회에서 입력 수신, 인자 확정, 출력 도착, 오류로 렌더링된 채팅 카드](/assets/images/2026-12-01/vercel-ai-sdk-tool-result-card-states.webp)
-_그림 1. 로컬 모의 모델의 이벤트를 실제 AI SDK로 읽고, 네 가지 메시지 상태에서 React로 렌더링한 카드입니다._
+_그림 1. 로컬 모의 모델의 이벤트를 AI SDK로 읽고, React로 렌더링한 네 가지 상태를 브라우저에서 확인한 화면입니다._
 
 ## 로컬 조회에서 확인한 결과
 

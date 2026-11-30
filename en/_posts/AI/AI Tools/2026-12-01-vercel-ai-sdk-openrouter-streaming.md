@@ -1,6 +1,6 @@
 ---
-title: "Streaming release note summaries with Vercel AI SDK"
-description: "See how Vercel AI SDK 7 streams a Jekyll release summary into a Next.js page, with screenshots and the actual model and cost from OpenRouter’s log."
+title: "Streaming a release-note summary with Vercel AI SDK"
+description: "Stream a Jekyll summary from Next.js to React with Vercel AI SDK. See the live OpenRouter log and check how the app handles a mock error and cancellation."
 date: 2026-12-01 00:00:00 +0900
 tags: [ai, llm, typescript, sse]
 alt_url: /posts/vercel-ai-sdk-openrouter-streaming/
@@ -8,12 +8,12 @@ alt_url: /posts/vercel-ai-sdk-openrouter-streaming/
 
 > The browser can display a Jekyll 4.4.0 release summary as text arrives. A Next.js route calls OpenRouter, and Vercel AI SDK 7 streams the response into a React component.
 
-> I ran the example with Node.js 22.23.3, Next.js 16.4.6, `ai` 7.0.185, `@ai-sdk/react` 4.0.190, and `@openrouter/ai-sdk-provider` 3.1.0.
+> I used Node.js 22.23.3, Next.js 16.4.6, `ai` 7.0.185, `@ai-sdk/react` 4.0.190, and `@openrouter/ai-sdk-provider` 3.1.0. I reran the code below in a local browser with mock OpenRouter replies. The screenshots are from the December 1 run with a real free-model request.
 {: .prompt-info }
 
 ## Move the release-note summary into the browser
 
-I used the same Jekyll 4.4.0 release-note excerpt as in my [two-model comparison](/en/posts/openrouter-compare-models/). The example loads it into an editable text area. When you submit it, the browser posts the text to `/api/chat`. The Next.js route calls OpenRouter and sends UI message events back to the client. The summary grows as those events arrive.
+I reused the Jekyll 4.4.0 excerpt from the [OpenRouter request and usage example](/en/posts/openrouter-compare-models/). The browser posts the text to `/api/chat`. The Next.js route calls OpenRouter and sends UI message events back to the client. The summary grows as those events arrive.
 
 | What the screen needs | Where I’d start |
 | --- | --- |
@@ -30,7 +30,21 @@ I requested `openrouter/free`, which selects an available free model that suppor
 
 ## Return UI message events from the server
 
-The route accepted one user message with a non-empty text part of up to 12,000 characters. The text area applied the same length limit. Checking again on the server covered requests made directly to the route. Once the input passed validation, I converted it to the model’s message format and sent it to OpenRouter. I passed the incoming request’s abort signal along so a browser disconnect could signal cancellation to the model call.
+The route accepts one user message with a non-empty text part of up to 12,000 characters. The text area applies the same limit. This snippet goes inside the `POST` handler in `app/api/chat/route.ts` after input validation. `message` is the validated UI message, and `openrouter` comes from calling `createOpenRouter` with the server’s API key. Import the other four functions from `ai`.
+
+```ts
+const result = streamText({
+  model: openrouter.chat('openrouter/free'),
+  instructions: 'Summarize the release notes in three bullets using only the input.',
+  messages: await convertToModelMessages([message]),
+  abortSignal: request.signal,
+  maxOutputTokens: 600,
+});
+
+return createUIMessageStreamResponse({
+  stream: toUIMessageStream({ stream: result.stream }),
+});
+```
 
 The model stream and the browser’s UI stream are two parts of the request. On the server I used `toUIMessageStream` to turn the model output into UI message events, then `createUIMessageStreamResponse` to send those events over HTTP. The React client consumed the SDK’s UI message protocol over server-sent events. The two helpers are standalone functions in AI SDK 7. [Stream protocol](https://ai-sdk.dev/docs/ai-sdk-ui/stream-protocol) · [AI SDK 7 migration guide](https://ai-sdk.dev/docs/migration-guides/migration-guide-7-0)
 
@@ -38,7 +52,20 @@ The model stream and the browser’s UI stream are two parts of the request. On 
 
 A new run cleared the previous summary and sent only the current input. As events arrived, React’s `useChat` updated the messages. The output panel joined the text parts in the latest assistant message and kept the line breaks. That let me see the start of a bullet before the rest of its sentence arrived. [AI SDK chatbot guide](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot)
 
-I showed **수신 중지** (Stop receiving) while the response was in progress. In an early test, stopping the stream switched the button back to **요약 시작** (Start summary) and the form could submit again. I canceled the default action on the stop click and repeated the test with a mock stream. The request stopped, the partial text stayed visible, and the status read **수신 중지됨** (Stopped).
+Here is the part of the client component that joins the text from the latest assistant message. Import `useChat` from `@ai-sdk/react` and `DefaultChatTransport` from `ai`.
+
+```tsx
+const { messages, status, sendMessage, setMessages, stop, error } = useChat({
+  transport: new DefaultChatTransport({ api: '/api/chat' }),
+});
+const reply = messages.findLast(message => message.role === 'assistant');
+const summary = reply?.parts
+  .filter(part => part.type === 'text')
+  .map(part => part.text)
+  .join('') ?? '';
+```
+
+Submitting the form calls `setMessages([])` and then `sendMessage({ text })` with the current input. I used an independent `type="button"` control for `stop()`. An earlier version could submit the form again when the stop button changed back into a submit button.
 
 ## Check a real request from start to finish
 
@@ -57,9 +84,9 @@ The app showed `openrouter/free` as the requested ID. The OpenRouter request log
 ![OpenRouter request log showing Particle-1 from Particle AI with a cost of US$0.00](/assets/images/2026-12-01/openrouter-free-request-log.webp)
 _Figure 3. OpenRouter’s log identifies the model and provider that served the request._
 
-## Check the request and the screen separately
+## Test cancellation and error recovery locally
 
-The completed summary came from the live free model. I used local checks for the error cases. The route returned 503 when the server key was missing and rejected empty or unsupported messages with 400 before contacting OpenRouter. With a mock rate-limit response, the output panel showed the error and a subsequent request completed. I could check how the app recovered without using another provider request.
+These checks ran in Next.js and a real browser with fixed upstream replies. The route returned 503 for a missing server key, and 400 for blank text, oversized input, or a message with the wrong role. For a mock upstream 429, the browser received HTTP 200 with an `error` event in the SSE body. The UI displayed the error and the next summary finished. Stopping a partially received response kept its text on screen without submitting another request.
 
-- The browser’s Network panel is where I’d check for a `text/event-stream` response. In this run, the opening words of the first bullet appeared before the stream finished.
+- In the Network panel, check that `/api/chat` returns `Content-Type: text/event-stream` and `x-vercel-ai-ui-message-stream: v1`. If `text-delta` events arrive before `finish` but the page updates all at once, check where React reads the text parts.
 - The completion status identified when the browser had finished receiving the response. The OpenRouter log identified the model and provider that served it, along with its cost. [OpenRouter error handling](https://openrouter.ai/docs/api_reference/errors-and-debugging)

@@ -1,5 +1,5 @@
 ---
-title: "Validating structured summaries with Vercel AI SDK and Zod"
+title: "Validating streamed summaries with Vercel AI SDK and Zod"
 description: "Stream a structured Jekyll release summary and see when AI SDK yields partial data, validates the final object, and rejects an invalid result."
 date: 2026-12-01 00:40:00 +0900
 tags: [ai, typescript, structured-output, json-schema]
@@ -27,6 +27,35 @@ In the OpenRouter exercise I built the JSON Schema, attached it to the request, 
 | An object to persist after a streaming response | The resolved `output` promise on the result from `streamText` |
 
 For a job that only needs to save a summary, I’d start with `generateText`. On the [streaming summary screen](/en/posts/vercel-ai-sdk-openrouter-streaming/), `streamText` lets the app show progress while the structured summary is still forming. Both paths yielded a validated final object with the valid fixture. [AI SDK structured output](https://ai-sdk.dev/docs/ai-sdk-core/generating-structured-data) · [streamText reference](https://ai-sdk.dev/docs/reference/ai-sdk-core/stream-text)
+
+Keep the schema and the partial-output loop together in the server function that calls the model. `showPreview` is a callback for the current request. You can use it to send data events to the UI and then handle the returned object when the request completes.
+
+```ts
+import { Output, streamText, type DeepPartial, type LanguageModel } from 'ai';
+import { z } from 'zod';
+
+const schema = z.strictObject({
+  version: z.string(),
+  features: z.array(z.string()),
+  breaking_changes: z.array(z.string()),
+});
+
+export async function streamSummary(
+  model: LanguageModel,
+  prompt: string,
+  showPreview: (snapshot: DeepPartial<z.infer<typeof schema>>) => void,
+) {
+  const result = streamText({ model, prompt, output: Output.object({ schema }) });
+
+  for await (const snapshot of result.partialOutputStream) {
+    showPreview(snapshot);
+  }
+
+  return await result.output;
+}
+```
+
+The caller handles a rejection from `result.output`. For each preview snapshot, render the fields that are ready to use.
 
 ## Read the preview as it arrives
 

@@ -1,5 +1,5 @@
 ---
-title: "Vercel AI SDK로 구조화된 요약을 만들고 Zod로 검증하기"
+title: "Vercel AI SDK와 Zod로 스트리밍 요약 검증하기"
 description: "같은 Jekyll 릴리스 노트로 구조화된 응답을 만들고, 생성 중에 받은 일부 데이터와 Zod 검증을 통과한 최종 데이터를 어떻게 다룰지 확인합니다."
 date: 2026-12-01 00:40:00 +0900
 tags: [ai, typescript, structured-output, json-schema]
@@ -27,6 +27,35 @@ OpenRouter 실습에서는 요청에 보낼 JSON 스키마를 직접 작성하�
 | 스트리밍이 끝난 뒤 저장할 객체 | `streamText` 결과의 `output`을 기다린 뒤 얻는 값 |
 
 한 번에 요약 객체를 받는 작업에는 `generateText`가 간단합니다. [요약 텍스트를 실시간으로 표시한 화면](/posts/vercel-ai-sdk-openrouter-streaming/)에 구조화 출력을 적용할 때는 미리보기와 검증을 마친 결과에 서로 다른 상태를 둡니다. [AI SDK 구조화 출력](https://ai-sdk.dev/docs/ai-sdk-core/generating-structured-data) · [streamText 레퍼런스](https://ai-sdk.dev/docs/reference/ai-sdk-core/stream-text)
+
+서버에서 모델을 호출하는 함수에 스키마와 부분 출력 처리를 함께 둡니다. `showPreview`는 현재 요청에서 스냅샷을 전달받는 콜백입니다. 화면에서 바로 볼 수 있게 보내려면 여기서 UI로 보낼 데이터 이벤트를 발행하고, 호출이 완료된 뒤의 반환값을 최종 객체로 받습니다.
+
+```ts
+import { Output, streamText, type DeepPartial, type LanguageModel } from 'ai';
+import { z } from 'zod';
+
+const schema = z.strictObject({
+  version: z.string(),
+  features: z.array(z.string()),
+  breaking_changes: z.array(z.string()),
+});
+
+export async function streamSummary(
+  model: LanguageModel,
+  prompt: string,
+  showPreview: (snapshot: DeepPartial<z.infer<typeof schema>>) => void,
+) {
+  const result = streamText({ model, prompt, output: Output.object({ schema }) });
+
+  for await (const snapshot of result.partialOutputStream) {
+    showPreview(snapshot);
+  }
+
+  return await result.output;
+}
+```
+
+`await result.output`의 거부는 이 함수를 호출하는 쪽에서 처리합니다. 미리보기 값은 도착할 때마다 사용할 수 있는 필드를 확인해 표시합니다.
 
 ## 부분 출력에 필드가 생기는 순서 보기
 

@@ -1,14 +1,14 @@
 ---
-title: "Vercel AI SDK 채팅에서 새로고침 후 대화 복구하기"
+title: "Vercel AI SDK 채팅에서 새로고침 뒤 기록 복구하기"
 description: "Jekyll 릴리스 노트 요약 대화를 대화 ID로 저장하고 새로고침 뒤 복구합니다. 저장 시점과 중지된 응답의 처리도 확인합니다."
 date: 2026-12-01 00:50:00 +0900
 tags: [ai, typescript, storage, sse]
 alt_url: /en/posts/vercel-ai-sdk-chat-history-persistence/
 ---
 
-> 같은 Jekyll 4.4.0 릴리스 노트 요약을 대화 ID로 저장하고, 새 채팅 인스턴스에서 원문과 답변을 복구했습니다. 두 번째 요청을 중지했을 때 저장소에서 어떤 메시지가 읽히는지도 확인했습니다.
+> Jekyll 4.4.0 릴리스 노트 요약을 대화 ID로 저장하고, 브라우저에서 같은 주소를 새로고침해 원문과 답변을 복구했습니다. 후속 답변을 중지한 뒤 다시 새로고침해 복구되는 메시지도 확인했습니다.
 
-> 검증 환경은 Node.js 22.23.3, `ai` 7.0.185, `@ai-sdk/react` 4.0.190입니다. 모델 응답은 실제 SDK의 `MockLanguageModelV4`로 재현했고, 메시지는 테스트 디렉터리의 JSON 파일에 저장했습니다. [AI SDK 테스트 가이드](https://ai-sdk.dev/docs/ai-sdk-core/testing)
+> 검증 환경은 Node.js 22.23.3, Next.js 16.4.6, `ai` 7.0.185, `@ai-sdk/react` 4.0.190입니다. 로컬 Chrome에서 `MockLanguageModelV4` 응답을 받고, 메시지는 임시 JSON 파일에 저장했습니다. [AI SDK 테스트 가이드](https://ai-sdk.dev/docs/ai-sdk-core/testing)
 {: .prompt-info }
 
 ## 한 번의 요약을 대화로 이어가기
@@ -23,11 +23,44 @@ alt_url: /en/posts/vercel-ai-sdk-chat-history-persistence/
 
 브라우저는 대화 ID와 마지막 사용자 메시지를 보냅니다. 서버는 해당 ID의 저장본을 읽고 새 사용자 메시지를 붙입니다. 이 메시지 묶음을 `safeValidateUIMessages`로 검사하고, 모델을 부르는 시점에 `convertToModelMessages`를 적용했습니다. 응답을 변환하는 `toUIMessageStream`에도 같은 묶음을 `originalMessages`로 넘겼습니다. 이렇게 하면 완료 콜백에서 기존 메시지부터 이번 응답까지 이어진 목록을 받을 수 있습니다. [서버에서 메시지 검증과 저장](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-message-persistence)
 
+상세 페이지를 열 때는 서버 컴포넌트에서 URL의 대화 ID로 저장본을 읽습니다. 클라이언트의 `useChat`에 같은 ID와 `messages: initialMessages`를 넘겨 초기 채팅을 구성합니다.
+
+```jsx
+// app/history/[id]/page.jsx — 대화 ID 확인 이후 발췌
+const messages = await loadChat(id);
+return <HistoryChat key={id} id={id} initialMessages={messages} />;
+```
+
+```jsx
+// app/history/[id]/history-chat.jsx — HistoryChat 내부 발췌
+const { messages, sendMessage, status, stop } = useChat({
+  id,
+  messages: initialMessages,
+  transport,
+});
+```
+
 ## 답변이 끝난 시점에 한 턴 저장하기
 
 이 예제에서는 사용자 입력과 그에 대한 답변을 한 턴으로 저장했습니다. 스트리밍 도중에는 클라이언트 화면이 부분 텍스트를 표시합니다. 서버 쪽에서는 `toUIMessageStream`의 `onEnd`에서 결과 상태가 `completed`이고 종료 사유가 `stop`일 때만 전체 메시지 목록을 저장합니다. `onEnd`는 중단 경로에서도 호출될 수 있어, 저장 전에 상태를 확인하는 단계가 필요합니다. [스트림 완료 시 메시지 저장](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-message-persistence)
 
-| 발생한 일 | 저장하는 내용 |
+```js
+// app/api/chat/route.js — 모델 호출 이후 발췌
+return createUIMessageStreamResponse({
+  stream: toUIMessageStream({
+    stream: result.stream,
+    originalMessages,
+    generateMessageId: randomUUID,
+    async onEnd({ messages, outcome, finishReason }) {
+      if (outcome.status === 'completed' && finishReason === 'stop') {
+        await saveChat(id, messages);
+      }
+    },
+  }),
+});
+```
+
+| 발생한 일 | 저장소에서 읽은 결과 |
 | --- | --- |
 | 첫 요약이 정상 완료됨 | Jekyll 원문과 완성된 답변 한 쌍 |
 | 다음 요청에서 부분 텍스트를 받은 뒤 중지 | 마지막으로 완료한 턴까지의 기록 |
@@ -35,11 +68,14 @@ alt_url: /en/posts/vercel-ai-sdk-chat-history-persistence/
 
 여기서는 완료와 미완료를 나누는 기준을 단순하게 두었습니다. 사용자가 작성한 질문도 별도로 보존해야 하는 서비스라면, 사용자 메시지의 저장 시점과 응답의 완료 상태를 따로 설계할 수 있습니다. 재시도 화면에서도 두 상태를 구분할 수 있습니다.
 
-## 같은 대화 ID로 로드한 결과 확인하기
+## 같은 대화 URL을 새로고침하기
 
-먼저 4.4.0 원문과 정해 둔 요약을 임시 파일에 저장했습니다. 같은 대화 ID로 새 `Chat` 인스턴스를 생성해 초기 메시지를 읽었을 때 원문 한 건과 답변 한 건이 같은 메시지 ID로 돌아왔습니다. 이 과정에서 모의 모델 호출 횟수는 한 번이었습니다.
+로컬 Chrome에서 요약을 완료한 뒤 같은 대화 주소를 새로고침했습니다. 페이지 상단에 **불러온 메시지 2개**가 표시됐고, 아래에는 Jekyll 원문과 요약이 나타났습니다. 두 메시지 ID는 저장본과 일치했습니다. 새로고침할 때는 서버가 파일에서 메시지를 읽었고, 모의 모델 호출은 첫 요약 요청에서만 기록됐습니다.
 
-그다음 같은 대화에서 한 줄 요약을 요청했습니다. 모델에 전달한 역할 순서가 사용자, 어시스턴트, 사용자인 것도 확인했습니다. 부분 텍스트를 받은 시점에 `stop()`을 호출하자 서버 콜백의 결과는 `aborted`였습니다. 파일을 다시 읽었을 때 마지막으로 완료한 두 메시지가 복구됐습니다. 이 검증은 SDK의 `Chat` 인스턴스를 새로 만들어 화면 초기화에 필요한 메시지를 확인하는 방식으로 진행했습니다. [AI SDK 모의 모델 테스트](https://ai-sdk.dev/docs/ai-sdk-core/testing)
+같은 대화에서 한 줄 요약을 요청했을 때 모델에는 사용자, 어시스턴트, 사용자 순서로 메시지가 전달됐습니다. 후속 답변의 일부가 화면에 나타난 뒤 **응답 중지**를 눌렀습니다. 이 브라우저 실행에서 서버 콜백은 `isCancelled: true`와 `outcome.status: 'unknown'`을 받았습니다. 완료 조건에 해당하지 않아 저장을 건너뛰었고, 다시 새로고침하자 첫 질문과 답변 두 건이 복구됐습니다.
+
+![같은 대화 ID 아래 Jekyll 4.4.0 질문과 답변 두 건이 복구된 브라우저 화면](/assets/images/2026-12-01/vercel-ai-sdk-chat-history-restored.webp)
+_그림 1. 후속 응답을 중지하고 같은 주소를 새로고침한 뒤 불러온 메시지는 처음 완료했던 질문과 답변입니다._
 
 ## 진행 중 스트림을 다시 붙이는 경우
 

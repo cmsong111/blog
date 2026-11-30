@@ -1,29 +1,29 @@
 ---
-title: "OpenRouter로 GPT와 Gemini의 릴리스 노트 요약 비교"
-description: "OpenRouter의 OpenAI 호환 API에 같은 공개 릴리스 노트를 보내 두 모델의 응답과 토큰 사용량을 확인하고, 비교 결과에서 확인할 항목을 정리합니다."
+title: "OpenRouter 요청에서 실제 모델과 사용량 확인하기"
+description: "무료 OpenRouter 요청으로 Jekyll 릴리스 노트를 요약하고, 응답과 실제 요청 로그에서 모델·제공업체·토큰·비용을 확인합니다. Python 예제는 한 요청이 실패해도 다음 모델의 결과를 기록합니다."
 date: 2026-11-30 12:00:00 +0900
 tags: [ai, llm, rest-api, prompt-engineering]
 alt_url: /en/posts/openrouter-compare-models/
 ---
 
-> 공개 릴리스 노트 하나를 OpenRouter로 두 모델에 보냅니다. 입력과 지시는 고정하고 모델 ID만 바꿔, 응답의 정확성부터 토큰 사용량과 종료 사유까지 비교합니다.
+> `openrouter/free`로 요청을 보내면 코드에 적은 모델 ID와 응답에 찍힌 모델 ID가 다를 수 있습니다. Jekyll 릴리스 노트 요약을 예로 실제 모델과 제공업체, 토큰 사용량을 어디서 확인하는지 살펴봅니다.
 
-> 예제는 Python 3.10 이상과 OpenAI Python SDK 3.60.0을 사용합니다. 모델 카탈로그는 2026년 11월 30일 기준입니다. [SDK 패키지](https://pypi.org/project/openai/3.60.0/)
+> Python 3.14.7과 OpenAI Python SDK 3.60.0에서 본문의 응답 처리 코드를 모의 HTTP 응답으로 실행했습니다. 실제 무료 요청 로그는 별도의 브라우저 요약 실습에서 캡처했습니다. [OpenAI Python SDK](https://pypi.org/project/openai/3.60.0/)
 {: .prompt-info }
 
-## 모델을 바꿔도 같은 요청 코드 쓰기
+## 요청에 넣은 ID와 응답에 찍힌 모델
 
-릴리스 노트를 요약하는 작은 스크립트에서 확인하고 싶은 것은 모델마다 어떤 변경을 남기고 무엇을 놓치는지입니다. OpenRouter의 OpenAI 호환 엔드포인트를 쓰면 한 클라이언트에서 `model`만 바꿔 두 요청을 보낼 수 있습니다. SDK가 요청을 직렬화해 `POST /api/v1/chat/completions`로 보내면 OpenRouter가 모델을 실행할 추론 엔드포인트를 고르고 응답을 돌려줍니다. API 호환성은 요청 형식을 공유한다는 뜻입니다. 제공업체와 모델이 지원하는 기능은 카탈로그에서 확인합니다. [OpenRouter 빠른 시작](https://openrouter.ai/docs/quickstart) · [모델 목록 API](https://openrouter.ai/docs/api/api-reference/models/get-models)
+OpenRouter의 OpenAI 호환 API에 `model: "openrouter/free"`를 보내면, OpenRouter가 요청을 처리할 수 있는 무료 모델을 고릅니다. 응답의 `model`에는 실제로 선택된 모델이, `provider`에는 추론을 실행한 제공업체가 기록됩니다. 같은 모델을 여러 제공업체가 실행할 수도 있어서, 모델 이름과 제공업체는 따로 보는 편이 좋습니다. [무료 모델 라우터](https://openrouter.ai/docs/guides/routing/routers/free-router) · [OpenRouter 응답 읽기](https://learn.openrouter.ai/courses/first-request/read-the-response)
 
-| 상황 | 먼저 고려할 방식 |
+| 확인하려는 것 | 요청 방식 |
 | --- | --- |
-| 같은 짧은 작업에 여러 모델을 붙여 볼 때 | OpenRouter에 동일한 입력을 보내고 모델별 결과를 기록합니다. |
-| 특정 공급자의 기능과 오류 동작에 깊이 의존할 때 | 해당 공급자의 SDK로 직접 연결해 기능과 응답 계약을 관리합니다. |
-| 입력의 외부 전송에 제약이 있을 때 | 사용 가능한 추론 환경과 전송 정책부터 확인합니다. |
+| API 키와 요청 형식이 동작하는지 | `openrouter/free`로 한 번 요약하고 실제 모델과 사용량을 읽습니다. |
+| 같은 입력에 대한 두 모델의 응답 차이 | 구체적인 모델 ID 두 개를 고르고 메시지와 출력 토큰 상한을 맞춥니다. |
+| 같은 모델을 어느 제공업체가 실행했는지 | `model`을 고정하고 응답의 `provider`나 생성 기록을 확인합니다. |
 
-## API 키와 비교할 입력 준비하기
+## 무료 요청에 보낼 입력 준비하기
 
-OpenRouter에서 실습 전용 API 키를 발급합니다. 키에 지출 한도를 설정할 수 있고, 아래 두 모델은 유료이므로 호출 전에 카탈로그에서 요금과 가용성을 확인합니다. 키를 화면에 출력하거나 소스에 적지 않도록 Bash 또는 Zsh에서 비표시 입력으로 받습니다. `MODEL_A`와 `MODEL_B`의 값은 카탈로그에 표시된 모델 ID입니다. [API 키 만들기](https://learn.openrouter.ai/courses/first-request/create-an-api-key) · [GPT-6 Luna](https://openrouter.ai/openai/gpt-6-luna) · [Gemini 3.1 Flash Lite](https://openrouter.ai/google/gemini-3.1-flash-lite)
+OpenRouter API 키가 필요합니다. 가상 환경을 만든 뒤 같은 Bash 또는 Zsh 세션에서 키를 입력합니다. 입력하는 동안 키는 화면에 표시되지 않습니다. 무료 라우터도 요청 한도가 있으므로, 여러 번 실행할 때는 현재 한도를 확인합니다. [API 키 만들기](https://learn.openrouter.ai/courses/first-request/create-an-api-key) · [OpenRouter 요청 한도](https://openrouter.ai/docs/api_reference/limits)
 
 ```bash
 python3 -m venv .venv
@@ -34,132 +34,131 @@ printf 'OpenRouter API key: '
 IFS= read -r -s OPENROUTER_API_KEY
 printf '\n'
 export OPENROUTER_API_KEY
-export MODEL_A='openai/gpt-6-luna'
-export MODEL_B='google/gemini-3.1-flash-lite'
 ```
 
-실습 입력은 Jekyll 4.4.0 릴리스 노트에서 세 가지 변경을 골라 다시 쓴 텍스트입니다. 원본을 매번 다운로드하는 대신 파일로 고정하면 두 모델에 같은 내용을 보낼 수 있습니다. 이후에는 원문과 비교해 최소 Ruby 버전, Liquid 하이라이트 기능, 런타임 의존성 세 종류가 요약에 남았는지 확인합니다. [Jekyll 4.4.0 릴리스](https://github.com/jekyll/jekyll/releases/tag/v4.4.0)
+아래 텍스트를 `release-notes.md`로 저장합니다. Jekyll 4.4.0 공개 릴리스 노트에서 세 가지 변경을 발췌해 요약 입력을 고정했습니다. 이 파일을 그대로 쓰면 모델을 바꿀 때도 같은 내용을 보낼 수 있습니다. [Jekyll 4.4.0 릴리스](https://github.com/jekyll/jekyll/releases/tag/v4.4.0)
 
-```bash
-cat > release-notes.md <<'EOF'
+```text
 Jekyll 4.4.0
 
 The minimum supported Ruby version moved to 2.7.
 Projects can select which lines to highlight in a code block through Liquid.
 Jekyll now declares csv, base64, and json as runtime gem dependencies.
-EOF
 ```
 
-## Python에서 두 번 호출하기
+## Python에서 요청별로 결과 한 줄 남기기
 
-아래 코드를 같은 디렉터리에 `compare_models.py`로 저장합니다. 두 요청은 메시지와 최대 생성 토큰 수가 같습니다. SDK의 자동 재시도를 끄고 요청별 타임아웃 옵션을 지정해, 한쪽에서 오류가 나더라도 시도한 결과를 한 줄씩 남깁니다. `with_raw_response`로 JSON 본문을 읽으면 공통 응답 필드와 OpenRouter의 `usage.cost`를 함께 확인할 수 있습니다. [Python SDK 재시도·원본 응답](https://pypi.org/project/openai/3.60.0/) · [Chat Completions 요청 형식](https://openrouter.ai/docs/api/api-reference/chat/create-a-chat-completion)
+아래 두 블록을 순서대로 같은 디렉터리의 `compare_models.py`에 넣습니다. 첫 블록은 클라이언트와 공통 메시지를 준비합니다. 자동 재시도를 끄면 어떤 요청이 실패했는지 결과에서 바로 확인할 수 있습니다.
 
 ```python
-# compare_models.py
 import json
 import os
+import sys
 from pathlib import Path
-from time import perf_counter
 
 from openai import APIError, APIStatusError, OpenAI
 
-api_key = os.environ.get("OPENROUTER_API_KEY")
-models = [os.environ.get("MODEL_A"), os.environ.get("MODEL_B")]
-if not api_key or not all(models) or models[0] == models[1]:
-    raise SystemExit("OPENROUTER_API_KEY와 서로 다른 MODEL_A, MODEL_B를 설정하세요.")
-
-notes = Path("release-notes.md").read_text(encoding="utf-8")
-messages = [
-    {
-        "role": "system",
-        "content": "입력에 나온 사실만 사용해 릴리스 노트를 한국어 항목 세 개로 요약하세요.",
-    },
-    {"role": "user", "content": notes},
-]
 client = OpenAI(
     base_url="https://openrouter.ai/api/v1",
-    api_key=api_key,
+    api_key=os.environ["OPENROUTER_API_KEY"],
     max_retries=0,
     timeout=30.0,
 )
+notes = Path("release-notes.md").read_text(encoding="utf-8")
+messages = [
+    {"role": "system", "content": "입력에 나온 사실만 사용해 릴리스 노트를 항목 세 개로 요약하세요."},
+    {"role": "user", "content": notes},
+]
+```
+
+둘째 블록은 응답 JSON에서 실제 모델과 사용량을 꺼냅니다. HTTP 상태가 200이어도 본문이나 첫 선택지에 오류가 있을 수 있으므로 먼저 확인합니다. `choices[0]`과 `message`는 객체인지 확인한 뒤 읽습니다. 잘린 응답, 빈 요약, 거절은 `incomplete`로, 잘못된 응답 구조는 `error`로 남깁니다. [Chat Completions 요청 형식](https://openrouter.ai/docs/api/api-reference/chat/create-a-chat-completion) · [OpenRouter 오류 처리](https://openrouter.ai/docs/api_reference/errors-and-debugging)
+
+```python
+def read_reply(data):
+    if not isinstance(data, dict):
+        raise ValueError("Expected a response object")
+
+    row = {
+        "response_model": data.get("model"),
+        "provider": data.get("provider"),
+        "generation_id": data.get("id"),
+        "usage": data.get("usage"),
+    }
+    if data.get("error"):
+        return dict(row, status="error", error_type="response_error")
+
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise ValueError("Expected an object in choices[0]")
+
+    choice = choices[0]
+    reason = choice.get("finish_reason")
+    if choice.get("error") or reason == "error":
+        return dict(row, status="error", finish_reason=reason, error_type="choice_error")
+
+    message = choice.get("message")
+    if not isinstance(message, dict):
+        raise ValueError("Expected a message object")
+
+    summary = message.get("content")
+    has_text = isinstance(summary, str) and bool(summary.strip())
+    status = "ok" if reason == "stop" and has_text and not message.get("refusal") else "incomplete"
+    return dict(row, status=status, finish_reason=reason, summary=summary)
+
 
 failed = False
-for model in models:
-    started = perf_counter()
-    row = {"requested_model": model}
+for model in sys.argv[1:] or ["openrouter/free"]:
+    row = {"requested_model": model, "status": "error"}
     try:
         response = client.chat.completions.with_raw_response.create(
             model=model, messages=messages, max_completion_tokens=1024,
         )
-        payload = response.http_response.json()
-        if not isinstance(payload, dict):
-            raise ValueError("Expected a JSON object")
+        row["http_status"] = response.status_code
+        row.update(read_reply(response.http_response.json()))
     except APIStatusError as exc:
-        row.update(
-            status="error",
-            http_status=exc.status_code,
-            retry_after=exc.response.headers.get("Retry-After"),
-        )
+        row.update(http_status=exc.status_code, retry_after=exc.response.headers.get("Retry-After"))
     except (APIError, ValueError) as exc:
-        row.update(status="error", error_type=type(exc).__name__)
-    else:
-        choice = (payload.get("choices") or [{}])[0]
-        message = choice.get("message") or {}
-        finish_reason = choice.get("finish_reason")
-        summary = message.get("content")
-        error = payload.get("error") or choice.get("error")
-        complete = (
-            finish_reason == "stop"
-            and isinstance(summary, str)
-            and bool(summary.strip())
-            and not message.get("refusal")
-        )
-        status = "ok" if complete else "incomplete"
-        if error or finish_reason == "error":
-            status = "error"
-        row.update(
-            status=status,
-            http_status=response.status_code,
-            response_model=payload.get("model"),
-            generation_id=payload.get("id"),
-            finish_reason=finish_reason,
-            usage=payload.get("usage"),
-            summary=summary,
-        )
-        if isinstance(error, dict):
-            row["error_code"] = error.get("code")
+        row["error_type"] = type(exc).__name__
 
-    row["elapsed_seconds"] = round(perf_counter() - started, 3)
     print(json.dumps(row, ensure_ascii=False))
     failed = failed or row["status"] != "ok"
 
 raise SystemExit(1 if failed else 0)
 ```
 
-## 응답 두 줄에서 비교할 항목
-
-표준 출력은 모델당 JSON 한 줄인 JSON Lines 형식입니다. 두 호출 모두 정상적으로 끝나면 종료 코드는 `0`입니다. 한쪽이라도 실패하거나 요약이 완성되지 않으면 `1`을 반환하며, 정상적으로 받은 다른 모델의 결과도 파일에 남습니다.
+인자 없이 실행하면 `openrouter/free`에 한 번 요청합니다. 출력 파일은 요청마다 JSON 객체 한 줄을 담습니다. 오류나 미완료 응답이 있으면 종료 코드가 `1`이고, 출력 파일은 그대로 읽을 수 있습니다.
 
 ```bash
 python compare_models.py > results.jsonl
 python -m json.tool --json-lines results.jsonl
 ```
 
-| 확인할 필드 | 읽는 방법 |
+## 실제 요청 로그에서 모델과 비용 확인하기
+
+[브라우저에서 릴리스 노트를 실시간으로 요약한 실습](/posts/vercel-ai-sdk-openrouter-streaming/)에서도 같은 Jekyll 발췌문과 `openrouter/free`를 썼습니다. 2026년 12월 1일 00:12(한국 시간) OpenRouter 로그에 **Particle-1 (free)**와 **Particle AI**가 표시됐습니다. 이 요청의 입력은 196토큰, 출력은 190토큰, 비용은 US$0.00이었습니다. 모델과 사용량은 실행마다 달라질 수 있습니다.
+
+![OpenRouter 무료 요청 로그에 Particle-1과 Particle AI, 입력 196토큰과 출력 190토큰, US$0.00이 표시된 화면](/assets/images/2026-12-01/openrouter-free-request-log.webp)
+_그림 1. 브라우저 요약 실습에서 `openrouter/free`로 보낸 요청 한 건의 실제 OpenRouter 로그입니다._
+
+| 결과 필드 | 읽는 방법 |
 | --- | --- |
-| `requested_model`, `response_model` | 요청한 모델과 응답에 기록된 모델을 비교합니다. `generation_id`는 OpenRouter의 요청 기록과 대조할 때 사용합니다. |
-| `status`, `finish_reason`, `summary` | 요약이 끝났는지 보고 원문과 대조합니다. `length`면 토큰 한도 때문에 중간에 끊긴 출력일 수 있습니다. |
-| `usage.prompt_tokens`, `usage.completion_tokens` | 모델별 입력·출력 토큰 수를 확인합니다. 같은 텍스트도 토크나이저가 다르면 입력 토큰 수가 달라질 수 있습니다. |
-| `usage.cost`, `elapsed_seconds` | 응답에 기록된 비용(크레딧)과 스크립트에서 측정한 경과 시간을 읽습니다. 연결과 응답 수신도 시간에 포함됩니다. |
+| `requested_model`, `response_model`, `provider` | 코드에서 보낸 ID와 실제 모델·제공업체를 대조합니다. |
+| `generation_id` | OpenRouter에서 같은 요청을 찾을 때 사용합니다. |
+| `usage.prompt_tokens`, `usage.completion_tokens`, `usage.cost` | 입력·출력 토큰과 청구된 크레딧을 읽습니다. `usage`가 없으면 비용도 확인되지 않은 상태입니다. |
+| `finish_reason`, `summary` | 종료 사유와 요약을 함께 봅니다. `length`라면 출력 토큰 한도에 도달한 결과입니다. |
 
-OpenRouter는 사용량을 정상 응답에 자동으로 포함합니다. `usage`를 받지 못한 경우를 사용량이나 비용이 0인 경우와 구분합니다. 요약에 새로 등장한 변경은 원문을 확인하고 판단합니다. 예를 들어 Ruby 2.7은 **최소 지원 버전**이며, Jekyll 4.4.0의 모든 실행 환경이 Ruby 2.7에 고정된다는 뜻은 아닙니다. 단 한 번의 경과 시간은 연결과 제공업체 상태의 영향을 받으므로 한 요청의 기록으로 남깁니다. [사용량 집계](https://openrouter.ai/docs/cookbook/administration/usage-accounting)
+같은 원문을 보내도 모델마다 토크나이저가 달라 토큰 수가 달라질 수 있습니다. 비용을 살펴볼 때는 요청마다 응답 모델과 사용량을 함께 기록합니다. [OpenRouter 사용량 집계](https://openrouter.ai/docs/cookbook/administration/usage-accounting)
 
-## 오류가 나면 먼저 확인할 곳
+## 두 모델을 비교할 때 같은 조건 맞추기
 
-`http_status`가 `401`이면 키를, `402`이면 크레딧 상태를 확인합니다. `retry_after`가 있으면 그 값만큼 기다린 뒤 다시 시도합니다. HTTP 상태가 `200`이어도 최상위 `error`나 선택지 안의 `error`가 있으면 실패로 기록합니다. 요약이 비어 있거나 종료 사유가 `length`면 비교표에서 별도로 표시합니다. [OpenRouter 오류 처리](https://openrouter.ai/docs/api_reference/errors-and-debugging)
+두 모델을 비교할 때는 [모델 카탈로그](https://openrouter.ai/models)에서 현재 사용 가능한 ID와 요금을 확인한 뒤, 아래 값 두 개를 바꿔 실행합니다. 유료 모델 ID를 넘기면 크레딧이 사용될 수 있습니다. 본문의 코드는 요청마다 같은 메시지와 `max_completion_tokens`를 사용합니다.
 
-- 같은 원문 파일과 같은 메시지가 두 모델에 전달됐는지 확인합니다.
-- 요약에 세 가지 변경이 남았는지, 원문에 없는 사실이 추가됐는지 확인합니다.
-- 모델 ID, 종료 사유, 토큰과 비용을 함께 남깁니다. 시간이나 품질 차이를 일반화하려면 입력을 늘리고 측정 조건을 고정합니다.
+```bash
+python compare_models.py 'FIRST_MODEL_ID' 'SECOND_MODEL_ID' > results.jsonl
+```
 
-같은 모델 ID로 여러 추론 제공업체를 고르거나, 장애 시 다른 모델로 넘어가게 하는 설정도 있습니다. 제공업체를 고르는 조건과 모델이 바뀌는 조건은 [OpenRouter의 제공업체 라우팅과 모델 폴백](/posts/openrouter-provider-routing-and-model-fallbacks/)에서 요청 단위로 확인합니다.
+모의 HTTP 테스트에서 첫 응답을 `{"choices":[null]}`로 바꿨습니다. 첫 줄에는 `status=error`와 `error_type=ValueError`가 기록됐고, 두 번째 모델의 정상 응답은 다음 줄에 남았습니다. 같은 방식으로 HTTP 200의 본문 오류, 요청 한도 초과, 잘린 출력, 거절도 확인했습니다. 이 테스트는 Python 코드가 응답을 처리하는 경로입니다. 위 콘솔 캡처는 브라우저에서 한 실제 요청의 기록입니다.
+
+두 요약이 정상이라면 원문에 대조합니다. Ruby 2.7은 최소 지원 버전입니다. Liquid의 강조 줄 선택과 `csv`·`base64`·`json` 세 의존성도 요약에 남았는지 확인합니다. `401`은 키, `402`는 크레딧과 예산, `429`는 요청 한도부터 확인합니다. `Retry-After`가 있으면 서버가 안내한 시점 이후에 재시도합니다. [오류별 대응](https://openrouter.ai/docs/api_reference/errors-and-debugging)
+
+모델 하나를 고정한 채 어느 추론 제공업체가 응답하는지 보고 싶다면 [OpenRouter의 제공업체 라우팅과 모델 폴백](/posts/openrouter-provider-routing-and-model-fallbacks/)에서 요청 설정과 생성 기록을 대조할 수 있습니다.

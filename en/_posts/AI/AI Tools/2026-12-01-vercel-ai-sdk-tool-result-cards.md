@@ -1,5 +1,5 @@
 ---
-title: "Rendering tool results as chat cards with Vercel AI SDK"
+title: "Showing release lookup cards in Vercel AI SDK chat"
 description: "Use a Jekyll version lookup to see how Vercel AI SDK represents tool calls and results, then render pending, successful, and failed states in chat."
 date: 2026-12-01 00:30:00 +0900
 tags: [ai, typescript, tool-calling, frontend]
@@ -34,8 +34,34 @@ On the server, `toUIMessageStream` converts the events from `streamText` into UI
 
 The partial input can contain an apparent version before the provider has finished sending it. I used `input-available` as the point to show a specific version in the card. When a provider streams argument deltas, the preparing state can appear first. A provider that sends the whole call at once can move directly to the complete input. Once the SDK reports `output-available`, I use the `found` field to decide which content belongs in the card. [Chatbot tool usage](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-tool-usage)
 
+Pass the `tool-lookupRelease` parts to the component below. In the parent rendering the message, use `toolCallId` as the React key so the same card updates as the call progresses. Export `LookupTools` from `lookup-tools` as `InferUITools<typeof tools>` using the server’s tool definitions. This snippet uses just the version and URL from a successful lookup.
+
+```tsx
+import type { ToolUIPart } from 'ai';
+import type { LookupTools } from './lookup-tools';
+
+export function ReleaseLookupCard({ part }: { part: ToolUIPart<LookupTools> }) {
+  switch (part.state) {
+    case 'input-streaming':
+      return <p>Preparing lookup…</p>;
+    case 'input-available':
+      return <p>Looking up Jekyll {part.input.version}…</p>;
+    case 'output-available':
+      return part.output.found
+        ? <a href={part.output.url}>Jekyll {part.output.version} release notes</a>
+        : <p>No release found.</p>;
+    case 'output-error':
+      return <p>Release lookup failed.</p>;
+    default:
+      return null;
+  }
+}
+```
+
+The read-only example falls through to the default branch for approval states. If the tool needs approval, give the approval request and decision their own UI. [Chat tool states](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-tool-usage)
+
 ![Jekyll lookup cards rendered from a local mock model for input streaming, input available, output available, and output error](/assets/images/2026-12-01/vercel-ai-sdk-tool-result-card-states.webp)
-_Figure 1. AI SDK processed the replayed events and React rendered the cards for four observed message states._
+_Figure 1. Browser capture of four card states rendered by React from AI SDK events replayed with a local mock model._
 
 ## Check four outcomes in the local stream
 
