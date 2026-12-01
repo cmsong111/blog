@@ -1,5 +1,5 @@
 ---
-title: "InnoDB row locks, next-key locks, and deadlock diagnosis"
+title: "Diagnosing deadlocks with InnoDB gap and next-key locks"
 description: "Comparing InnoDB record, gap, and next-key locks with PostgreSQL row locks, plus diagnosing and preventing deadlocks with InnoDB status and pg_locks."
 date: 2023-09-18 10:00:00 +0900
 tags: [database, transaction, concurrency, troubleshooting]
@@ -9,7 +9,7 @@ mermaid: true
 
 > Running `SELECT ... FOR UPDATE` on a row that didn't exist blocked another session's `INSERT` and triggered a deadlock. This post breaks down what InnoDB's gap and next-key locks actually lock, how PostgreSQL differs, and how to diagnose deadlocks in both engines.
 
-> Tested with MySQL 8.0.34 InnoDB (`REPEATABLE READ`) and PostgreSQL 15.4 (`READ COMMITTED`).
+> Reference versions are MySQL 8.0.34 InnoDB and PostgreSQL 15.4. The missing-key insertion was reproduced on MySQL 8.4.13.
 {: .prompt-info }
 
 ## Background
@@ -27,7 +27,7 @@ In InnoDB, row-level locks are actually **locks placed on index records**, not j
 - **Next-Key Lock**: Combines a record lock with the gap lock right before it. This is InnoDB's default locking unit for locking reads and range scans under `REPEATABLE READ`.
 - **Insert Intention Lock**: A special gap lock acquired right before an `INSERT`. It conflicts with any existing gap lock held by another transaction.
 
-When you run an equality lookup on a unique index and the row exists, InnoDB acquires only a record lock. If the row doesn't exist—or if you scan a range or a non-unique index—InnoDB locks the surrounding gap too. That exact behavior caused the seat reservation deadlock:
+When you run an equality lookup on a unique index and the row exists, InnoDB acquires only a record lock. If the row doesn't exist—or if you scan a range or a non-unique index—InnoDB locks the surrounding gap too. In the illustrative sequence, both sessions keep their transactions open and finish the missing-seat read before either session inserts. The server can choose either transaction to roll back.
 
 ```mermaid
 sequenceDiagram
@@ -41,9 +41,9 @@ sequenceDiagram
     DB-->>B: Deadlock detected, rolls back B
 ```
 
-Both transactions legally acquired a gap lock on the missing seat because gap locks don't conflict with each other. Then both tried to `INSERT` into that gap, and each waited for the other to release its gap lock—an instant cycle.
+In a local rerun on MySQL 8.4.13, both sessions finished the locking read before trying to insert. One INSERT returned error `1213`, and one row committed. I checked this sequence on a scratch table using InnoDB at `REPEATABLE READ`.
 
-**PostgreSQL doesn't have gap locks.** It stores row locks directly in the tuple header's `xmax` field and infomask bits. When no matching row exists, there is no tuple to lock, so both transactions see zero rows and proceed to `INSERT` duplicates. If you need range-level protection in PostgreSQL, you have to use a unique constraint, `INSERT ... ON CONFLICT`, or `SERIALIZABLE` isolation with Serializable Snapshot Isolation (predicate locks shown as `SIReadLock` in `pg_locks`). For the MVCC and snapshot mechanics behind these isolation levels, see [Transaction isolation levels and MVCC in PostgreSQL and InnoDB](/en/posts/transaction-isolation-level-mvcc/).
+In PostgreSQL at `READ COMMITTED`, a locking read of an absent row leaves no tuple to lock. Without a uniqueness constraint, both inserts can succeed. Enforce a unique seat key and handle the conflict with `ON CONFLICT`. Under `SERIALIZABLE`, SSI uses `SIReadLock` to track dependencies without blocking inserts. Retry the whole transaction on SQLSTATE `40001`. See [transaction isolation and MVCC](/en/posts/transaction-isolation-level-mvcc/). [PostgreSQL INSERT](https://www.postgresql.org/docs/15/sql-insert.html#SQL-ON-CONFLICT)
 
 ## Locking behavior comparison and anti-patterns
 
@@ -77,7 +77,7 @@ SELECT * FROM sys.innodb_lock_waits\G
 SET GLOBAL innodb_print_all_deadlocks = ON;
 ```
 
-In `performance_schema.data_locks`, read `lock_mode` closely: `X,GAP` is a gap lock, plain `X` is a next-key lock, `X,REC_NOT_GAP` is a record lock, and `INSERT_INTENTION` marks an insert intention lock. When reading `SHOW ENGINE INNODB STATUS`, trace each transaction's `HOLDS THE LOCK(S)` and `WAITING FOR THIS LOCK TO BE GRANTED` blocks down to the final `WE ROLL BACK TRANSACTION (2)` line to see the exact cycle.
+When `LOCK_TYPE=RECORD`, look for `X,GAP` for a gap, `X,REC_NOT_GAP` for an individual record, and `INSERT_INTENTION` for an insert waiter. Plain `X` on a normal record indicates a next-key lock. On the supremum pseudo-record it covers the gap after the last user record on that index page. In the deadlock report, follow the locks held and the waits for both transactions until you find the victim. [MySQL data_locks](https://dev.mysql.com/doc/refman/8.0/en/performance-schema-data-locks-table.html)
 
 In PostgreSQL, join `pg_stat_activity` with `pg_locks` and `pg_blocking_pids()` to expose blocking chains:
 
@@ -92,7 +92,7 @@ WHERE NOT l.granted OR cardinality(pg_blocking_pids(a.pid)) > 0;
 -- log_lock_waits = on
 ```
 
-The primary defense against deadlocks is **consistent lock ordering**. Whenever a transaction updates multiple rows—such as transferring funds between two accounts—always lock them in ascending PK order with `ORDER BY id ... FOR UPDATE`. Because you can't eliminate every possible deadlock under concurrency, also add a short bounded retry in application code for MySQL error `1213` and PostgreSQL `SQLSTATE 40P01`.
+The primary defense against deadlocks is **consistent lock ordering**. Whenever a transaction updates multiple rows—such as transferring funds between two accounts—always lock them in ascending PK order with `ORDER BY id ... FOR UPDATE`. On MySQL `1213` or PostgreSQL SQLSTATE `40P01`, retry the entire transaction with a bounded retry policy.
 
 ## Production pitfalls and checklist
 

@@ -20,7 +20,7 @@ That discrepancy exists because the SQL standard only specifies which anomalies 
 
 ## How MVCC works under the hood
 
-The core idea behind MVCC is keeping **multiple versions of a row so readers never block writers and writers never block readers**. Each transaction picks the row version that is visible according to its own snapshot.
+The core idea behind MVCC is keeping **multiple versions of a row so ordinary snapshot reads can proceed alongside writes**. Each transaction picks the row version that is visible according to its own snapshot.
 
 ```mermaid
 flowchart TD
@@ -77,7 +77,7 @@ SELECT balance FROM account WHERE id = 1;   -- returns 900 (new snapshot per sta
 COMMIT;
 ```
 
-If you change Session A to `BEGIN ISOLATION LEVEL REPEATABLE READ`, the second `SELECT` still returns `1000`. Next, test a Lost Update scenario across two `REPEATABLE READ` sessions in PostgreSQL:
+Reset the balance to `1000` and commit the reset. Then run the concurrent update across two PostgreSQL `REPEATABLE READ` sessions:
 
 ```sql
 -- Reset balance
@@ -93,6 +93,7 @@ UPDATE account SET balance = balance - 300 WHERE id = 1;
 COMMIT;
 
 -- Session A
+SELECT balance FROM account WHERE id = 1;          -- still 1000
 UPDATE account SET balance = balance - 500 WHERE id = 1;
 -- ERROR:  could not serialize access due to concurrent update
 ROLLBACK;

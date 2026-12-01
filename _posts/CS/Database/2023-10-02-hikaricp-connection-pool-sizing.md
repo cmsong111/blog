@@ -9,18 +9,18 @@ mermaid: true
 
 > 커넥션 풀은 크게 잡을수록 빨라질 것 같지만, 실제로는 DB가 동시에 처리할 수 있는 양을 넘기면 대기만 길어집니다. 이 글에서는 HikariCP 풀 크기 공식의 근거와 한계, 풀 고갈을 지표로 진단하는 방법, 중첩 트랜잭션이 만드는 풀 데드락을 정리합니다.
 
-> 기준 환경: Spring Boot 3.1.3, Java 17, HikariCP 5.0.1, PostgreSQL 15.4. 메트릭은 Spring Boot Actuator(Micrometer)로 수집했습니다.
+> Spring Boot 3.1.3, Java 17, HikariCP 5.0.1, PostgreSQL 15.4 기준입니다. 풀 고갈 시나리오는 재현 조건과 Actuator 지표를 설명하기 위한 예제입니다.
 {: .prompt-info }
 
 ## 배경
 
-학과 행사 신청 페이지를 토이 프로젝트로 만들어 부하 테스트를 했을 때, 동시 사용자 200명 시점부터 일부 요청이 정확히 30초 뒤에 실패했습니다. 로그에는 아래 예외가 찍혀 있었습니다.
+행사 신청처럼 요청이 한꺼번에 들어오는 서비스에서는 풀의 모든 커넥션이 사용 중일 수 있습니다. 기본 대기 시간 안에 커넥션을 얻지 못하면 다음과 같은 예외가 발생할 수 있습니다.
 
 ```text
 java.sql.SQLTransientConnectionException: HikariPool-1 - Connection is not available, request timed out after 30000ms.
 ```
 
-처음에는 `maximumPoolSize`를 10에서 100으로 올렸습니다. 실패는 줄었지만 평균 응답 시간은 오히려 늘었고, DB 서버 CPU가 100%에 붙었습니다. 풀 크기는 "요청 수"가 아니라 "DB가 동시에 잘 처리할 수 있는 작업 수"에 맞춰야 한다는 것을 그때 배웠습니다.
+풀을 늘리면 대기열이 줄 수 있습니다. 동시에 더 많은 쿼리가 DB에 들어가므로, 풀을 바꾼 전후의 획득 대기 시간과 DB 처리량·CPU를 같이 비교합니다.
 
 ## 동작 원리
 
@@ -29,7 +29,8 @@ HikariCP에서 커넥션을 빌리는 흐름은 단순합니다. 스레드가 `g
 ```mermaid
 flowchart TD
     A["getConnection 호출"] --> B["ThreadLocal 최근 커넥션 확인"]
-    B --> C["공유 목록에서 유휴 커넥션 탐색"]
+    B -->|"있음"| E["커넥션 반환"]
+    B -->|"없음"| C["공유 목록에서 유휴 커넥션 탐색"]
     C --> D{"유휴 커넥션 있음"}
     D -->|"예"| E["커넥션 반환"]
     D -->|"아니오"| F["대기열에서 connectionTimeout까지 대기"]
@@ -43,9 +44,9 @@ HikariCP 위키의 "About Pool Sizing" 문서는 다음 공식을 출발점으�
 connections = (core_count * 2) + effective_spindle_count
 ```
 
-DB 서버 코어 수의 두 배에 디스크 수를 더한 값입니다. 근거는 CPU 코어 하나는 한 순간에 한 작업만 처리하므로, 코어 수를 크게 넘는 동시 쿼리는 컨텍스트 스위칭만 늘린다는 것입니다. 디스크 I/O 대기 동안 다른 작업을 끼워 넣을 여유를 spindle 수로 더합니다.
+DB 서버의 물리 코어 수를 사용합니다. CPU를 두고 경쟁하는 쿼리가 많아지면 컨텍스트 스위칭 비용이 늘 수 있습니다. 디스크 I/O 대기 중 다른 쿼리가 실행될 여유를 spindle 항에 반영합니다.
 
-다만 이 공식에는 **한계**가 있습니다. 데이터가 대부분 메모리에 캐시되어 있으면 spindle 항은 0에 가깝고, SSD 환경에서는 "spindle"의 의미가 모호합니다. 또 이 값은 **DB 서버 하나 기준 전체 커넥션 수**라서, 애플리케이션 인스턴스가 4대라면 인스턴스당 풀은 그 값을 나눠 가져야 합니다. 저는 공식을 정답이 아니라 부하 테스트의 시작값으로 사용했습니다.
+다만 이 공식에는 **한계**가 있습니다. 데이터가 대부분 메모리에 캐시되어 있으면 spindle 항은 0에 가깝고, SSD 환경에서는 "spindle"의 의미가 모호합니다. 또 이 값은 DB 서버에서 동시에 활성화할 커넥션 규모를 잡는 출발점입니다. 여러 인스턴스가 한 DB를 쓰면 그 부하를 서버 전체로 합산합니다. 저는 공식을 정답이 아니라 부하 테스트의 시작값으로 사용했습니다.
 
 ## 비교와 선택 기준
 
@@ -54,9 +55,9 @@ DB 서버 코어 수의 두 배에 디스크 수를 더한 값입니다. 근거�
 | 30초 후 `SQLTransientConnectionException` | `pending` 증가, `active` = 최대치 | 느린 쿼리 또는 긴 트랜잭션 | 쿼리 튜닝, 트랜잭션 범위 축소 |
 | 풀을 늘려도 응답 시간 증가 | DB CPU 포화 | 풀이 DB 처리량 초과 | 풀 축소, 쿼리 개선 |
 | 모든 요청이 동시에 멈춤 | `active` = 최대, DB 측 쿼리 없음 | 중첩 트랜잭션 풀 데드락 | 풀 크기 재산정, 구조 변경 |
-| 커넥션 수가 점점 줄지 않음 | `usage` 시간이 김 | 커넥션 반환 누락 | `leakDetectionThreshold` 설정 |
+| 빌린 커넥션이 오래 유지됨 | `active`와 누수 로그 | 느린 사용 또는 반환 누락 의심 | 대여 경로 점검 |
 
-여기서 세 번째 증상이 제가 실제로 겪은 문제였습니다. 신청 처리 서비스가 `@Transactional` 안에서 감사 로그 저장 메서드를 `@Transactional(propagation = Propagation.REQUIRES_NEW)`로 호출하고 있었습니다. REQUIRES_NEW는 바깥 트랜잭션의 커넥션을 붙잡은 채 **새 커넥션을 하나 더** 빌립니다. 풀이 10개일 때 요청 10개가 동시에 들어와 모두 첫 커넥션을 잡으면, 두 번째 커넥션은 아무도 얻지 못하고 모두 30초 대기 후 실패합니다.
+신청 처리 안에서 감사 로그를 `REQUIRES_NEW`로 저장하면 바깥 트랜잭션은 커넥션을 계속 보유하고 안쪽 트랜잭션은 새 커넥션을 빌립니다. 바깥 트랜잭션 열 개가 풀의 커넥션을 모두 잡으면 안쪽 호출이 대기합니다. 한 요청이 타임아웃으로 바깥 커넥션을 반환하면 다른 요청은 진행할 수 있습니다. HikariCP의 `usage` 타이머는 커넥션을 반환할 때 기록됩니다. [Spring 트랜잭션 전파](https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/tx-propagation.html) · [HikariCP 5.0.1 풀 소스](https://github.com/brettwooldridge/HikariCP/blob/HikariCP-5.0.1/src/main/java/com/zaxxer/hikari/pool/HikariPool.java)
 
 HikariCP 위키는 이 경우의 최소 풀 크기를 다음과 같이 제시합니다.
 
@@ -83,7 +84,7 @@ spring:
       leak-detection-threshold: 10000
       pool-name: app-pool
   jpa:
-    open-in-view: false             # 요청 전체 동안 커넥션 점유 방지
+    open-in-view: false             # Open EntityManager in View 비활성화
 management:
   endpoints:
     web:
@@ -91,7 +92,7 @@ management:
         include: health,metrics
 ```
 
-부하 테스트 중에는 아래 명령으로 대기 스레드 수와 커넥션 획득 시간을 확인했습니다.
+Actuator의 metrics 엔드포인트를 노출한 실습 앱에서는 다음 명령으로 풀 상태와 커넥션 획득 지표를 조회합니다.
 
 ```bash
 curl -s localhost:8080/actuator/metrics/hikaricp.connections.pending
@@ -100,7 +101,7 @@ curl -s localhost:8080/actuator/metrics/hikaricp.connections.acquire
 curl -s localhost:8080/actuator/metrics/hikaricp.connections.timeout
 ```
 
-풀 데드락은 아래처럼 풀 크기를 2로 줄이고 동시 요청 2개만 보내면 바로 재현됩니다.
+아래는 서비스 흐름을 설명하는 발췌입니다. 풀 크기를 2로 둔 실습에서 두 바깥 트랜잭션이 먼저 SQL을 실행해 각각 커넥션을 확보하게 합니다. 그다음 배리어를 통과시켜 두 요청이 `REQUIRES_NEW`에 진입하도록 맞춥니다.
 
 ```java
 // src/main/java/com/example/apply/ApplyService.java
@@ -136,7 +137,7 @@ DB 쪽에서도 `pg_stat_activity`로 애플리케이션 커넥션이 `idle in t
 
 ## 운영 함정 및 정리
 
-> 주의: `spring.jpa.open-in-view`는 Spring Boot 기본값이 `true`라서, 컨트롤러가 응답을 렌더링하는 동안에도 커넥션을 반환하지 않습니다. 또 모든 애플리케이션 인스턴스의 `maximumPoolSize` 합계가 DB의 `max_connections`(PostgreSQL 기본 100)를 넘으면 스케일 아웃 시점에 새 인스턴스가 커넥션을 얻지 못합니다. 롤링 배포 중에는 구 버전과 신 버전 인스턴스가 동시에 떠 있으므로 그 순간의 합계까지 계산해야 합니다.
+> OSIV는 웹 요청 동안 EntityManager를 열어 둡니다. 응답 렌더링 중 지연 로딩이 SQL을 실행할 수 있으며 JDBC 커넥션의 수명은 공급자의 처리 모드에 따릅니다. 롤링 배포 중에는 구·신 인스턴스의 풀 크기를 함께 계산하고, 다른 DB 클라이언트와 PostgreSQL 예약 슬롯도 예산에 포함합니다. [Spring Boot OSIV](https://docs.spring.io/spring-boot/docs/3.1.3/reference/html/data.html#data.sql.jpa-and-spring-data.open-entity-manager-in-view) · [PostgreSQL 커넥션 설정](https://www.postgresql.org/docs/15/runtime-config-connection.html)
 {: .prompt-warning }
 
 풀 크기는 공식으로 시작하고, 지표로 검증하고, 커넥션을 오래 잡는 코드를 줄이는 순서로 다루는 것이 효과적이었습니다.

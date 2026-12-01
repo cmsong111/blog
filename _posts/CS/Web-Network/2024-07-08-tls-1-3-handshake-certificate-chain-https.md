@@ -1,6 +1,6 @@
 ---
-title: "TLS 1.3 핸드셰이크와 인증서 체인 및 HTTPS 암호화 동작 원리"
-description: "대칭키와 비대칭키를 결합한 HTTPS 하이브리드 암호화 구조, TLS 1.2 대비 TLS 1.3의 1-RTT와 PFS 개선, CA 인증서 체인 검증과 SNI 동작을 정리합니다."
+title: "TLS 1.3 핸드셰이크와 OpenSSL 인증서 체인 진단"
+description: "TLS 1.3의 1-RTT 핸드셰이크와 순방향 비밀성의 조건, SNI와 인증서 체인, OpenSSL에서 호스트 이름 오류를 진단하는 방법을 정리합니다."
 date: 2024-07-08 12:00:00 +0900
 tags: [networking, https, security, dns]
 alt_url: /en/posts/tls-1-3-handshake-certificate-chain-https/
@@ -9,62 +9,58 @@ mermaid: true
 
 > HTTPS는 키 배송 문제, 서버 신원 검증, 대용량 처리 성능을 모두 해결하기 위해 비대칭키와 대칭키를 결합한 보안 계층입니다. 이 글에서는 TLS 1.3의 1-RTT 핸드셰이크와 PFS 개선, X.509 인증서 체인 및 SNI 동작 원리, 그리고 `openssl` 진단과 실무 인증서 장애 대응을 정리합니다.
 
-> 기준 환경: RFC 8446(TLS 1.3), RFC 5280(X.509 PKI), OpenSSL 3.x / Java 21
+> 기준 환경: RFC 9846(TLS 1.3), RFC 5280(X.509 PKI), OpenSSL 3.x / Java 21
 {: .prompt-info }
 
 ## HTTPS가 비대칭키와 대칭키를 결합하는 이유
 
-송수신자가 같은 비밀키를 쓰는 **대칭키 암호화**(AES-GCM, ChaCha20-Poly1305)는 하드웨어 가속으로 대용량 데이터를 고속 암호화합니다. 하지만 도청 가능한 인터넷에서 처음 만나는 두 호스트가 **비밀키를 안전하게 전달할 수 없는 키 배송 문제**가 남습니다.
-
-반면 공개키·개인키 쌍을 쓰는 **비대칭키 암호화**(RSA, ECDSA, ECDHE)는 키 배송과 신원 검증을 해결하지만, 연산 비용이 수십~수백 배 무거워 HTTP 본문 전체에 쓰기 어렵습니다. 따라서 HTTPS는 핸드셰이크에서만 비대칭키로 신원 검증과 세션키 합의를 마치고, 이후 본문은 암호화와 무결성을 함께 보장하는 AEAD 대칭키로 처리하는 **하이브리드 구조**를 채택합니다.
+HTTPS의 인증서 기반 핸드셰이크에서 ECDHE는 비밀키를 직접 보내지 않고 공유 비밀을 합의하는 데 쓰입니다. 서버는 인증서에 대응하는 개인키로 서명해 그 키를 보유하고 있음을 증명합니다. 양쪽은 공유 비밀로 키를 도출하고, 이후 HTTP 데이터의 기밀성과 무결성은 AES-GCM이나 ChaCha20-Poly1305 같은 대칭 AEAD로 보호합니다.
 
 ## TLS 1.2와 TLS 1.3 핸드셰이크 비교
 
-TLS 1.2는 암호 스위트 협상과 키 교환이 분리되어 **2-RTT**가 필요했고, 정적 **RSA 키 교환**을 허용했습니다. RSA 키 교환 방식에서는 공격자가 암호화된 트래픽을 저장해 두었다가 추후 서버 개인키를 탈취하면 과거 통신까지 모두 복호화되는 **PFS 미보장 위험**이 남습니다. CBC 모드, SHA-1, RC4 같은 취약 알고리즘도 레거시로 잔존했습니다.
+TLS 1.2의 일반적인 전체 핸드셰이크는 [TCP 연결 수립](/posts/tcp-handshake-time-wait-connection-reuse/) 이후 2-RTT가 필요했습니다. TLS 1.2에서 허용되던 정적 RSA 키 교환은 장기 개인키가 유출되면 과거에 수집된 트래픽도 복호화될 수 있었습니다. TLS 1.3은 정적 RSA 키 교환을 제거했습니다.
 
-TLS 1.3(RFC 8446)은 이를 근본적으로 재설계했습니다.
+아래 그림은 서버 인증서와 ECDHE를 사용하는 전체 핸드셰이크입니다. 첫 `ClientHello`의 `key_share`를 서버가 수락하는 경우입니다.
 
 ```mermaid
 sequenceDiagram
     participant C as Client
     participant S as Server
     C->>S: ClientHello + key_share + SNI
-    Note over S: ECDHE 세션키 도출 및 인증서 암호화
-    S-->>C: ServerHello + key_share + Encrypted Cert + Finished
-    Note over C: 인증서 체인 검증 및 세션키 도출
-    C->>S: Finished + 암호화된 HTTP 요청 (1-RTT 완료)
-    S-->>C: 암호화된 HTTP 응답 (AEAD 대칭키)
+    S-->>C: ServerHello + key_share
+    Note over C,S: 공유 비밀에서 핸드셰이크 키 도출
+    S-->>C: EncryptedExtensions + Certificate + CertificateVerify + Finished
+    Note over C: 서버 인증서와 핸드셰이크 서명 검증
+    C->>S: Finished (핸드셰이크 키)
+    C->>S: HTTP 요청 (애플리케이션 키)
+    S-->>C: HTTP 응답 (애플리케이션 키)
 ```
 
-- **1-RTT 핸드셰이크**: 클라이언트가 첫 `ClientHello`에 `x25519` 등의 임시 공개키(`key_share`)를 미리 담아 보내므로, 서버는 `ServerHello` 응답 시점에 세션키를 도출하고 암호화된 인증서와 `Finished`까지 한 번에 반환합니다.
-- **완벽 순방향 비밀성(PFS) 강제**: 정적 RSA 키 교환을 제거하고 매 세션마다 일회성 키를 생성·폐기하는 **ECDHE / DHE**만 허용해, 장기 서버 개인키가 유출돼도 과거 통신을 보호합니다.
-- **취약 스위트 제거**: 검증된 5개의 AEAD 스위트(`TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256` 등)로 축소하고 인증서 구간까지 암호화합니다.
-
-| 비교 항목 | TLS 1.2 | TLS 1.3 (RFC 8446) |
+| 비교 항목 | TLS 1.2 | TLS 1.3 |
 | :--- | :--- | :--- |
-| 최초 핸드셰이크 | 2-RTT | 1-RTT (`key_share` 동봉) |
-| 세션 재개 | 1-RTT | 0-RTT (PSK Early Data) |
-| 키 교환 방식 | RSA / DHE / ECDHE | ECDHE / DHE 강제 |
-| PFS 보장 | 선택적 (RSA 시 미보장) | 필수 강제 |
-| 암호 스위트 | 수십 개 (취약 알고리즘 포함) | AEAD 5개 표준 스위트 |
-| 인증서 전송 구간 | 평문 전송 | `ServerHello` 이후 암호화 |
+| 일반적인 전체 핸드셰이크 | 2-RTT | 1-RTT |
+| 세션 재개 | 1-RTT | 1-RTT, 조건 충족 시 0-RTT 초기 데이터 |
+| 키 합의 | RSA, DHE, ECDHE 등 | (EC)DHE, PSK, PSK + (EC)DHE |
+| 순방향 비밀성 | 임시 키 교환을 쓰면 지원 | 임시 키 교환을 쓰면 지원 |
+| 서버 인증서 | 평문 | `ServerHello` 이후 핸드셰이크 키로 암호화 |
+
+서버가 다른 `key_share`를 요청하는 `HelloRetryRequest` 경로에서는 왕복이 한 번 늘어납니다. 세션을 재개할 때는 PSK만 쓰거나 임시 키 교환을 함께 사용할 수 있습니다. PSK 단독 모드와 0-RTT 초기 데이터에는 순방향 비밀성이 보장되지 않습니다. 초기 데이터에는 재전송 위험도 있으므로 같은 요청을 여러 번 받아도 안전한 경우에만 사용합니다.
 
 ## X.509 인증서 체인과 SNI 동작 원리
 
-클라이언트가 접속한 서버가 진짜 도메인 소유자인지 검증하는 구조가 **X.509 PKI 신뢰의 사슬(Chain of Trust)**입니다. OS·브라우저·JDK에는 소수의 **Root CA** 인증서가 신뢰 앵커로 내장되어 있으며, 서버는 **Root CA → Intermediate CA → Leaf(서버) 인증서** 계층으로 서명된 체인을 제시합니다. 클라이언트는 Leaf 서명을 Intermediate CA 공개키로, Intermediate 서명을 로컬 Root CA 공개키로 거슬러 검증하고, 도메인 일치 여부(SAN)와 유효기간을 확인합니다.
+서버는 리프(서버) 인증서를 먼저 보내고, 체인을 잇는 중간 CA 인증서를 뒤에 붙입니다. 루트 인증서는 일반적으로 클라이언트의 신뢰 저장소에서 가져옵니다. 클라이언트는 신뢰 앵커까지 이어지는 인증 경로와 유효기간을 검증하고, 요청한 호스트 이름이 인증서의 SAN(Subject Alternative Name)에 있는지도 확인합니다.
 
-Root CA가 직접 Leaf에 서명하지 않고 **Intermediate CA**를 두는 이유는 피해 격리 때문입니다. Root CA 개인키는 오프라인 HSM에 보관하고 실제 발급은 Intermediate CA가 담당해야, 유출 사고 시 전 세계 OS 트러스트스토어를 바꾸지 않고 중간 인증서만 폐기할 수 있습니다.
-
-한편 단일 공용 IP의 443 포트 뒤에 여러 도메인을 호스팅할 때, HTTP `Host` 헤더는 TLS 핸드셰이크가 끝나야 복호화되므로 서버가 어떤 인증서를 꺼낼지 알 수 없습니다. 이를 해결하기 위해 클라이언트가 `ClientHello` 평문 확장 필드에 접속할 호스트명을 미리 담아 보내는 기능이 **SNI(Server Name Indication)**입니다.
+여러 HTTPS 도메인이 한 IP를 공유하면 서버는 HTTP 요청을 읽기 전에 인증서를 골라야 합니다. 이때 `ClientHello`의 SNI(Server Name Indication)에 담긴 호스트 이름을 사용합니다. ECH(Encrypted Client Hello)를 사용하면 실제 서버 이름을 담은 내부 `ClientHello`가 암호화됩니다.
 
 ## OpenSSL로 TLS 1.3과 인증서 체인 진단하기
 
-서버가 TLS 1.3을 정상 협상하고 인증서 체인을 빠짐없이 내려주는지는 `openssl s_client`로 확인합니다. 멀티 도메인 환경에서는 반드시 `-servername`으로 SNI를 지정해야 합니다.
+다음은 접속 주소를 바꿔 사용하는 진단 명령입니다. `-servername`으로 SNI를 지정하고, `-verify_hostname`으로 요청한 이름과 인증서를 비교합니다. 검증 오류가 나면 `-verify_return_error`가 연결을 중단합니다. 사설 CA를 사용하는 서버라면 신뢰할 루트 PEM을 `-verifyCAfile`로 지정합니다.
 
 ```bash
-# 1. TLS 1.3 협상 및 전체 인증서 체인 출력
+# 1. TLS 1.3 협상 및 서버가 보낸 인증서 출력
 openssl s_client -connect api.example.com:443 \
-  -servername api.example.com -tls1_3 -showcerts < /dev/null
+  -servername api.example.com -tls1_3 -showcerts \
+  -verify_hostname api.example.com -verify_return_error < /dev/null
 
 # 2. 인증서 주체, 발급자, 만료일, SAN 빠른 확인
 openssl s_client -connect api.example.com:443 \
@@ -72,28 +68,27 @@ openssl s_client -connect api.example.com:443 \
   | openssl x509 -noout -subject -issuer -dates -ext subjectAltName
 ```
 
-출력에서 `Certificate chain`의 깊이 `0`(Leaf)과 `1`(Intermediate CA) 존재 여부, `Protocol : TLSv1.3`, 그리고 하단의 **`Verify return code: 0 (ok)`**를 반드시 확인합니다.
+`-showcerts`는 서버가 보낸 목록을 표시합니다. 검증 로그의 깊이에는 로컬 저장소의 루트 인증서도 나타날 수 있습니다.
+
+**로컬 TLS 확인**. OpenSSL 3.6.5와 임시 인증서를 사용했습니다. 위 `s_client` 명령의 주소와 검증 이름을 로컬 서버에 맞추고, 해당 인증서를 신뢰하도록 설정하니 `TLSv1.3`과 `Verify return code: 0 (ok)`가 나왔습니다. 검증 이름만 바꾸자 오류 62로 연결이 중단됐습니다. 별도의 로컬 인증서 체인 검사에서는 중간 인증서를 빠뜨리면 오류 20이 발생했습니다.
 
 ## 실무 인증서 운영 함정과 정리
 
-운영 환경의 TLS 장애는 암호화 알고리즘보다 인증서 체인과 트러스트스토어 관리 실수에서 발생합니다.
+중간 인증서가 서버 설정에서 빠지면 이를 캐시하거나 AIA를 통해 가져올 수 있는 클라이언트에서는 정상처럼 보일 수 있습니다. 인증 경로를 완성할 수 없는 클라이언트에서는 검증이 실패합니다.
 
-> 주의: 웹 서버에 Leaf 인증서(`cert.pem`)만 넣고 중간 인증서가 포함된 `fullchain.pem`을 누락하면, 데스크톱 브라우저는 AIA 확장으로 중간 인증서를 자동 다운로드해 정상처럼 보이지만 `curl`·Java `HttpClient`·모바일 앱은 즉시 `unable to verify the first certificate` 또는 `PKIX path building failed` 오류로 실패합니다.
-{: .prompt-warning }
-
-- **Java `cacerts`와 사설 CA 오류**: OS 저장소(`/etc/ssl/certs`)에 사내 Root CA를 등록해 `curl`이 통과해도, JVM은 자체 `$JAVA_HOME/lib/security/cacerts`만 참조해 `SunCertPathBuilderException`을 던집니다. 검증을 끄는 `TrustAllCerts` 우회는 절대 피하고 `keytool`로 커스텀 트러스트스토어에 CA를 등록해야 합니다.
+Java 21의 기본 SunJSSE는 명시한 `javax.net.ssl.trustStore`를 사용하며, 설정하지 않았다면 `jssecacerts`, `cacerts` 순으로 찾습니다. 사내 CA가 필요하면 전용 트러스트스토어에 루트 인증서를 등록하고 JVM에 해당 경로를 지정합니다.
 
 ```bash
-keytool -importcert -noprompt \
+keytool -importcert \
   -alias internal-root-ca \
   -file /etc/ssl/certs/internal-root-ca.crt \
-  -keystore /app/certs/custom-truststore.jks \
-  -storepass "${TRUSTSTORE_PASSWORD}"
+  -keystore /app/certs/custom-truststore.p12 \
+  -storetype PKCS12 -storepass:env TRUSTSTORE_PASSWORD
 ```
 
-- **인증서 만료와 리로드 모니터링**: Let's Encrypt(90일) 등 단기 인증서는 Certbot·`cert-manager` 자동 갱신에 더해, 파일만 갱신되고 웹 서버 리로드가 누락되는 사고를 막기 위해 실제 HTTPS 엔드포인트 기준 만료 D-30/D-14/D-7 알람(Blackbox Exporter 등)을 연동해야 합니다.
+갱신 파일이 내려와도 웹 서버가 재로딩하지 않으면 이전 인증서를 계속 제공할 수 있습니다. 만료 모니터링은 디스크 파일과 함께 실제 HTTPS 엔드포인트의 인증서를 대상으로 합니다.
 
-비대칭키와 대칭키의 역할 분담, TLS 1.3의 1-RTT·PFS, 그리고 `fullchain.pem`·`cacerts`·만료 모니터링을 챙겨야 안정적인 HTTPS 운영이 가능합니다.
-
-- [RFC 8446 - TLS 1.3](https://datatracker.ietf.org/doc/html/rfc8446)
+- [RFC 9846 - TLS 1.3](https://www.rfc-editor.org/rfc/rfc9846.html) · [발행 당시 기준 RFC 8446](https://www.rfc-editor.org/rfc/rfc8446.html)
 - [RFC 5280 - X.509 PKI](https://datatracker.ietf.org/doc/html/rfc5280)
+- [OpenSSL 3.6 - s_client](https://docs.openssl.org/3.6/man1/openssl-s_client/)
+- [Java 21 - JSSE Reference Guide](https://docs.oracle.com/en/java/javase/21/security/java-secure-socket-extension-jsse-reference-guide.html)

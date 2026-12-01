@@ -9,18 +9,18 @@ mermaid: true
 
 > Making a connection pool larger sounds like an easy way to speed up a database-backed app, but pushing past what the database can process at once only shifts the queue and increases latency. This post covers the reasoning and limits behind the HikariCP sizing formula, how to diagnose exhaustion with metrics, and how nested `REQUIRES_NEW` transactions cause pool deadlocks.
 
-> Tested with Spring Boot 3.1.3, Java 17, HikariCP 5.0.1, and PostgreSQL 15.4. Metrics were collected through Spring Boot Actuator (Micrometer).
+> Reference versions are Spring Boot 3.1.3, Java 17, HikariCP 5.0.1, and PostgreSQL 15.4. The pool-blocking scenario below illustrates what to reproduce and which Actuator metrics to read.
 {: .prompt-info }
 
 ## Background
 
-When I load-tested a toy event registration service for my department, requests started failing at around 200 concurrent users—every failed call timed out at the exact 30-second mark. The logs showed the classic HikariCP timeout exception:
+An event registration service can exhaust its pool when many requests arrive together. If a request waits past the default acquisition timeout, HikariCP can report an exception like this:
 
 ```text
 java.sql.SQLTransientConnectionException: HikariPool-1 - Connection is not available, request timed out after 30000ms.
 ```
 
-My first instinct was to bump `maximumPoolSize` from 10 to 100. The timeout errors dropped, yet average response time got worse and database CPU pinned at 100%. That test taught me a basic rule: you don't size a connection pool for incoming request count. You size it for the amount of concurrent work the database can execute efficiently.
+A larger pool can shorten the queue while sending more work to the database. When testing a size change, compare acquisition wait with database throughput and CPU utilization.
 
 ## How HikariCP borrows connections
 
@@ -29,7 +29,8 @@ Borrowing a connection in HikariCP follows a fast path before falling back to a 
 ```mermaid
 flowchart TD
     A["Thread calls getConnection()"] --> B["Check ThreadLocal recent list"]
-    B --> C["Scan shared list for idle connection"]
+    B -->|"Hit"| E["Return connection"]
+    B -->|"Miss"| C["Scan shared list for idle connection"]
     C --> D{"Idle connection available?"}
     D -->|"Yes"| E["Return connection"]
     D -->|"No"| F["Wait in queue until connectionTimeout"]
@@ -43,9 +44,9 @@ The HikariCP wiki's "About Pool Sizing" page suggests this formula as a starting
 connections = (core_count * 2) + effective_spindle_count
 ```
 
-That formula doubles the database server's CPU core count and adds the number of effective disk spindles. A single CPU core executes one instruction stream at a time, so running far more concurrent queries than cores mainly adds context-switching overhead on the database host. The spindle term leaves headroom for another query to run while one query waits on disk I/O.
+Use the database server’s physical core count. When too many queries compete for CPU, context-switching overhead can rise. The spindle term accounts for query work that can run while other queries wait on disk I/O.
 
-This formula has clear limits, though. If your working set fits in RAM, the spindle term approaches zero, and on NVMe or SSD storage the idea of a physical "spindle" barely applies. More importantly, the number represents the **total connections across the database server**, not per app instance. If you run four Spring Boot instances against one PostgreSQL node, each instance gets a slice of that budget. I treat the formula as an initial baseline for load testing, not a fixed answer.
+This formula has clear limits, though. If your working set fits in RAM, the spindle term approaches zero, and on NVMe or SSD storage the idea of a physical "spindle" barely applies. More importantly, the heuristic is an aggregate starting point for concurrently active database connections. Consider the combined load when several application instances use the same server. I treat the formula as an initial baseline for load testing, not a fixed answer.
 
 ## Diagnosing pool symptoms and deadlocks
 
@@ -56,9 +57,9 @@ Before touching pool size, match the symptom to the metrics so you fix the actua
 | `SQLTransientConnectionException` after 30s | `pending` rises, `active` hits max | Slow queries or long transactions | Tune queries, shrink transaction scope |
 | Higher pool size increases latency | DB CPU saturated | Pool exceeds DB throughput | Shrink pool, optimize queries |
 | All requests freeze at once | `active` at max, DB shows no running queries | Nested transaction pool deadlock | Recalculate pool size or refactor |
-| Active connections never drop | High `usage` duration | Unreturned connection leak | Enable `leakDetectionThreshold` |
+| Active connections stay checked out | `active` and leak logs | Slow use or a suspected leak | Inspect the checkout path |
 
-The third row is what actually bit me. My registration service ran inside `@Transactional` and called an audit log method annotated with `@Transactional(propagation = Propagation.REQUIRES_NEW)`. `REQUIRES_NEW` suspends the outer transaction while keeping its database connection checked out, then requests a **second** connection from the same pool. With a pool of 10, if 10 requests arrive together and each grabs its first connection, none of them can acquire a second one. Every thread sits there for 30 seconds and fails together.
+A nested `REQUIRES_NEW` audit call suspends the outer transaction and borrows a second connection while the outer one stays checked out. If ten outer transactions hold all ten connections, the inner calls wait. When a timeout unwinds one outer transaction and returns its connection, another waiter can proceed. HikariCP records `usage` when the connection comes back. [Spring transaction propagation](https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/tx-propagation.html) · [HikariCP 5.0.1 pool source](https://github.com/brettwooldridge/HikariCP/blob/HikariCP-5.0.1/src/main/java/com/zaxxer/hikari/pool/HikariPool.java)
 
 The HikariCP wiki gives a formula for the minimum pool size needed to avoid that deadlock:
 
@@ -85,7 +86,7 @@ spring:
       leak-detection-threshold: 10000
       pool-name: app-pool
   jpa:
-    open-in-view: false             # Release connections before view rendering
+    open-in-view: false             # Disable Open EntityManager in View
 management:
   endpoints:
     web:
@@ -93,7 +94,7 @@ management:
         include: health,metrics
 ```
 
-During load tests, I polled the four key HikariCP Actuator metrics to watch queue depth and acquisition time:
+With the Actuator metrics endpoint exposed in a test app, query these metrics to inspect the pool state and acquisition time:
 
 ```bash
 curl -s localhost:8080/actuator/metrics/hikaricp.connections.pending
@@ -102,7 +103,7 @@ curl -s localhost:8080/actuator/metrics/hikaricp.connections.acquire
 curl -s localhost:8080/actuator/metrics/hikaricp.connections.timeout
 ```
 
-You can reproduce the `REQUIRES_NEW` pool deadlock locally in seconds by setting `maximum-pool-size: 2` and sending two concurrent requests to a flow like this:
+This is an illustrative service excerpt. To reproduce the wait with a pool of two, ensure both outer transactions execute SQL and hold a connection. Synchronize them at a barrier before entering `REQUIRES_NEW` so neither inner call can borrow a connection early.
 
 ```java
 // src/main/java/com/example/apply/ApplyService.java
@@ -138,7 +139,7 @@ On the database side, checking `pg_stat_activity` for sessions stuck in `idle in
 
 ## Production pitfalls and checklist
 
-> Watch out for two defaults that quietly break pool budgets. First, `spring.jpa.open-in-view` defaults to `true` in Spring Boot, which keeps the connection checked out until the controller finishes rendering the HTTP response. Second, if the sum of `maximumPoolSize` across all app instances exceeds PostgreSQL's `max_connections` (100 by default), new instances fail to connect during scale-out. During rolling deployments, old and new pods run side by side, so include that temporary overlap in your math.
+> Open EntityManager in View keeps the EntityManager open for the web request. Lazy loading during rendering can issue SQL, and JDBC connection lifetime depends on the provider’s handling mode. Budget the sum of pools across old and new instances during rolling deployments. Leave room for other database clients and PostgreSQL’s reserved connection slots. [Spring Boot OSIV](https://docs.spring.io/spring-boot/docs/3.1.3/reference/html/data.html#data.sql.jpa-and-spring-data.open-entity-manager-in-view) · [PostgreSQL connection settings](https://www.postgresql.org/docs/15/runtime-config-connection.html)
 {: .prompt-warning }
 
 The workflow that worked best for me is simple: pick a starting size with the formula, verify it under load using HikariCP metrics, and shorten how long each request holds a connection.

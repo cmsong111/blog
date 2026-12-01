@@ -18,10 +18,10 @@ mermaid: true
 
 ## 동작 원리
 
-실행 계획은 **트리**입니다. 들여쓰기가 깊은 노드가 먼저 실행되어 위쪽 노드로 행을 넘깁니다. 각 노드에는 두 종류의 숫자가 붙습니다.
+실행 계획은 **트리**입니다. 부모 노드는 들여쓴 자식 노드에서 행을 받아 처리합니다. 각 노드에는 두 종류의 숫자가 붙습니다.
 
 - `cost=시작비용..총비용 rows=예상행수 width=평균바이트`: 플래너가 통계로 **추정한 값**입니다. 비용 단위는 `seq_page_cost`(기본 1.0) 기준 상대값입니다.
-- `actual time=첫행ms..마지막행ms rows=실제행수 loops=반복횟수`: `ANALYZE`로 **실제 실행한 결과**입니다. `rows`와 `time`은 루프 1회당 평균이므로 총량은 `loops`를 곱해서 봐야 합니다.
+- `actual time=첫행ms..마지막행ms rows=실제행수 loops=반복횟수`: `ANALYZE`로 **실제 실행한 결과**입니다. `rows`와 `time`은 루프당 평균입니다. 노드별 총량은 `loops`를 곱합니다. 노드 시간에는 자식 실행도 포함되므로 전체 시간은 마지막의 `Execution Time`을 읽습니다.
 - `Buffers: shared hit=a read=b`: 공유 버퍼에서 찾은 페이지(hit)와 디스크나 OS 캐시에서 읽어 온 페이지(read) 수입니다.
 
 플래너는 `pg_statistic`(뷰는 `pg_stats`)에 저장된 컬럼 통계로 행 수를 추정하고, 그 추정치로 각 후보 계획의 비용을 계산해 가장 싼 것을 고릅니다.
@@ -53,14 +53,14 @@ flowchart TD
 | 조인 노드 | 유리한 상황 | 주의점 |
 | :--- | :--- | :--- |
 | Nested Loop | 바깥 입력이 작고 안쪽에 인덱스가 있을 때 | 바깥 행 수 추정이 틀리면 급격히 느려짐 |
-| Hash Join | 등호 조인, 한쪽이 `work_mem`에 들어갈 때 | `Batches`가 1보다 크면 디스크 사용 |
+| Hash Join | 등호 조인, 해시 테이블이 `work_mem × hash_mem_multiplier`에 들어갈 때 | `Batches`가 1보다 크면 디스크 사용 |
 | Merge Join | 양쪽이 이미 조인 키로 정렬되어 있을 때 | 정렬 비용이 추가되면 불리 |
 
-**EXPLAIN ANALYZE를 쓰지 말아야 하는 경우**도 있습니다. `ANALYZE`는 쿼리를 실제로 실행합니다. UPDATE·DELETE를 분석할 때는 반드시 `BEGIN; EXPLAIN ANALYZE ...; ROLLBACK;`으로 감싸야 합니다. 또 운영 DB에서 수십 초 걸리는 쿼리를 그대로 실행하면 그 자체가 부하가 되므로, 먼저 `ANALYZE` 없는 `EXPLAIN`으로 계획만 보고, 측정은 복제본에서 하는 편이 안전합니다. 노드마다 시간을 재는 오버헤드 때문에 `actual time` 합계가 실제보다 커질 수 있다는 점도 기억해 둡니다.
+부하가 큰 쿼리는 먼저 일반 `EXPLAIN`으로 계획만 봅니다. 읽기 쿼리는 읽기 복제본에서 확인할 수 있고, 쓰기 쿼리는 쓰기 가능한 테스트 DB에서 실행합니다. `EXPLAIN ANALYZE`는 문장을 실행합니다. 트랜잭션으로 감싸 롤백하더라도 실행 중에는 잠금을 잡고 시퀀스 값이 소비될 수 있습니다. [PostgreSQL EXPLAIN](https://www.postgresql.org/docs/15/sql-explain.html) · [시퀀스 함수](https://www.postgresql.org/docs/15/functions-sequence.html)
 
 ## 진단과 적용
 
-게시판 목록 쿼리를 개선 전후로 비교했습니다. 아래는 개선 전 출력에서 핵심 줄만 남긴 것입니다.
+아래는 게시판 목록 쿼리와 설명용으로 단순화한 실행 계획입니다. 수치는 노드를 읽기 위한 예시입니다.
 
 ```sql
 EXPLAIN (ANALYZE, BUFFERS)
@@ -83,7 +83,7 @@ Limit  (cost=4120.55..4120.60 rows=20 width=52) (actual time=812.4..812.4 rows=2
                     Rows Removed by Filter: 66588
 ```
 
-`Seq Scan`이 10만 행을 읽어 6만여 행을 버리고, 남은 3만여 행을 전부 정렬한 뒤 20개만 가져가고 있었습니다. `read=7310`은 공유 버퍼에 없던 페이지를 그만큼 새로 읽었다는 뜻입니다. `(board_id, created_at)` 인덱스를 추가한 뒤에는 `Limit -> Nested Loop -> Index Scan Backward using idx_post_board_created`로 바뀌었고 `Buffers: shared hit=64`, 실행 시간 0.3ms로 줄었습니다. 컬럼 순서를 이렇게 정한 이유는 [B-Tree 인덱스 구조와 복합 인덱스 컬럼 순서 설계 기준](/posts/btree-index-composite-column-order/)에 정리했습니다.
+예시의 `Seq Scan`은 66,588행을 버리고 33,412행을 다음 노드에 전달합니다. 위쪽의 top-N heapsort는 들어온 행을 모두 검사하면서 상위 후보 20개만 유지합니다. `read=7310`은 공유 버퍼에 가져온 블록 수입니다. `(board_id, created_at)` 인덱스를 붙이면 순서대로 읽는 계획을 고려할 수 있습니다. 실제 인덱스 전후 버퍼 비교는 [복합 인덱스 컬럼 순서 실습](/posts/btree-index-composite-column-order/)에 정리했습니다.
 
 예상과 실제 행 수가 크게 다르면 통계를 먼저 확인합니다.
 
@@ -100,7 +100,7 @@ FROM pg_stats WHERE tablename = 'post' AND attname = 'board_id';
 ALTER TABLE post ALTER COLUMN board_id SET STATISTICS 1000;
 ANALYZE post;
 
--- 상관관계가 있는 컬럼 조합은 확장 통계로 보정
+-- board_id = 3 AND status = 'PUBLISHED'처럼 같은 테이블의 두 등호 조건에 사용
 CREATE STATISTICS st_post_board_status (dependencies) ON board_id, status FROM post;
 ANALYZE post;
 ```
@@ -114,6 +114,6 @@ ANALYZE post;
 
 - [ ] `EXPLAIN (ANALYZE, BUFFERS)`로 `BUFFERS`까지 함께 확인했는가?
 - [ ] 각 노드의 `rows` 예상값과 실제값 차이가 10배 이상 나는 곳은 없는가?
-- [ ] `loops`를 곱한 총 행 수와 시간을 기준으로 병목 노드를 찾았는가?
+- [ ] 반복 횟수를 확인했는가? 전체 `Execution Time`과 자식을 포함한 노드 시간을 따로 읽었는가?
 - [ ] `Rows Removed by Filter`, `Heap Fetches`, `Batches` 같은 낭비 지표를 확인했는가?
 - [ ] 쓰기 쿼리는 트랜잭션 안에서 실행하고 롤백했는가?

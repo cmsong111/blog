@@ -9,7 +9,7 @@ mermaid: true
 
 > Before adding an index to a slow query, you need to know what the execution plan is actually telling you. This post explains how to read PostgreSQL `EXPLAIN (ANALYZE, BUFFERS)` metrics, how the planner picks scan and join nodes, and how to fix stale statistics when estimates drift.
 
-> Tested with PostgreSQL 15.4. In PostgreSQL 15, `ANALYZE` doesn't enable `BUFFERS` automatically, so always write `EXPLAIN (ANALYZE, BUFFERS)` explicitly.
+> PostgreSQL 15.4 is the reference version. In PostgreSQL 15, `ANALYZE` doesn't enable `BUFFERS` automatically, so always write `EXPLAIN (ANALYZE, BUFFERS)` explicitly.
 {: .prompt-info }
 
 ## Background
@@ -18,10 +18,10 @@ A bulletin board list API in one of my side projects crossed 100,000 rows and su
 
 ## How the planner builds and scores a plan
 
-A PostgreSQL execution plan is a **tree**. Deeply indented child nodes execute first and pass rows upward to their parent nodes. Every node reports two sets of numbers:
+A PostgreSQL execution plan is a **tree**. Parent nodes consume rows from their indented child nodes. Every node reports two sets of numbers:
 
 - `cost=startup..total rows=estimated width=avg_bytes`: The planner's **estimate** derived from table statistics. Cost units are relative to `seq_page_cost` (default `1.0`), not milliseconds.
-- `actual time=first_row_ms..last_row_ms rows=actual loops=iterations`: The **measured result** from actually running the query via `ANALYZE`. Both `actual time` and `rows` are averages *per loop*, so multiply them by `loops` to get the node's real total work.
+- `actual time=first_row_ms..last_row_ms rows=actual loops=iterations`: The **measured result** from actually running the query via `ANALYZE`. `actual time` and `rows` are per-loop averages. Multiplying by `loops` gives totals for that node. Node time includes work in its children. Read the footer’s `Execution Time` for the overall runtime.
 - `Buffers: shared hit=a read=b`: Pages served from PostgreSQL's shared buffers (`hit`) versus pages fetched from the OS page cache or disk (`read`).
 
 The planner reads column statistics stored in `pg_statistic` (exposed through the `pg_stats` view), estimates how many rows each predicate will return, scores candidate plans, and runs the cheapest one.
@@ -53,14 +53,14 @@ Join nodes depend on input sizes and whether the inputs are already sorted:
 | Join node | Best suited for | Watch out for |
 | :--- | :--- | :--- |
 | `Nested Loop` | Small outer input with an indexed inner table | Catastrophic slowdown if outer row estimate is too low |
-| `Hash Join` | Equality joins when one side fits in `work_mem` | `Batches > 1` means the hash table spilled to disk |
+| `Hash Join` | Equality joins when the hash table fits within `work_mem × hash_mem_multiplier` | `Batches > 1` means the hash table spilled to disk |
 | `Merge Join` | Both inputs are already sorted on the join key | Extra `Sort` steps erase the advantage |
 
-**When not to run `EXPLAIN ANALYZE`:** Unlike plain `EXPLAIN`, `EXPLAIN ANALYZE` **actually executes the statement**. If you're inspecting an `UPDATE` or `DELETE`, always wrap it in `BEGIN; EXPLAIN (ANALYZE, BUFFERS) ...; ROLLBACK;` so you don't mutate data by accident. On a busy production primary, running `ANALYZE` on a query that takes tens of seconds adds real load—inspect the estimated plan with plain `EXPLAIN` first, and run `ANALYZE` against a read replica whenever possible. Also keep in mind that per-node timing overhead can inflate `actual time` slightly compared to uninstrumented execution.
+Start with plain `EXPLAIN` when the query is expensive. A read replica can run a read-only query, while write plans need a writable test database. `EXPLAIN ANALYZE` executes the statement. An explicit transaction and rollback undo transactional row changes, but locks are still acquired and sequence values can be consumed. [PostgreSQL EXPLAIN](https://www.postgresql.org/docs/15/sql-explain.html) · [Sequence functions](https://www.postgresql.org/docs/15/functions-sequence.html)
 
 ## Diagnosing a slow query and fixing stale stats
 
-Here is the bulletin board list query before optimization, trimmed to the key lines of `EXPLAIN (ANALYZE, BUFFERS)`:
+This bulletin-board query and simplified plan show how to read the nodes. The numbers are illustrative.
 
 ```sql
 EXPLAIN (ANALYZE, BUFFERS)
@@ -83,7 +83,7 @@ Limit  (cost=4120.55..4120.60 rows=20 width=52) (actual time=812.4..812.4 rows=2
                     Rows Removed by Filter: 66588
 ```
 
-Reading from the inside out makes the bottleneck obvious: `Seq Scan` read all 100,000 rows, threw away 66,588 of them, joined the remaining 33,412 rows, and sorted them just to return 20. The `read=7310` counter shows how many pages missed PostgreSQL's shared buffers. After I added a composite index on `(board_id, created_at)`, the plan flipped to `Limit -> Nested Loop -> Index Scan Backward using idx_post_board_created`, buffer usage dropped to `shared hit=64`, and execution time fell from 812ms to 0.3ms. I explained why `(board_id, created_at)` beats the reverse order in [B-Tree index internals and composite index column order](/en/posts/btree-index-composite-column-order/).
+In the illustrated plan, `Seq Scan` discards 66,588 rows and passes 33,412 onward. The top-N heapsort reads the entire input to retain the best 20 candidates. `read=7310` counts blocks loaded into shared buffers. An index on `(board_id, created_at)` can support an ordered scan. Compare the chosen nodes and buffers after adding it. For an actual before-and-after buffer comparison, see [choosing column order for composite B-tree indexes](/en/posts/btree-index-composite-column-order/).
 
 When a node's estimated `rows` and `actual rows` are off by an order of magnitude or more, check table statistics before touching indexes:
 
@@ -100,7 +100,7 @@ FROM pg_stats WHERE tablename = 'post' AND attname = 'board_id';
 ALTER TABLE post ALTER COLUMN board_id SET STATISTICS 1000;
 ANALYZE post;
 
--- Capture correlated columns with extended statistics
+-- Estimate a same-table filter such as board_id = 3 AND status = 'PUBLISHED'
 CREATE STATISTICS st_post_board_status (dependencies) ON board_id, status FROM post;
 ANALYZE post;
 ```
@@ -114,6 +114,6 @@ Read execution plans from the deepest node upward, and check for gaps between es
 
 - [ ] Did you run `EXPLAIN (ANALYZE, BUFFERS)` so buffer hits and reads are visible?
 - [ ] Does any node have a 10x or larger gap between estimated `rows` and `actual rows`?
-- [ ] Did you multiply `actual time` and `rows` by `loops` to spot the real bottleneck?
+- [ ] Did you account for loops and read the overall `Execution Time` separately from inclusive node timings?
 - [ ] Did you check waste indicators like `Rows Removed by Filter`, `Heap Fetches`, and Hash Join `Batches`?
 - [ ] Were write queries wrapped in `BEGIN ... ROLLBACK`?

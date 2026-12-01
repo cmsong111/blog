@@ -1,5 +1,5 @@
 ---
-title: "HTTP 메서드 멱등성과 CORS 프리플라이트 및 브라우저 보안 정책"
+title: "POST 재시도와 CORS 프리플라이트에서 확인할 것"
 description: "HTTP 메서드의 안전성과 멱등성 구분을 통한 안전한 재시도 설계, 브라우저 동일 출처 정책(SOP)과 CORS 프리플라이트(OPTIONS) 동작 및 인증 쿠키 주의사항을 정리합니다."
 date: 2024-07-29 12:00:00 +0900
 tags: [networking, rest-api, security, frontend]
@@ -14,7 +14,7 @@ mermaid: true
 
 ## 안전성(Safe)과 멱등성(Idempotent)의 정확한 구분
 
-RFC 9110 Section 9.2는 **안전성(Safe)**을 "서버 리소스 상태를 변경하지 않는 읽기 전용 의미"로, **멱등성(Idempotent)**을 "같은 요청을 1번 보내나 N번 반복해 보내나 **서버의 최종 결과 상태가 동일함**"으로 정의합니다.
+RFC 9110에서 안전한 메서드는 클라이언트가 리소스 변경을 요청하지 않는 메서드입니다. 멱등성은 같은 요청을 반복해도 의도한 서버 효과가 한 번 보냈을 때와 같다는 뜻입니다. 요청 로그처럼 부수적으로 발생하는 처리는 매 호출마다 달라질 수 있습니다.
 
 주의할 점은 멱등성이 **"응답 상태 코드나 바디가 매번 같음"을 뜻하지 않는다**는 것입니다. `DELETE /api/orders/10`을 처음 호출하면 `204 No Content`, 재호출하면 `404 Not Found`가 반환되어도 주문 10번이 삭제된 최종 상태는 동일하므로 멱등합니다.
 
@@ -31,17 +31,17 @@ RFC 9110 Section 9.2는 **안전성(Safe)**을 "서버 리소스 상태를 변�
 
 클라이언트에서 읽기 타임아웃(`ReadTimeout`)이 발생하면 서버가 이미 트랜잭션을 커밋했는지 알 수 없습니다. `GET`·`PUT`·`DELETE`는 멱등하므로 지수 백오프로 안전하게 재시도할 수 있지만, `POST` 결제·주문 요청을 무작정 재시도하면 중복 결제가 발생합니다.
 
-이를 막기 위해 클라이언트가 요청 단위 고유 UUID를 **`Idempotency-Key` 헤더**로 보내고, 서버가 DB 유니크 제약이나 Redis에 처리 결과를 기록하는 패턴을 사용합니다.
+재시도를 지원하는 API라면 하나의 작업에 동일한 `Idempotency-Key`를 사용합니다. 아래는 결제 API가 이 헤더를 지원한다고 가정한 요청 예시입니다. IETF 초안은 따옴표로 감싼 Structured Field 문자열을 제안하며, 실제 호출에서는 해당 API가 문서화한 형식을 따릅니다.
 
 ```bash
 curl -i -X POST https://api.example.com/api/payments \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer <ACCESS_TOKEN>" \
-  -H "Idempotency-Key: 9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d" \
+  -H 'Idempotency-Key: "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"' \
   -d '{"orderId": "ORD-20240729-01", "amount": 25000}'
 ```
 
-서버는 동일 키가 이미 완료됐다면 비즈니스 로직을 건너뛰고 최초 응답을 재반환하며, 동시 진입 중인 키는 `409 Conflict`로 막습니다. 저장소 비대화를 막기 위해 보통 24시간~7일 TTL 만료를 두고, 같은 키에 다른 페이로드가 들어오면 `422`로 거부합니다.
+서버는 키의 범위와 요청 내용을 함께 확인하고, 같은 작업이 동시에 두 번 실행되지 않도록 처리합니다. IETF 초안은 앞선 요청을 처리 중이면 `409 Conflict`, 같은 키에 다른 요청 본문을 보내면 `422 Unprocessable Content`를 제안합니다. 작업이 이미 완료됐으면 저장한 결과를 돌려줄 수 있습니다. 키 보관 기간과 만료 후에 도착한 재시도의 처리 방식은 API 계약에 명시합니다.
 
 ## 동일 출처 정책(SOP)과 CORS 프리플라이트 동작 원리
 
@@ -57,19 +57,22 @@ sequenceDiagram
     participant API as API 컨트롤러
 
     Browser->>Security: OPTIONS /api/orders + Origin
-    Security-->>Browser: 200 OK + Allow-Origin, Max-Age
+    Note over Browser,Security: Access-Control-Request-Method: POST<br/>Access-Control-Request-Headers: authorization, content-type, idempotency-key
+    Security-->>Browser: 200 OK + Access-Control-Allow-Origin
+    Note over Browser,Security: Access-Control-Allow-Methods: POST allowed<br/>Access-Control-Allow-Headers: requested headers allowed
 
     Note over Browser,Security: 프리플라이트 통과 후 본 요청 전송
     Browser->>Security: POST /api/orders + Authorization
     Security->>API: 인증 통과 후 전달
-    API-->>Browser: 201 Created + Allow-Origin
+    API-->>Security: 201 Created
+    Security-->>Browser: 201 Created + Access-Control-Allow-Origin
 ```
 
-프리플라이트가 유발하는 추가 RTT는 서버가 `Access-Control-Max-Age` 헤더를 내려 브라우저에 캐시해 줄일 수 있습니다(브라우저 상한: Chromium 7,200초, Firefox 86,400초).
+그림은 인증과 주문 생성이 구현된 API에서 가능한 흐름입니다. 프리플라이트가 유발하는 추가 RTT는 서버가 `Access-Control-Max-Age` 헤더를 내려 브라우저에 캐시해 줄일 수 있습니다(브라우저 상한: Chromium 7,200초, Firefox 86,400초).
 
 ## Spring Security 6 필터 체인과 CORS 설정 구현
 
-Spring MVC의 `@CrossOrigin`이나 `WebMvcConfigurer`만 설정했을 때 프리플라이트 `OPTIONS` 요청이 `401`/`403`으로 막히는 이유는 필터 실행 순서 때문입니다. 프리플라이트에는 `Authorization` 헤더와 쿠키가 빠지는데, 요청이 `DispatcherServlet`에 도달하기 전 `SecurityFilterChain`의 인증·인가 필터가 먼저 미인증 `OPTIONS`를 거부합니다.
+Spring MVC의 `@CrossOrigin`이나 `WebMvcConfigurer`만 설정했을 때 프리플라이트 `OPTIONS` 요청이 `401`/`403`으로 막히는 이유는 필터 실행 순서 때문입니다. 교차 출처 프리플라이트에는 `Authorization` 헤더와 세션 쿠키가 실리지 않습니다. 이 요청이 CORS 처리보다 먼저 인증을 요구하는 필터를 만나면 `401`이나 `403`을 받을 수 있습니다.
 
 `http.cors {}`와 `CorsConfigurationSource`를 등록하면 `CorsFilter`가 인증 필터보다 **앞선 순서**에 배치되어 `DefaultCorsProcessor`가 프리플라이트를 먼저 검증·응답합니다.
 
@@ -83,17 +86,19 @@ import org.springframework.security.config.annotation.web.builders.HttpSecurity
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity
 import org.springframework.security.web.SecurityFilterChain
 import org.springframework.web.cors.CorsConfiguration
-import org.springframework.web.cors.CorsConfigurationSource
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource
 
-@Configuration
+@Configuration(proxyBeanMethods = false)
 @EnableWebSecurity
 class SecurityConfig {
 
     @Bean
-    fun securityFilterChain(http: HttpSecurity): SecurityFilterChain {
+    fun securityFilterChain(
+        http: HttpSecurity,
+        corsConfigurationSource: UrlBasedCorsConfigurationSource,
+    ): SecurityFilterChain {
         http
-            .cors { it.configurationSource(corsConfigurationSource()) }
+            .cors { it.configurationSource(corsConfigurationSource) }
             .csrf { it.disable() } // 순수 Bearer 토큰 기반 Stateless API 기준
             .authorizeHttpRequests { auth ->
                 auth.requestMatchers("/api/public/**").permitAll()
@@ -103,12 +108,12 @@ class SecurityConfig {
     }
 
     @Bean
-    fun corsConfigurationSource(): CorsConfigurationSource {
+    fun corsConfigurationSource(): UrlBasedCorsConfigurationSource {
         val config = CorsConfiguration().apply {
             allowedOrigins = listOf("https://app.example.com")
             allowedMethods = listOf("GET", "POST", "PUT", "DELETE", "OPTIONS")
             allowedHeaders = listOf("Authorization", "Content-Type", "Idempotency-Key")
-            allowCredentials = true
+            allowCredentials = false
             maxAge = 3600L
         }
         return UrlBasedCorsConfigurationSource().apply {
@@ -118,6 +123,8 @@ class SecurityConfig {
 }
 ```
 
+예제는 CORS 설정을 보여줍니다. 프런트엔드가 Bearer 토큰을 `Authorization` 헤더에 직접 넣는 경우 해당 헤더 이름을 허용 목록에 넣습니다. 실제 본 요청을 인증하려면 OAuth 2.0 리소스 서버 등의 인증 설정과 API 컨트롤러가 필요합니다. 아래 명령은 서버의 프리플라이트 응답 헤더를 확인합니다.
+
 ```bash
 curl -i -X OPTIONS http://localhost:8080/api/orders \
   -H "Origin: https://app.example.com" \
@@ -125,12 +132,14 @@ curl -i -X OPTIONS http://localhost:8080/api/orders \
   -H "Access-Control-Request-Headers: Authorization, Content-Type, Idempotency-Key"
 ```
 
+**로컬 브라우저 확인**. Spring Boot 3.5.16과 Spring Security 6.5.11에서 같은 필터 구성을 Java로 옮겼습니다. Chromium 156에서 서로 다른 로컬 포트에 페이지와 테스트 API를 띄워 요청했습니다. `OPTIONS`는 공개 경로와 보호 경로에서 모두 200이었습니다. 뒤이은 `POST`는 공개 테스트 경로에서 201, Bearer 인증기를 연결하지 않은 보호 경로에서 403이었습니다. 본문의 Kotlin 설정은 모의 서블릿으로 허용 출처와 `Authorization` 헤더를 별도로 확인했습니다. 결제 `curl`은 헤더 형식 예시입니다.
+
 ## 실무에서 자주 겪는 CORS 보안 및 운영 함정
 
 > **주의**: CORS는 **브라우저 보호 정책**이지 서버 방화벽이 아닙니다. `curl`, Postman, 서버 간 호출에는 적용되지 않으므로 인증·인가나 CSRF 방어를 CORS로 대체할 수 없습니다.
 {: .prompt-warning }
 
-1. **`Access-Control-Allow-Origin: *`와 `Allow-Credentials: true` 동시 설정 불가**: 쿠키·인증 헤더를 포함한 요청에 와일드카드 `*`는 브라우저가 스펙상 강제 차단합니다. `allowedOrigins`에 명시적 출처를 적거나 `allowedOriginPatterns`로 요청 `Origin`을 동적 에코해야 합니다.
+1. **쿠키와 와일드카드 출처**. 브라우저 요청이 `credentials: "include"` 모드라면 응답에 명시적인 `Access-Control-Allow-Origin`과 `Access-Control-Allow-Credentials: true`가 필요합니다. 스크립트에서 `Authorization` 헤더를 추가하는 것만으로 이 모드가 활성화되지는 않습니다.
 2. **쿠키 인증과 CSRF 방어 혼동**: `POST` 단순 요청은 프리플라이트 없이 서버에 도달할 수 있습니다. 쿠키 세션 인증이라면 `SameSite` 속성과 CSRF 토큰 검증을 반드시 병행해야 합니다.
 3. **리버스 프록시와 백엔드의 중복 CORS 헤더**: Nginx와 Spring Boot 양쪽에서 모두 `Access-Control-Allow-Origin`을 추가하면 값이 중복되어 브라우저가 즉시 차단합니다. CORS 헤더 부여는 게이트웨이나 백엔드 중 **단일 계층**으로 일원화해야 합니다.
 
@@ -139,3 +148,4 @@ curl -i -X OPTIONS http://localhost:8080/api/orders \
 - [RFC 9110 - HTTP Semantics](https://httpwg.org/specs/rfc9110.html#common.method.properties)
 - [WHATWG Fetch Standard - CORS](https://fetch.spec.whatwg.org/#http-cors-protocol)
 - [Spring Security Reference - CORS](https://docs.spring.io/spring-security/reference/servlet/integrations/cors.html)
+- [IETF Internet-Draft - The Idempotency-Key HTTP Header Field](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/)

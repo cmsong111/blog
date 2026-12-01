@@ -1,5 +1,5 @@
 ---
-title: "HTTP method idempotency, CORS preflight, and Spring Security"
+title: "How POST retries and CORS preflight work"
 description: "How to distinguish safe and idempotent HTTP methods for retries, use Idempotency-Key on POST APIs, and configure CORS preflight cleanly in Spring Security 6."
 date: 2024-07-29 12:00:00 +0900
 tags: [networking, rest-api, security, frontend]
@@ -14,10 +14,7 @@ mermaid: true
 
 ## Safe vs. idempotent HTTP methods
 
-RFC 9110 Section 9.2 defines two separate properties for HTTP methods:
-
-- **Safe**: The method is read-only and doesn't modify server state.
-- **Idempotent**: Sending the exact same request once or N times leaves the server in the **same final state**.
+RFC 9110 calls a method safe when the client does not request a state change. A method is idempotent when repeating the same request has the same intended effect on the server as sending it once. Incidental side effects, such as request logging, may still occur each time.
 
 A common misconception is that idempotent means "returns the same HTTP status code and body every time." It doesn't. Calling `DELETE /api/orders/10` the first time might return `204 No Content`, while a second call returns `404 Not Found`. The response differs, but the server's end state is identical—order 10 is gone—so `DELETE` is still idempotent.
 
@@ -36,24 +33,17 @@ Notice why `PATCH` isn't idempotent by specification: a patch that sets `status 
 
 When a client hits a `ReadTimeout`, it has no way of knowing whether the server dropped the request before processing or already committed the database transaction and lost the response on the way back. Retrying `GET`, `PUT`, or `DELETE` with exponential backoff is safe because repeating the operation won't corrupt state. Blindly retrying a `POST /api/payments` call, however, can double-charge a customer.
 
-To make `POST` endpoints safely retryable, I use the **`Idempotency-Key` pattern**. The client generates a unique UUID per logical action and sends it in a header:
+For APIs that support retries, send the same `Idempotency-Key` for the same logical action. This example assumes the payment API supports the header. The IETF draft proposes a quoted Structured Field string. Follow the documented format when calling a real API.
 
 ```bash
 curl -i -X POST https://api.example.com/api/payments \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer <ACCESS_TOKEN>" \
-  -H "Idempotency-Key: 9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d" \
+  -H 'Idempotency-Key: "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"' \
   -d '{"orderId": "ORD-20240729-01", "amount": 25000}'
 ```
 
-On the server, you record the key in a database table with a unique constraint (or Redis with atomic `SET NX`) alongside the request hash and final response:
-
-- **Completed key**: Skip the business logic and replay the stored response from the first execution.
-- **In-flight key**: Return `409 Conflict` (or `425`/`429` depending on your contract) so concurrent duplicate clicks don't race.
-- **Same key, different payload**: Reject with `422 Unprocessable Content` to catch client bugs reusing old keys.
-- **Expiration**: Expire stored keys after 24 hours to 7 days so the idempotency table doesn't grow unbounded.
-
-**When not to add `Idempotency-Key`**: Don't force idempotency keys onto naturally idempotent `PUT`/`DELETE` endpoints or read-only `GET` queries. Save the extra storage and coordination overhead for non-idempotent mutations where duplicate execution has real cost (payments, order creation, voucher issuance, external webhook dispatch).
+The server checks the key in its own scope alongside the request data and prevents concurrent execution of the same operation. The IETF draft proposes `409 Conflict` while the original request is still in flight and `422 Unprocessable Content` if the same key arrives with a different payload. Once an operation has completed, the server can return its stored result. The API contract defines retention and what happens to retries after expiration.
 
 ## Same-Origin Policy and CORS preflight mechanics
 
@@ -69,19 +59,22 @@ sequenceDiagram
     participant API as API Controller
 
     Browser->>Security: OPTIONS /api/orders + Origin
-    Security-->>Browser: 200 OK + Allow-Origin, Max-Age
+    Note over Browser,Security: Access-Control-Request-Method: POST<br/>Access-Control-Request-Headers: authorization, content-type, idempotency-key
+    Security-->>Browser: 200 OK + Access-Control-Allow-Origin
+    Note over Browser,Security: Access-Control-Allow-Methods: POST allowed<br/>Access-Control-Allow-Headers: requested headers allowed
 
-    Note over Browser,Security: Preflight passed; send actual request
+    Note over Browser,Security: Preflight passes, then send the actual request
     Browser->>Security: POST /api/orders + Authorization
     Security->>API: Forward after auth
-    API-->>Browser: 201 Created + Allow-Origin
+    API-->>Security: 201 Created
+    Security-->>Browser: 201 Created + Access-Control-Allow-Origin
 ```
 
-Because every uncached preflight adds an extra round trip, return `Access-Control-Max-Age` so the browser caches the preflight result. Keep in mind that browsers cap this value regardless of what you send (Chromium caps it at 7,200 seconds / 2 hours, Firefox at 86,400 seconds / 24 hours).
+The diagram assumes the API implements authentication and order creation. Because every uncached preflight adds an extra round trip, return `Access-Control-Max-Age` so the browser caches the preflight result. Keep in mind that browsers cap this value regardless of what you send (Chromium caps it at 7,200 seconds / 2 hours, Firefox at 86,400 seconds / 24 hours).
 
 ## Configuring CORS in Spring Security 6
 
-A classic Spring Boot bug happens when you only configure `@CrossOrigin` or `WebMvcConfigurer.addCorsMappings()` on an app that uses Spring Security. The browser's `OPTIONS` preflight arrives **without** an `Authorization` header or session cookie, and `SecurityFilterChain` blocks it with `401` or `403` before the request ever reaches `DispatcherServlet`.
+A classic Spring Boot bug happens when you only configure `@CrossOrigin` or `WebMvcConfigurer.addCorsMappings()` on an app that uses Spring Security. A cross-origin preflight arrives without an `Authorization` header or session cookie. It can get a `401` or `403` if an authentication filter runs before CORS handling.
 
 Enabling `http.cors {}` with a `CorsConfigurationSource` bean puts Spring's `CorsFilter` **ahead of** the authentication and authorization filters, letting `DefaultCorsProcessor` answer preflight requests first.
 
@@ -95,17 +88,19 @@ import org.springframework.security.config.annotation.web.builders.HttpSecurity
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity
 import org.springframework.security.web.SecurityFilterChain
 import org.springframework.web.cors.CorsConfiguration
-import org.springframework.web.cors.CorsConfigurationSource
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource
 
-@Configuration
+@Configuration(proxyBeanMethods = false)
 @EnableWebSecurity
 class SecurityConfig {
 
     @Bean
-    fun securityFilterChain(http: HttpSecurity): SecurityFilterChain {
+    fun securityFilterChain(
+        http: HttpSecurity,
+        corsConfigurationSource: UrlBasedCorsConfigurationSource,
+    ): SecurityFilterChain {
         http
-            .cors { it.configurationSource(corsConfigurationSource()) }
+            .cors { it.configurationSource(corsConfigurationSource) }
             .csrf { it.disable() } // Stateless Bearer-token API only
             .authorizeHttpRequests { auth ->
                 auth.requestMatchers("/api/public/**").permitAll()
@@ -115,12 +110,12 @@ class SecurityConfig {
     }
 
     @Bean
-    fun corsConfigurationSource(): CorsConfigurationSource {
+    fun corsConfigurationSource(): UrlBasedCorsConfigurationSource {
         val config = CorsConfiguration().apply {
             allowedOrigins = listOf("https://app.example.com")
             allowedMethods = listOf("GET", "POST", "PUT", "DELETE", "OPTIONS")
             allowedHeaders = listOf("Authorization", "Content-Type", "Idempotency-Key")
-            allowCredentials = true
+            allowCredentials = false
             maxAge = 3600L
         }
         return UrlBasedCorsConfigurationSource().apply {
@@ -130,7 +125,7 @@ class SecurityConfig {
 }
 ```
 
-I verify the preflight response directly from the terminal with `curl` before testing in a browser:
+This example configures CORS. If the frontend sets a Bearer token in the `Authorization` header, include that name in the allowed headers. The actual request still needs authentication, such as an OAuth 2.0 resource server, and an API controller. This command checks the server’s preflight response headers.
 
 ```bash
 curl -i -X OPTIONS http://localhost:8080/api/orders \
@@ -139,12 +134,14 @@ curl -i -X OPTIONS http://localhost:8080/api/orders \
   -H "Access-Control-Request-Headers: Authorization, Content-Type, Idempotency-Key"
 ```
 
+**Local browser check.** I ran the equivalent Java filter configuration on Spring Boot 3.5.16 and Spring Security 6.5.11. The page and test API used two different loopback ports. Chromium 156 received 200 for `OPTIONS` on both the public and protected routes. The subsequent `POST` returned 201 on the public test route and 403 on the protected route, which had no Bearer authenticator configured. I checked the Kotlin CORS configuration separately with a mock servlet request for the allowed origin and `Authorization` header. The payment `curl` command illustrates the header format.
+
 ## Common CORS security pitfalls and checklist
 
 > **Warning**: CORS is a **browser enforcement mechanism**, not a server firewall. `curl`, Postman, and server-to-server HTTP clients ignore CORS headers completely. Never treat CORS as a substitute for authentication, authorization, or CSRF protection.
 {: .prompt-warning }
 
-1. **Combining `Access-Control-Allow-Origin: *` with `Allow-Credentials: true`**: The Fetch Standard explicitly forbids wildcard origins on credentialed requests, and browsers block the response immediately. List exact origins in `allowedOrigins` (or use `allowedOriginPatterns` so Spring echoes the matched `Origin`).
+1. **Cookies and wildcard origins.** With Fetch credentials mode `include`, the response needs an explicit `Access-Control-Allow-Origin` and `Access-Control-Allow-Credentials: true`. Setting `Authorization` in the script does not change the credentials mode.
 2. **Assuming CORS blocks CSRF on cookie-based sessions**: Simple `POST` requests (such as form submissions) reach your server without a preflight check. If your API relies on session cookies, enforce `SameSite` cookie attributes and CSRF token validation.
 3. **Duplicate CORS headers from a reverse proxy and the backend**: If both Nginx and Spring Boot append `Access-Control-Allow-Origin`, the duplicated header causes browsers to reject the response. Own CORS headers in **one layer only**—either the API gateway or the application.
 
@@ -161,3 +158,4 @@ curl -i -X OPTIONS http://localhost:8080/api/orders \
 - [RFC 9110 - HTTP Semantics](https://httpwg.org/specs/rfc9110.html#common.method.properties)
 - [WHATWG Fetch Standard - CORS](https://fetch.spec.whatwg.org/#http-cors-protocol)
 - [Spring Security Reference - CORS](https://docs.spring.io/spring-security/reference/servlet/integrations/cors.html)
+- [IETF Internet-Draft - The Idempotency-Key HTTP Header Field](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/)

@@ -77,7 +77,7 @@ SELECT balance FROM account WHERE id = 1;   -- 900, 문장마다 새 스냅샷
 COMMIT;
 ```
 
-세션 A를 `BEGIN ISOLATION LEVEL REPEATABLE READ`로 바꾸면 두 번째 SELECT도 1000을 반환합니다. 다음으로 두 터미널에서 Lost Update 시나리오를 재현했습니다.
+잔액을 `1000`으로 초기화하고 커밋한 뒤, 두 세션에서 `REPEATABLE READ`의 경쟁 갱신을 확인합니다.
 
 ```sql
 -- 값 초기화
@@ -93,6 +93,7 @@ UPDATE account SET balance = balance - 300 WHERE id = 1;
 COMMIT;
 
 -- 세션 A
+SELECT balance FROM account WHERE id = 1;          -- 1000
 UPDATE account SET balance = balance - 500 WHERE id = 1;
 -- ERROR:  could not serialize access due to concurrent update
 ROLLBACK;

@@ -16,8 +16,6 @@ mermaid: true
 
 A query for one user’s recent orders can give a PostgreSQL index scan both a date range and a user ID. When the date leads the index, the scan still crosses the portion for all users within that date range. The position of the user ID determines how much of the index the executor can skip.
 
-That mistake changed how I think about indexes. A B-Tree index isn't a magic lookup accelerator; it's a **sorted data structure**, and query performance comes down to how far your `WHERE` and `ORDER BY` clauses can follow that sort order.
-
 ## How B-Tree indexes work under the hood
 
 A B-Tree index is a balanced tree made up of root, branch, and leaf pages. Leaf pages store **index keys in sorted order** and link to neighboring leaves via doubly linked pointers, so a range scan walks sideways across adjacent pages without climbing back up the tree. Because the tree height typically stays at 3 to 4 levels even on tables with millions of rows, finding a single key takes only a handful of page reads.

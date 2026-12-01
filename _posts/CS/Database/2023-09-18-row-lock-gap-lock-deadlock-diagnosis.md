@@ -1,5 +1,5 @@
 ---
-title: "InnoDB 행 잠금과 넥스트 키 락 및 데드락 진단 방법"
+title: "InnoDB 갭 락과 넥스트 키 락으로 데드락 진단하기"
 description: "InnoDB의 레코드 락, 갭 락, 넥스트 키 락이 잠그는 범위와 PostgreSQL의 행 잠금 차이를 비교하고, SHOW ENGINE INNODB STATUS와 pg_locks로 데드락을 진단하며 잠금 순서로 예방하는 방법을 정리합니다."
 date: 2023-09-18 10:00:00 +0900
 tags: [database, transaction, concurrency, troubleshooting]
@@ -27,7 +27,7 @@ InnoDB의 행 잠금은 실제로는 **인덱스 레코드에 거는 잠금**입
 - **넥스트 키 락(Next-Key Lock)**: 레코드 락과 그 레코드 앞쪽 갭 락을 합친 것으로, REPEATABLE READ의 잠금 읽기와 범위 검색 기본 단위입니다.
 - **삽입 의도 락(Insert Intention Lock)**: INSERT 직전에 거는 갭 잠금으로, 다른 트랜잭션의 갭 락과 충돌합니다.
 
-유니크 인덱스로 존재하는 행을 등호 조회하면 레코드 락만 걸리지만, 존재하지 않는 값을 조회하거나 범위·비유니크 인덱스를 검색하면 갭까지 잠깁니다. 앞선 예약 로직의 데드락은 정확히 이 조합에서 발생합니다.
+유니크 인덱스로 존재하는 행을 등호 조회하면 레코드 락만 걸리지만, 존재하지 않는 값을 조회하거나 범위·비유니크 인덱스를 검색하면 갭까지 잠깁니다. 아래 개념도에서는 두 세션이 각자의 트랜잭션 안에서 잠금 읽기를 끝낸 뒤 INSERT를 시도합니다. 그림에서는 B가 롤백되지만 서버는 어느 쪽이든 희생 트랜잭션으로 선택할 수 있습니다.
 
 ```mermaid
 sequenceDiagram
@@ -41,7 +41,9 @@ sequenceDiagram
     DB-->>B: 데드락 감지, B 롤백
 ```
 
-**PostgreSQL에는 갭 락이 없습니다.** 행 잠금은 튜플 헤더의 `xmax`와 infomask에 기록되고, 존재하지 않는 행은 잠글 대상이 없으므로 두 트랜잭션 모두 "없음"을 확인한 뒤 INSERT에 성공합니다. 이 때문에 데드락 대신 중복이 생겼습니다. PostgreSQL에서 범위 단위 보호가 필요하면 유니크 제약, `INSERT ... ON CONFLICT`, 또는 SERIALIZABLE 격리 수준의 SSI(predicate lock, `pg_locks`에서 `SIReadLock`)를 사용해야 합니다. 격리 수준과 MVCC 자체는 [트랜잭션 격리 수준과 MVCC](/posts/transaction-isolation-level-mvcc/)에 정리했습니다.
+MySQL 8.4.13의 실습 테이블에서 두 세션의 잠금 읽기를 먼저 끝내고 삽입을 시도했습니다. 한 INSERT가 `1213`으로 실패했고 한 행만 커밋됐습니다.
+
+PostgreSQL의 `READ COMMITTED`에서 없는 행을 잠금 조회하면 잠글 튜플이 없습니다. 좌석 키에 유니크 제약이 없다면 두 삽입이 모두 성공할 수 있습니다. 중복은 유니크 제약으로 막고 `ON CONFLICT`로 처리합니다. `SERIALIZABLE`의 SSI는 삽입을 차단하지 않는 `SIReadLock`으로 의존성을 추적합니다. `40001`이 발생하면 트랜잭션 전체를 재시도합니다. [트랜잭션 격리 수준과 MVCC](/posts/transaction-isolation-level-mvcc/) · [PostgreSQL INSERT](https://www.postgresql.org/docs/15/sql-insert.html#SQL-ON-CONFLICT)
 
 ## 비교와 선택 기준
 
@@ -75,7 +77,7 @@ SELECT * FROM sys.innodb_lock_waits\G
 SET GLOBAL innodb_print_all_deadlocks = ON;
 ```
 
-`data_locks`의 `lock_mode`가 `X,GAP`이면 갭 락, `X`면 넥스트 키 락, `X,REC_NOT_GAP`이면 레코드 락이고, `INSERT_INTENTION`이 포함되어 있으면 삽입 의도 락입니다. 데드락 로그에서는 각 트랜잭션이 보유한 잠금(`HOLDS THE LOCK(S)`)과 기다리는 잠금(`WAITING FOR THIS LOCK TO BE GRANTED`), 마지막 줄의 `WE ROLL BACK TRANSACTION (2)`를 순서대로 읽으면 순환 구조가 보입니다.
+`LOCK_TYPE=RECORD`인 행에서 `X,GAP`은 갭, `X,REC_NOT_GAP`은 레코드, `INSERT_INTENTION`은 삽입 대기를 나타냅니다. 일반 레코드의 `X`는 넥스트 키 락으로 읽고, supremum 가상 레코드의 `X`는 해당 인덱스 페이지에서 마지막 실제 레코드 뒤의 갭으로 해석합니다. 데드락 보고서는 두 트랜잭션의 보유 잠금과 대기 잠금을 따라가 롤백 대상을 확인합니다. [MySQL data_locks](https://dev.mysql.com/doc/refman/8.0/en/performance-schema-data-locks-table.html)
 
 PostgreSQL은 `pg_locks`와 `pg_blocking_pids()`로 대기 관계를 확인합니다.
 
@@ -90,7 +92,7 @@ WHERE NOT l.granted OR cardinality(pg_blocking_pids(a.pid)) > 0;
 -- log_lock_waits = on
 ```
 
-데드락의 근본 예방책은 **잠금 순서 통일**입니다. 여러 행을 갱신할 때는 항상 PK 오름차순으로 잠그고, 계좌 이체처럼 두 행을 다루면 `ORDER BY id ... FOR UPDATE`로 한 번에 잠급니다. 그래도 데드락은 완전히 없앨 수 없으므로 애플리케이션에서 MySQL 1213, PostgreSQL `40P01` 에러에 짧은 재시도를 둡니다.
+데드락의 근본 예방책은 **잠금 순서 통일**입니다. 여러 행을 갱신할 때는 항상 PK 오름차순으로 잠그고, 계좌 이체처럼 두 행을 다루면 `ORDER BY id ... FOR UPDATE`로 한 번에 잠급니다. 그래도 데드락은 완전히 없앨 수 없으므로 MySQL `1213`, PostgreSQL `40P01`에서는 횟수를 제한해 트랜잭션 전체를 재시도합니다.
 
 ## 운영 함정 및 정리
 
