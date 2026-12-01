@@ -1,6 +1,6 @@
 ---
 title: "Keeping chat history across reloads with Vercel AI SDK"
-description: "Save a Jekyll release summary conversation by chat ID, restore it after reload, and decide when to keep an interrupted response."
+description: "Save a Jekyll release-note conversation by chat ID and restore the last completed turn after a reload, even when you stop a follow-up."
 date: 2026-12-01 00:50:00 +0900
 tags: [ai, typescript, storage, sse]
 alt_url: /posts/vercel-ai-sdk-chat-history-persistence/
@@ -75,7 +75,7 @@ I completed the Jekyll 4.4.0 summary in Chrome and reloaded the same URL. The pa
 For the follow-up request, the mock model received the user, assistant, and user messages in that order. I clicked **응답 중지** (Stop response) after the first fragment appeared. On that browser run, the server callback recorded `isCancelled: true` and `outcome.status: 'unknown'`. The completion check skipped the save. The next reload displayed the original two messages again.
 
 ![Browser showing the restored Jekyll 4.4.0 question and answer under the same chat ID](/assets/images/2026-12-01/vercel-ai-sdk-chat-history-restored.webp)
-_Figure 1. After stopping the follow-up and reloading the URL, the browser displays the first completed turn._
+_Figure 1. After I stopped the mock follow-up and reloaded in local Chrome, the badge showed “2 messages loaded” above the original prompt and completed answer._
 
 ## Resume an active stream when the product needs it
 

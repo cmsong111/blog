@@ -94,7 +94,7 @@ ask() {
 `ask "$READER_KEY" release-review reader-review.json`으로 보낸 요청은 403이었습니다. 같은 별칭에 `REVIEWER_KEY`를 사용하니 200을 받았습니다. 거부 응답은 `jq -r '.error.type' reader-review.json`으로 확인했습니다. 검증에 쓴 출력에서는 키와 응답 본문을 제외하고, 목록과 HTTP 상태만 남겼습니다.
 
 ![LiteLLM 모델 목록에서 앱 키별 별칭과 같은 release-review 요청의 HTTP 403 및 200 결과가 보이는 터미널](/assets/images/2026-12-01/litellm-virtual-key-access.webp)
-_그림 1. 로컬 LiteLLM Proxy에서 실제 조회한 키별 모델 목록과 Ollama 요약 요청의 HTTP 상태입니다._
+_그림 1. 로컬 LiteLLM Proxy에서 조회한 모델 목록과 HTTP 상태입니다. 200 응답 두 건은 Ollama가 생성했고, 403은 프록시가 반환했습니다._
 
 ## 앱 키를 바꿀 때 함께 확인할 항목
 

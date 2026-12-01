@@ -1,12 +1,12 @@
 ---
-title: "Tracing a model fallback through LiteLLM"
+title: "Tracing retries and model fallback in LiteLLM"
 description: "Trace a LiteLLM fallback from a failing mock upstream to its backup using the proxy response and the upstream call order."
 date: 2026-12-01 03:10:00 +0900
 tags: [ai, llm, architecture, rest-api]
 alt_url: /posts/litellm-model-fallback/
 ---
 
-> The app asked LiteLLM for the release summary once. The primary route returned 503, and the backup supplied the final response. I changed the retry setting and compared the order in the upstream log with the headers the app received.
+> I sent summary requests through a running LiteLLM Proxy. A local fixture returned HTTP 503 on the primary route and a fixed HTTP 200 completion on the backup. I changed the retry setting and compared the call order with the final response headers.
 
 > I ran LiteLLM Proxy `v1.111.1` under Docker Compose and sent real HTTP requests to it. A local fixture supplied both upstream responses: the primary's failure and the backup's completion. [LiteLLM release](https://github.com/BerriAI/litellm/releases/tag/v1.111.1)
 {: .prompt-info }
@@ -21,7 +21,7 @@ The app requests `release-summary` in both runs. A retry gives the primary route
 | Move to a different model group after the primary fails | `fallbacks` and its ordered list of alternatives |
 | Choose a deployment within the same group | `routing_strategy` and the deployments in that model group |
 
-In the [OpenRouter routing exercise](/en/posts/openrouter-provider-routing-and-model-fallbacks/), I inspected the model and provider returned by an upstream gateway. When LiteLLM sits in front of another gateway, each layer can add attempts. A single local fixture made it possible to count the calls LiteLLM sent in this experiment.
+In the [OpenRouter routing exercise](/en/posts/openrouter-provider-routing-and-model-fallbacks/), I looked up provider tags in the public catalog and read the final route from mock completions. When LiteLLM sits in front of another gateway, each layer can add attempts. A single local fixture made it possible to count the calls LiteLLM sent in this experiment.
 
 ## Make the primary route return a controlled 503
 
@@ -89,7 +89,7 @@ jq -r '"body.model: \(.model)", "body.content: \(.choices[0].message.content)"' 
 The response's `x-litellm-model-id` was `fixture-backup` and `x-litellm-attempted-fallbacks` was `1` in both runs. I also saw `x-litellm-attempted-retries: 0` in both final responses. The fixture log still showed two primary calls in the first run and one in the second. In this test, the final header had less information about the primary's call count than the log of each upstream request. I use the final model group to identify the route that served the reply and the upstream events to count its attempts.
 
 ![LiteLLM test output showing two primary 503 responses with one retry configured and one primary 503 with retries disabled, followed by backup success in both cases](/assets/images/2026-12-01/litellm-model-fallback.webp)
-_Figure 1. The captured output pairs the mock upstream call order with the final LiteLLM response in each run._
+_Figure 1. This excerpt from the run output pairs the mock upstream call order with the final LiteLLM response headers for each retry setting._
 
 ## Keep enough detail to explain a model change
 

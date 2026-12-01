@@ -1,14 +1,14 @@
 ---
 title: "Configuring provider routing and model fallback in OpenRouter"
-description: "Compare provider selection and model fallback in OpenRouter using the public endpoint catalog and two tested request payloads."
+description: "Find provider tags in OpenRouter's public catalog, then test provider order and model fallback with two mock completion responses."
 date: 2026-11-30 14:00:00 +0900
 tags: [ai, llm, architecture, rest-api]
 alt_url: /posts/openrouter-provider-routing-and-model-fallbacks/
 ---
 
-> A provider change can leave the model ID intact. A model fallback can change it. I use two Jekyll release-note requests to show which fields identify the route that served each one.
+> I configured provider order for one model and a fallback list across models. I looked up provider tags in the public catalog and used mock completions to check which fields identify the final route.
 
-> I checked the public endpoint catalog on December 1, 2026. I ran the request construction and response handling in Bash with jq 1.7.1, substituting mock responses for curl's HTTP calls. To send the commands as written, use curl 7.76 or later.
+> I fetched the public endpoint catalog with an unauthenticated GET on December 1, 2026. I tested the completion payloads and response handling with Bash, jq 1.7.1, and a curl stub. To send the commands as written, use curl 7.76 or later.
 {: .prompt-info }
 
 ## Keep the model and the provider in the same record
@@ -72,7 +72,7 @@ jq -n --rawfile notes release-notes.md '{
 }' | openrouter_chat
 ```
 
-I supplied a Gemma response with Crusoe as the provider for the first test, then a Gemini response for the second. The outgoing payloads contained the intended provider policy and the ordered model list, respectively. The response projection reported the model and provider from each fixture. The simulated HTTP 503 produced both an error object and a nonzero exit status. A separate mock HTTP 200 contained a choice-level error, which appeared in `error`. The curl option `--fail-with-body` preserves the body on an HTTP failure, and Bash's `pipefail` carries an earlier command's failure through the pipeline. Inspect an authenticated request's routing record to confirm a real fallback. [curl options](https://curl.se/docs/manpage.html#--fail-with-body) · [OpenRouter error handling](https://openrouter.ai/docs/api_reference/errors-and-debugging)
+I supplied a Gemma response with Crusoe as the provider for the first test, then a Gemini response for the second. The outgoing payloads contained the intended provider policy and the ordered model list, respectively. The response projection reported the model and provider from each fixture. For the simulated HTTP 503, the curl stub returned an error object and a nonzero exit status. A separate mock HTTP 200 contained a choice-level error, which appeared in `error`. The curl option `--fail-with-body` preserves the body on an HTTP failure, and Bash's `pipefail` carries an earlier command's failure through the pipeline. Inspect an authenticated request's routing record to confirm a real fallback. [curl options](https://curl.se/docs/manpage.html#--fail-with-body) · [OpenRouter error handling](https://openrouter.ai/docs/api_reference/errors-and-debugging)
 
 ## Decide which settings should carry over to a fallback
 

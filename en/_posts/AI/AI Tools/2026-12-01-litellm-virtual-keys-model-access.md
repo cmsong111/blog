@@ -94,7 +94,7 @@ ask() {
 `ask "$READER_KEY" release-review reader-review.json` returned 403. When I changed the key to `REVIEWER_KEY` and sent the same model and prompt, the gateway returned 200 and nonempty text. I used `jq -r '.error.type' reader-review.json` to read the error type. The terminal excerpt keeps the model lists and status codes.
 
 ![LiteLLM terminal output showing each virtual key's visible aliases and HTTP 403 and 200 for the same release-review request](/assets/images/2026-12-01/litellm-virtual-key-access.webp)
-_Figure 1. Model lists and HTTP statuses from the local LiteLLM Proxy connected to Ollama._
+_Figure 1. Model lists and HTTP statuses from the local LiteLLM Proxy. Ollama generated the two successful replies, and the proxy returned the 403._
 
 ## Check the path the app actually uses
 

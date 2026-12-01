@@ -1,5 +1,5 @@
 ---
-title: "Showing release lookup cards in Vercel AI SDK chat"
+title: "Rendering tool call states as cards with Vercel AI SDK"
 description: "Use a Jekyll version lookup to see how Vercel AI SDK represents tool calls and results, then render pending, successful, and failed states in chat."
 date: 2026-12-01 00:30:00 +0900
 tags: [ai, typescript, tool-calling, frontend]
@@ -61,7 +61,7 @@ export function ReleaseLookupCard({ part }: { part: ToolUIPart<LookupTools> }) {
 The read-only example falls through to the default branch for approval states. If the tool needs approval, give the approval request and decision their own UI. [Chat tool states](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-tool-usage)
 
 ![Jekyll lookup cards rendered from a local mock model for input streaming, input available, output available, and output error](/assets/images/2026-12-01/vercel-ai-sdk-tool-result-card-states.webp)
-_Figure 1. Browser capture of four card states rendered by React from AI SDK events replayed with a local mock model._
+_Figure 1. React rendered these six cards from local mock model events. The top row shows three stages of a successful lookup. The bottom row shows no match, an execution error, and invalid input._
 
 ## Check four outcomes in the local stream
 

@@ -9,12 +9,13 @@ alt_url: /posts/vercel-ai-sdk-zod-structured-summary/
 > I used Vercel AI SDK and Zod to turn the Jekyll 4.4.0 release notes into a structured summary. The stream gave me enough to show a preview before the SDK had a complete object to validate.
 
 > I checked this behavior with Node.js 22.23.3, Vercel AI SDK `7.0.185`, and Zod `4.6.7`. The SDK’s `MockLanguageModelV4` returned fixed JSON chunks so I could observe the SDK and Zod without a provider call. [AI SDK testing](https://ai-sdk.dev/docs/ai-sdk-core/testing)
+{: .prompt-info }
 
 ## Define the shape of a release summary
 
 I wanted the release page to show routine changes and compatibility changes in separate lists. Jekyll 4.4.0 made this a concrete example. It raised the minimum Ruby version to 2.7, added a Liquid option for choosing highlighted lines in a code block, and declared `csv`, `base64`, and `json` as runtime dependencies. The Ruby change belongs in the compatibility list so a reader can spot it before upgrading. [Jekyll 4.4.0 release](https://github.com/jekyll/jekyll/releases/tag/v4.4.0)
 
-I kept the same keys as in the [OpenRouter JSON Schema exercise](/en/posts/openrouter-json-schema-structured-output/). The object needs a `version` string and two arrays of strings, `features` and `breaking_changes`. An empty array represents a list with no entries. I used `z.strictObject` to reject keys outside those three. This gives the application a stable shape to read and makes a one-off key like `remarks` a validation error. [Zod object schemas](https://zod.dev/api#zstrictobject)
+I kept the same keys as in the [OpenRouter JSON Schema exercise](/en/posts/openrouter-json-schema-structured-output/). The object needs a `version` string and two arrays of strings, `features` and `breaking_changes`. An empty array represents a list with no entries. I used `z.strictObject` to reject keys outside those three. This gives the application a stable shape to read and makes a one-off key like `remarks` a validation error. [Zod object schemas](https://zod.dev/api?id=zstrictobject)
 
 ## Let the SDK apply the schema
 
@@ -26,7 +27,7 @@ In the OpenRouter exercise I built the JSON Schema, attached it to the request, 
 | A preview while the response arrives | The values emitted by `streamText` through `partialOutputStream` |
 | An object to persist after a streaming response | The resolved `output` promise on the result from `streamText` |
 
-For a job that only needs to save a summary, I’d start with `generateText`. On the [streaming summary screen](/en/posts/vercel-ai-sdk-openrouter-streaming/), `streamText` lets the app show progress while the structured summary is still forming. Both paths yielded a validated final object with the valid fixture. [AI SDK structured output](https://ai-sdk.dev/docs/ai-sdk-core/generating-structured-data) · [streamText reference](https://ai-sdk.dev/docs/reference/ai-sdk-core/stream-text)
+For a job that only needs to save a summary, I’d start with `generateText`. To add structured output to the [streaming summary screen](/en/posts/vercel-ai-sdk-openrouter-streaming/), use `streamText` to show a preview while the object is still forming. The streaming path yielded a validated final object with the valid fixture. [AI SDK structured output](https://ai-sdk.dev/docs/ai-sdk-core/generating-structured-data) · [streamText reference](https://ai-sdk.dev/docs/reference/ai-sdk-core/stream-text)
 
 Keep the schema and the partial-output loop together in the server function that calls the model. `showPreview` is a callback for the current request. You can use it to send data events to the UI and then handle the returned object when the request completes.
 

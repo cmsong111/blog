@@ -24,7 +24,7 @@ alt_url: /en/posts/vercel-ai-sdk-openrouter-streaming/
 
 ## 무료 모델로 실행한 조건
 
-로컬 테스트 앱에서 OpenRouter 워크스페이스의 **키** 메뉴를 열어 1시간 후 만료되는 실습 키를 발급했습니다. 키는 Next.js 서버에서만 읽도록 했습니다. 브라우저가 전송하는 데이터는 입력란의 릴리스 노트이며, 모델 호출은 서버에서 처리합니다. [OpenRouter 키 발급](https://learn.openrouter.ai/courses/first-request/create-an-api-key)
+OpenRouter 워크스페이스의 **키** 메뉴에서 1시간 후 만료되는 실습 키를 발급했습니다. 키는 Next.js 서버에서만 읽도록 했습니다. 브라우저가 전송하는 데이터는 입력란의 릴리스 노트이며, 모델 호출은 서버에서 처리합니다. [OpenRouter 키 발급](https://learn.openrouter.ai/courses/first-request/create-an-api-key)
 
 요청에는 `openrouter/free`를 지정했습니다. 이 ID는 요청에 맞는 가용 무료 모델을 고르는 라우터라 실행마다 선택되는 모델이 달라질 수 있습니다. 요청 한도도 적용됩니다. 화면에는 요청한 ID를 표시하고, 실제로 응답한 모델은 OpenRouter 로그에서 확인했습니다. [무료 모델 라우터](https://openrouter.ai/docs/guides/routing/routers/free-router)
 
@@ -72,12 +72,12 @@ const summary = reply?.parts
 2026년 12월 1일 00:12(한국 시간)에 로컬 브라우저에서 요약을 요청했습니다. 응답이 들어오는 중에는 버전과 첫 번째 문장의 일부가 먼저 보였습니다.
 
 ![응답 수신 중 상태에서 Jekyll 버전과 첫 번째 요약 항목의 일부가 표시된 화면](/assets/images/2026-12-01/vercel-ai-sdk-streaming.webp)
-_그림 1. 첫 번째 변경 사항이 완성되기 전에도 도착한 텍스트가 표시됩니다._
+_그림 1. 실제 `openrouter/free` 요청을 수신하는 중, 첫 번째 요약 항목의 일부가 표시된 화면입니다._
 
 스트림이 끝나자 **요약 완료**가 표시됐습니다. 최소 지원 Ruby 2.7, Liquid 코드 블록 강조 줄 선택, 런타임 gem 의존성 세 가지가 각각 요약에 남았습니다.
 
 ![요약 완료 상태에서 Jekyll 4.4.0의 변경 사항 세 가지가 표시된 화면](/assets/images/2026-12-01/vercel-ai-sdk-summary-complete.webp)
-_그림 2. 응답을 모두 받은 뒤 요약에 세 가지 변경 사항이 표시됩니다._
+_그림 2. 같은 실제 요청이 끝나고 Jekyll 4.4.0의 변경 사항 세 가지가 표시됐습니다._
 
 OpenRouter 요청 로그에서 이 실행은 **Particle-1 (free)** 모델과 **Particle AI** 제공업체로 기록됐습니다. 입력 196토큰, 출력 190토큰, 비용 US$0.00은 이 요청 한 건의 값입니다.
 
@@ -86,7 +86,7 @@ _그림 3. 앱에서 보낸 모델 ID는 openrouter/free였고, 로그에서 실
 
 ## 로컬에서 중지와 오류 처리 확인하기
 
-이 검증에는 Next.js 서버와 React 브라우저 화면을 사용하고 OpenRouter 응답만 고정했습니다. 빈 입력·길이 초과·잘못된 역할은 라우트에서 400으로 거절됐고, 서버 키가 없으면 503을 반환했습니다. 공급업체 429를 모의했을 때 브라우저는 HTTP 200으로 열린 SSE에서 `error` 이벤트를 받았습니다. 화면에 오류가 표시됐고 다음 요청은 완료됐습니다. 스트림을 중지한 뒤에는 받은 텍스트가 남았고 폼이 다시 전송되지 않았습니다.
+이 검증에는 Next.js 서버와 React 브라우저 화면을 사용하고 OpenRouter 응답만 고정했습니다. 빈 입력·길이 초과·잘못된 역할은 라우트에서 400으로 거절됐고, 서버 키가 없으면 503을 반환했습니다. 공급업체 429를 모의했을 때 브라우저는 HTTP 200으로 열린 SSE에서 `error` 이벤트를 받았습니다. 화면에 오류가 표시됐고 다음 요청은 완료됐습니다. 스트림을 중지한 뒤에는 받은 텍스트가 남았고 폼이 다시 전송되지 않았습니다. [OpenRouter 오류 처리](https://openrouter.ai/docs/api_reference/errors-and-debugging)
 
 - 브라우저의 Network 탭에서 `/api/chat` 응답의 `Content-Type: text/event-stream`과 `x-vercel-ai-ui-message-stream: v1`을 확인합니다. `text-delta`가 `finish` 전에 도착하는데도 화면이 한 번에 갱신되면 React에서 텍스트 조각을 읽는 경로부터 확인합니다.
-- 화면의 완료 표시만으로 어떤 모델이 응답했는지 알기 어려웠습니다. 요청한 모델 ID와 실제 모델, 비용은 OpenRouter 로그에서 비교했습니다. [OpenRouter 오류 처리](https://openrouter.ai/docs/api_reference/errors-and-debugging)
+- 요청한 모델 ID는 앱에서 확인했습니다. 실제로 응답한 모델과 제공업체, 비용은 OpenRouter 요청 로그에서 확인했습니다. [OpenRouter 요청 로그 안내](https://openrouter.ai/blog/announcements/activity-dashboard/#click-a-chart-land-in-the-logs)

@@ -1,5 +1,5 @@
 ---
-title: "TanStack AI에서 승인한 릴리스 초안만 저장하기"
+title: "TanStack AI로 릴리스 초안을 저장하기 전에 승인받기"
 description: "React에서 TanStack AI 도구 호출을 승인하기 전에 초안을 보여주고, 승인·거절에 따른 브라우저 저장값을 확인합니다."
 date: 2026-12-01 04:10:00 +0900
 tags: [ai, typescript, tool-calling, frontend]
@@ -21,9 +21,9 @@ alt_url: /en/posts/tanstack-ai-draft-approval/
 | --- | --- |
 | 지금 보고 있는 브라우저에 초안 하나를 두고 싶음 | `.client()`에서 승인 후 `localStorage`에 씁니다. |
 | 팀에서 같은 초안을 열거나 여러 기기에서 편집함 | 서버 도구에서 사용자와 대상의 권한을 확인하고 공용 저장소에 씁니다. |
-| 새로고침 뒤에도 같은 승인 요청을 복구해야 함 | 채팅 스레드와 실행 상태를 보관하는 영속성 설정을 검토합니다. |
+| 새로고침 뒤에도 같은 승인 요청을 복구해야 함 | 스레드와 실행 상태, 대기 중인 인터럽트를 보관하고 새로고침 뒤 클라이언트에서 복원합니다. |
 
-[도구 실행 위치](https://tanstack.com/ai/latest/docs/tools/client-tools) · [채팅 영속성](https://tanstack.com/ai/latest/docs/persistence/chat-persistence)
+[도구 실행 위치](https://tanstack.com/ai/latest/docs/tools/client-tools) · [채팅 영속성](https://tanstack.com/ai/latest/docs/persistence/chat-persistence#interrupts-survive-a-restart)
 
 ## 도구 정의는 공유하고 저장은 React에서 실행하기
 
@@ -102,14 +102,14 @@ const approvals = interrupts.filter((entry) => entry.kind === 'tool-approval')
 
 ## Chrome에서 승인·거절과 저장값 대조하기
 
-![모의 모델이 제안한 Markdown이 승인 카드에 보이고 브라우저 저장소는 비어 있는 React 화면](/assets/images/2026-12-01/tanstack-ai-approval-pending.webp)
-_그림 1. 모의 응답으로 받은 초안이 카드에 먼저 나타났습니다. 브라우저 저장소는 비어 있습니다._
+![모의 모델이 제안한 Markdown과 저장 슬롯에 초안이 없다는 메시지가 표시된 승인 화면](/assets/images/2026-12-01/tanstack-ai-approval-pending.webp)
+_그림 1. 모의 응답으로 받은 초안이 카드에 먼저 나타났습니다. 이 예제에서 사용하는 저장 슬롯은 비어 있습니다._
 
 ![승인 후 브라우저 저장소에 제안 카드와 동일한 Jekyll 릴리스 초안이 표시된 React 화면](/assets/images/2026-12-01/tanstack-ai-approval-saved.webp)
 _그림 2. 승인 후 미리보기에 있던 본문이 저장 영역에 나타납니다._
 
-![거절 후 브라우저 저장소에 기존 초안이 유지되고 하단에 저장되지 않았다고 표시된 React 화면](/assets/images/2026-12-01/tanstack-ai-approval-denied.webp)
-_그림 3. 거절한 실험에서는 미리 넣어둔 기존 초안이 남았습니다._
+![거절 후 저장 영역에 기존 값 유지 문구가 보이고 아래에는 초안을 저장하지 않았다고 표시된 화면](/assets/images/2026-12-01/tanstack-ai-approval-denied.webp)
+_그림 3. 거절하자 저장 영역에 ‘Existing draft left unchanged.’가 나타났고, 아래에는 ‘The draft was not saved.’가 표시됐습니다._
 
 | Chrome에서 재현한 상황 | 확인한 결과 |
 | --- | --- |

@@ -26,7 +26,7 @@ This screen displays a text summary. For a program that needs specific fields an
 
 I created a test key in the **Keys** section of my OpenRouter workspace and set it to expire after an hour. I kept the key on the Next.js server. The browser sent the release notes to the server route, and the server authenticated the request to OpenRouter. This puts the upstream credential in one place and keeps it out of the UI message stream. [Create an OpenRouter key](https://learn.openrouter.ai/courses/first-request/create-an-api-key)
 
-I requested `openrouter/free`, which selects an available free model that supports the request. The model can vary between runs, and free usage is subject to request limits. I kept the requested ID visible above the text area so I could compare it with the model recorded in OpenRouter’s log after the run. [Free models router](https://openrouter.ai/docs/guides/routing/routers/free-router)
+I requested `openrouter/free`, which selects an available free model that supports the request. The model can vary between runs, and free usage is subject to request limits. I displayed the requested ID in the app so I could compare it with the model recorded in OpenRouter's log. [Free models router](https://openrouter.ai/docs/guides/routing/routers/free-router)
 
 ## Return UI message events from the server
 
@@ -72,12 +72,12 @@ Submitting the form calls `setMessages([])` and then `sendMessage({ text })` wit
 I submitted the prefilled notes in the local browser at 00:12 KST on December 1, 2026. During **응답 수신 중** (Receiving response), Jekyll’s version and the start of the first bullet appeared in the output panel.
 
 ![Local summary demo showing the Jekyll version and an unfinished first bullet while the response streams](/assets/images/2026-12-01/vercel-ai-sdk-streaming.webp)
-_Figure 1. The first bullet is visible while the rest of the response is still arriving._
+_Figure 1. During the live `openrouter/free` request, the Korean status reads “Receiving response.” The Ruby minimum is the first bullet to appear._
 
 When the stream ended, the status changed to **요약 완료** (Summary complete). The response kept all three changes from the input. It included the Ruby 2.7 minimum, the Liquid feature for selecting lines to highlight, and the addition of three runtime gem dependencies.
 
 ![Local summary demo showing all three Jekyll 4.4.0 changes and the completed status](/assets/images/2026-12-01/vercel-ai-sdk-summary-complete.webp)
-_Figure 2. The completed run shows one bullet for each change in the notes._
+_Figure 2. The same request ended with “Summary complete.” The bullets cover Ruby 2.7, line highlighting in Liquid, and the csv, base64, and json runtime dependencies._
 
 The app showed `openrouter/free` as the requested ID. The OpenRouter request log recorded **Particle-1 (free)** from **Particle AI**. The 196 input tokens, 190 output tokens, and US$0.00 cost are from that single run.
 
@@ -86,7 +86,7 @@ _Figure 3. OpenRouter’s log identifies the model and provider that served the 
 
 ## Test cancellation and error recovery locally
 
-These checks ran in Next.js and a real browser with fixed upstream replies. The route returned 503 for a missing server key, and 400 for blank text, oversized input, or a message with the wrong role. For a mock upstream 429, the browser received HTTP 200 with an `error` event in the SSE body. The UI displayed the error and the next summary finished. Stopping a partially received response kept its text on screen without submitting another request.
+These checks ran in Next.js and a real browser with fixed upstream replies. The route returned 503 for a missing server key, and 400 for blank text, oversized input, or a message with the wrong role. For a mock upstream 429, the browser received HTTP 200 with an `error` event in the SSE body. The UI displayed the error and the next summary finished. Stopping a partially received response kept its text on screen without submitting another request. [OpenRouter error handling](https://openrouter.ai/docs/api_reference/errors-and-debugging)
 
 - In the Network panel, check that `/api/chat` returns `Content-Type: text/event-stream` and `x-vercel-ai-ui-message-stream: v1`. If `text-delta` events arrive before `finish` but the page updates all at once, check where React reads the text parts.
-- The completion status identified when the browser had finished receiving the response. The OpenRouter log identified the model and provider that served it, along with its cost. [OpenRouter error handling](https://openrouter.ai/docs/api_reference/errors-and-debugging)
+- Read the requested model ID in the app and look up the model, provider, and cost in the OpenRouter request log. [OpenRouter request logs](https://openrouter.ai/blog/announcements/activity-dashboard/#click-a-chart-land-in-the-logs)

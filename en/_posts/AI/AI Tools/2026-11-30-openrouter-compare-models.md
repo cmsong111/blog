@@ -1,12 +1,12 @@
 ---
-title: "Reading model and usage data from OpenRouter responses"
-description: "Follow a free OpenRouter request from the model ID in your Python code to the model, provider, token counts, and cost recorded for the call."
+title: "Checking the model and token usage in OpenRouter responses"
+description: "Read the model, provider, tokens, and cost from a real OpenRouter call. The Python example uses mock replies to check error handling."
 date: 2026-11-30 12:00:00 +0900
 tags: [ai, llm, rest-api, prompt-engineering]
 alt_url: /posts/openrouter-compare-models/
 ---
 
-> A request to `openrouter/free` can come back with a specific model name you never put in your code. I use a Jekyll release summary to show where to read the model, provider, token counts, and cost for that call.
+> A request to `openrouter/free` can come back with a specific model name you never put in your code. I looked up the model, provider, token counts, and cost of a real browser request. I used mock replies to check how the Python example records results.
 
 > I ran the Python snippets with Python 3.14.7 and OpenAI Python SDK 3.60.0 using mock HTTP responses. The screenshot comes from a separate browser exercise that made a real request through the free router. [OpenAI Python SDK](https://pypi.org/project/openai/3.60.0/)
 {: .prompt-info }
@@ -144,7 +144,7 @@ _Figure 1. The real OpenRouter log for the free-router call made by the browser 
 | --- | --- |
 | `requested_model`, `response_model`, `provider` | The ID I sent, the model that answered, and its provider. |
 | `generation_id` | A reference for finding the same request in OpenRouter. |
-| `usage.prompt_tokens`, `usage.completion_tokens`, `usage.cost` | Input and output tokens and the charge in credits. If usage is absent, the charge is unknown from this response. |
+| `usage.prompt_tokens`, `usage.completion_tokens`, `usage.cost` | Input and output tokens and the charge in credits. If `usage.cost` is absent, the response doesn't tell you the charge. |
 | `finish_reason`, `summary` | Why the model stopped and what it wrote. A `length` finish means it reached the output token limit. |
 
 Two models can count the same input differently because their tokenizers can differ. Compare the usage reported for each individual call, and keep the responding model beside the cost. [OpenRouter usage accounting](https://openrouter.ai/docs/cookbook/administration/usage-accounting)
@@ -157,7 +157,7 @@ Choose two IDs from the [model catalog](https://openrouter.ai/models), check the
 python compare_models.py 'FIRST_MODEL_ID' 'SECOND_MODEL_ID' > results.jsonl
 ```
 
-I tested the failure path by giving the first request a mock HTTP 200 response with `{"choices":[null]}`. The first line showed `status=error` and `error_type=ValueError`. The second request still ran, and its successful response appeared on the following line. The same checks covered a body-level error, a rate limit, clipped output, and a refusal.
+I tested the failure path by giving the first request a mock HTTP 200 response with `{"choices":[null]}`. The first line showed `status=error` and `error_type=ValueError`. The second request still ran, and its successful response appeared on the following line. The same checks covered a body-level error, a rate limit, clipped output, and a refusal. Both replies in the two-model Python test were mocked. The console capture shows one real request from the separate browser exercise.
 
 When both requests succeed, read each summary against the release notes. Ruby 2.7 is the minimum supported version. Check whether both summaries also mention Liquid's highlighted-line selection and all three runtime dependencies, `csv`, `base64`, and `json`. Token and cost figures tell you how each request ran, and the source text lets you check what each summary kept.
 

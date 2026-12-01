@@ -1,5 +1,5 @@
 ---
-title: "Handling truncated JSON and missing fields in OpenRouter"
+title: "Validating OpenRouter structured output with JSON Schema"
 description: "Request JSON Schema output from OpenRouter and use Python to distinguish a truncated completion, malformed JSON, and missing required fields."
 date: 2026-11-30 16:00:00 +0900
 tags: [ai, llm, structured-output, json-schema]
@@ -8,7 +8,7 @@ alt_url: /posts/openrouter-json-schema-structured-output/
 
 > A Chat Completions request can carry a JSON Schema. Before storing the result, check how generation ended and whether the returned JSON contains the fields the application needs. I use the Jekyll 4.4.0 release notes to show which check catches each failure.
 
-> I ran the snippets with Python 3.14.7, OpenAI Python SDK 3.60.0, and jsonschema 4.26.0 against mock HTTP responses. I checked model support in the public endpoint catalog on December 1, 2026. [OpenAI Python SDK](https://pypi.org/project/openai/3.60.0/) · [jsonschema package](https://pypi.org/project/jsonschema/4.26.0/)
+> I ran the snippets with Python 3.14.7, OpenAI Python SDK 3.60.0, and jsonschema 4.26.0 against mock HTTP responses. On December 1, 2026, I fetched the public endpoint catalog to check which parameters GPT-6 Luna supports. [OpenAI Python SDK](https://pypi.org/project/openai/3.60.0/) · [jsonschema package](https://pypi.org/project/jsonschema/4.26.0/)
 {: .prompt-info }
 
 ## Define the format the next program will read
@@ -97,7 +97,7 @@ summary = parse_completion(response.http_response.json())
 
 ## Compare the failures on a fixed response set
 
-I passed mock HTTP responses through the actual OpenAI SDK. The requests contained the schema and the provider parameter requirement. I then changed the returned body to check where a failure was caught.
+I built the GPT-6 Luna completion request with the OpenAI SDK and tested it against local mock HTTP responses. The requests contained the schema and the provider parameter requirement. I then changed the returned body to check where a failure was caught.
 
 | Mock response | Observed result |
 | --- | --- |

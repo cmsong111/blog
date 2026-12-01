@@ -1,5 +1,5 @@
 ---
-title: "OpenRouter 응답에서 잘린 JSON과 누락된 필드 처리하기"
+title: "OpenRouter 구조화 응답을 Python과 JSON 스키마로 검증하기"
 description: "Jekyll 릴리스 노트를 예로 OpenRouter에 JSON 스키마를 보내고, 생성이 잘린 경우와 JSON 문법 오류, 필수 필드 누락을 Python에서 구분합니다."
 date: 2026-11-30 16:00:00 +0900
 tags: [ai, llm, structured-output, json-schema]
@@ -8,7 +8,7 @@ alt_url: /en/posts/openrouter-json-schema-structured-output/
 
 > OpenRouter에 JSON 스키마를 보내도 응답을 그대로 저장하기 전에 확인할 것이 있습니다. Jekyll 릴리스 노트 요약을 예로, 생성이 중간에 멈춘 경우와 필수 필드가 빠진 경우를 Python에서 구분합니다.
 
-> Python 3.14.7, OpenAI Python SDK 3.60.0, jsonschema 4.26.0에서 본문의 코드를 모의 HTTP 응답으로 실행했습니다. 모델 지원 여부는 2026년 12월 1일 공개 엔드포인트 목록에서 확인했습니다. [OpenAI Python SDK](https://pypi.org/project/openai/3.60.0/) · [jsonschema 패키지](https://pypi.org/project/jsonschema/4.26.0/)
+> Python 3.14.7, OpenAI Python SDK 3.60.0, jsonschema 4.26.0에서 본문의 코드를 모의 HTTP 응답으로 실행했습니다. 실제 HTTP 조회는 2026년 12월 1일 공개 엔드포인트 목록을 읽은 요청입니다. GPT-6 Luna의 구조화 출력 지원은 그 목록에서 확인했습니다. [OpenAI Python SDK](https://pypi.org/project/openai/3.60.0/) · [jsonschema 패키지](https://pypi.org/project/jsonschema/4.26.0/)
 {: .prompt-info }
 
 ## 요약을 프로그램에서 읽을 때 필요한 형식
@@ -97,7 +97,7 @@ summary = parse_completion(response.http_response.json())
 
 ## 모의 응답으로 확인한 실패와 실제 검증 범위
 
-실제 OpenAI SDK로 요청을 만들고 모의 HTTP 응답을 돌려줬습니다. 전송된 요청에 `response_format`과 `require_parameters`가 담겼는지 확인하고, 응답은 아래처럼 바꿔 처리 결과를 비교했습니다.
+GPT-6 Luna 생성 요청은 OpenAI SDK로 구성하고 로컬 모의 HTTP 응답으로 검증했습니다. 전송된 요청에 `response_format`과 `require_parameters`가 담겼는지 확인하고, 응답은 아래처럼 바꿔 처리 결과를 비교했습니다.
 
 | 모의 응답 | 실행 결과 |
 | --- | --- |

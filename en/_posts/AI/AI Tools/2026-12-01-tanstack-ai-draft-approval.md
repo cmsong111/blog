@@ -1,5 +1,5 @@
 ---
-title: "Saving release drafts after approval with TanStack AI"
+title: "Saving release drafts with user approval in TanStack AI"
 description: "Preview a TanStack AI tool call in React and inspect what browser storage contains after approval, denial, or a failed write."
 date: 2026-12-01 04:10:00 +0900
 tags: [ai, typescript, tool-calling, frontend]
@@ -21,9 +21,9 @@ I used a single `localStorage` key and displayed the value read from it undernea
 | --- | --- |
 | Keep one draft in the browser where it was approved | Write to `localStorage` in a `.client()` implementation. |
 | Share a draft with a team or access it across devices | Use a server tool that checks access to the target before writing to shared storage. |
-| Pick up a pending approval after a refresh | Store the conversation and run state with chat persistence. |
+| Pick up a pending approval after a refresh | Persist the thread, run, and pending interrupt, then reload the saved state in the client. |
 
-[Client and server tool placement](https://tanstack.com/ai/latest/docs/tools/client-tools) · [Chat persistence](https://tanstack.com/ai/latest/docs/persistence/chat-persistence)
+[Client and server tool placement](https://tanstack.com/ai/latest/docs/tools/client-tools) · [Chat persistence](https://tanstack.com/ai/latest/docs/persistence/chat-persistence#interrupts-survive-a-restart)
 
 ## Share the tool definition and attach the browser implementation
 
@@ -108,8 +108,8 @@ _Figure 1. The fixture's draft is visible in the review card. The browser storag
 ![React approval demo showing the reviewed draft in browser storage after approval](/assets/images/2026-12-01/tanstack-ai-approval-saved.webp)
 _Figure 2. After approval, the storage section shows the same text as the earlier preview._
 
-![React approval demo after denial with an existing draft still visible in browser storage](/assets/images/2026-12-01/tanstack-ai-approval-denied.webp)
-_Figure 3. I seeded a different draft for the denial case. It remained in the slot after I clicked Deny._
+![React demo after denial showing the stored value Existing draft left unchanged and a status that the draft was not saved](/assets/images/2026-12-01/tanstack-ai-approval-denied.webp)
+_Figure 3. After denial, the storage panel reads “Existing draft left unchanged.” The status below says “The draft was not saved.”_
 
 | Scenario I exercised in Chrome | Observed result |
 | --- | --- |

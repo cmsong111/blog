@@ -9,18 +9,18 @@ mermaid: true
 
 > 격리 수준은 이름이 같아도 DB 엔진마다 보장하는 내용이 다릅니다. 이 글에서는 두 개의 세션으로 이상 현상을 직접 재현하고, PostgreSQL과 InnoDB의 MVCC 구현 차이가 REPEATABLE READ 동작을 어떻게 바꾸는지 정리합니다.
 
-> 기준 환경: PostgreSQL 15.4 (기본 격리 수준 READ COMMITTED), MySQL 8.0.34 InnoDB (기본 격리 수준 REPEATABLE READ)
+> PostgreSQL과 MySQL InnoDB를 비교합니다. 두 세션 예제는 Docker의 PostgreSQL 17.11과 MySQL 8.4.13에서 다시 실행했습니다.
 {: .prompt-info }
 
 ## 배경
 
-데이터베이스 수업에서 격리 수준 표를 외울 때는 "REPEATABLE READ에서는 팬텀 리드가 발생할 수 있다" 정도로만 이해했습니다. 그런데 스터디에서 같은 시나리오를 PostgreSQL과 MySQL로 각각 돌려 보니 결과가 달랐습니다. 한쪽은 에러를 던지고, 다른 쪽은 아무 일 없이 커밋되면서 값이 덮어써졌습니다.
+수업에서 격리 수준을 배울 때는 같은 이름이면 같은 동작을 보장한다고 생각했습니다. 두 세션을 열어 보면 차이가 드러납니다. PostgreSQL의 `REPEATABLE READ`는 경쟁 갱신을 거부할 수 있고, InnoDB의 일반 `SELECT`가 이전 값을 읽는 동안에도 `UPDATE`는 현재 행에 적용될 수 있습니다.
 
 원인은 SQL 표준의 격리 수준 정의가 "어떤 이상 현상을 허용하지 않는가"만 규정하고, 구현 방식은 엔진에 맡기기 때문이었습니다. 두 엔진 모두 MVCC(Multi-Version Concurrency Control)를 쓰지만 버전을 저장하는 위치와 쓰기 충돌을 다루는 방식이 다릅니다.
 
 ## 동작 원리
 
-MVCC의 핵심은 **읽기가 쓰기를 막지 않도록 행의 여러 버전을 유지**하고, 각 트랜잭션이 자기 시점에 보여야 할 버전만 고르는 것입니다.
+MVCC의 핵심은 **일반적인 스냅샷 읽기가 쓰기와 함께 진행되도록 행의 여러 버전을 유지**하고, 각 트랜잭션이 자기 시점에 보여야 할 버전만 고르는 것입니다.
 
 ```mermaid
 flowchart TD
@@ -36,7 +36,7 @@ flowchart TD
 
 **InnoDB**는 클러스터드 인덱스의 행을 직접 갱신하고, 이전 값은 undo log에 기록합니다. 각 행에는 숨은 컬럼 `DB_TRX_ID`(마지막 수정 트랜잭션)와 `DB_ROLL_PTR`(undo 레코드 포인터)가 있습니다. 읽기 시점의 Read View로 보이지 않는 버전이면 undo 체인을 따라가 과거 버전을 재구성합니다. 더 이상 필요 없는 undo는 purge 스레드가 정리합니다.
 
-스냅샷을 언제 만드는지도 중요합니다. READ COMMITTED는 **문장마다** 새 스냅샷을, REPEATABLE READ는 **트랜잭션의 첫 읽기 시점**에 만든 스냅샷을 끝까지 사용합니다. `BEGIN` 직후가 아니라 첫 쿼리 시점이라는 점이 실험할 때 자주 헷갈립니다.
+PostgreSQL의 `READ COMMITTED`는 문장마다 새 스냅샷을 사용합니다. `REPEATABLE READ`에서는 트랜잭션 제어문을 제외한 첫 문장에서 스냅샷을 잡습니다. InnoDB의 `READ COMMITTED`는 일관된 읽기마다, `REPEATABLE READ`는 첫 일관된 비잠금 읽기에서 스냅샷을 만듭니다. 두 엔진 모두 자신의 변경은 읽을 수 있습니다. [PostgreSQL 격리 수준](https://www.postgresql.org/docs/15/transaction-iso.html) · [InnoDB 일관된 읽기](https://dev.mysql.com/doc/refman/8.4/en/innodb-consistent-read.html)
 
 ## 비교와 선택 기준
 
@@ -47,11 +47,11 @@ flowchart TD
 | 정리 주체 | VACUUM / autovacuum | purge 스레드 |
 | READ UNCOMMITTED | READ COMMITTED와 동일하게 동작 | Dirty Read 허용 |
 | RR에서 동시 갱신 충돌 | `could not serialize access` 에러 | 최신 커밋 값 기준으로 갱신 진행 |
-| RR에서 팬텀 | 스냅샷 읽기로 방지 | 일반 읽기는 방지, 잠금 읽기는 갭 락으로 방지 |
+| RR에서 팬텀 | 스냅샷 읽기로 방지 | 일반 읽기는 스냅샷, 잠금 범위 읽기는 스캔 구간의 갭·넥스트 키 락으로 방지 |
 
 가장 큰 차이는 **REPEATABLE READ에서 쓰기 충돌을 다루는 방식**입니다. PostgreSQL은 내 스냅샷 이후 다른 트랜잭션이 커밋한 행을 수정하려 하면 트랜잭션을 실패시키고 재시도를 요구합니다. InnoDB는 UPDATE와 `SELECT ... FOR UPDATE`가 스냅샷이 아닌 **최신 커밋 버전(current read)**을 읽기 때문에, 같은 트랜잭션 안에서도 일반 SELECT와 UPDATE가 서로 다른 버전을 보게 됩니다.
 
-**언제 높은 격리 수준을 쓰지 말아야 하는가**도 정리해 두었습니다. PostgreSQL에서 REPEATABLE READ나 SERIALIZABLE을 쓰면 직렬화 실패(SQLSTATE `40001`)가 정상적인 결과로 발생하므로, 애플리케이션에 재시도 로직이 없다면 오히려 장애가 됩니다. 또 긴 REPEATABLE READ 트랜잭션은 오래된 스냅샷을 붙잡아 VACUUM이나 purge를 막고, 테이블 팽창과 undo 증가로 이어집니다. 단순 조회 API에 격리 수준을 올리는 것은 대부분 득보다 실이 큽니다.
+**언제 높은 격리 수준을 쓰지 말아야 하는가**도 정리해 두었습니다. PostgreSQL에서 REPEATABLE READ나 SERIALIZABLE을 쓰면 직렬화 실패(SQLSTATE `40001`)가 정상적인 결과로 발생하므로, 애플리케이션에 재시도 로직이 없다면 오히려 장애가 됩니다. 또 긴 REPEATABLE READ 트랜잭션은 오래된 스냅샷을 붙잡아 VACUUM이나 purge가 오래된 버전을 회수하는 시점을 늦추고, 테이블 팽창과 undo 증가로 이어집니다. 단순 조회 API에 격리 수준을 올리는 것은 대부분 득보다 실이 큽니다.
 
 ## 진단과 적용
 
@@ -98,7 +98,33 @@ UPDATE account SET balance = balance - 500 WHERE id = 1;
 ROLLBACK;
 ```
 
-같은 순서를 MySQL 8.0의 두 세션에서 실행하면 세션 A의 SELECT는 여전히 1000을 보여 주지만, UPDATE는 최신 값 700에서 500을 빼 200으로 커밋됩니다. 이 경우에는 결과가 맞지만, 애플리케이션이 SELECT로 읽은 1000을 기준으로 `SET balance = 500`처럼 계산된 값을 쓰면 세션 B의 차감이 사라집니다. 이것이 InnoDB REPEATABLE READ에서 Lost Update가 가능한 이유입니다.
+PostgreSQL에서 A의 갱신이 실패해 롤백한 뒤에는 B의 차감만 남아 잔액이 `700`이었습니다. MySQL은 아래처럼 각 세션에서 격리 수준을 설정하고 트랜잭션을 시작합니다.
+
+```sql
+-- 세션 B: 트랜잭션 밖에서 초기화 (자동 커밋)
+UPDATE account SET balance = 1000 WHERE id = 1;
+
+-- 세션 A
+SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+START TRANSACTION;
+SELECT balance FROM account WHERE id = 1;
+
+-- 세션 B
+SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+START TRANSACTION;
+UPDATE account SET balance = balance - 300 WHERE id = 1;
+COMMIT;
+
+-- 세션 A
+SELECT balance FROM account WHERE id = 1;
+UPDATE account SET balance = balance - 500 WHERE id = 1;
+COMMIT;
+
+-- 세션 B
+SELECT balance FROM account WHERE id = 1;
+```
+
+이번 실행에서 A의 두 번째 일반 조회도 `1000`이었습니다. 상대 갱신은 현재 값인 `700`에서 500을 빼므로 최종 잔액은 `200`입니다. 초기화하고 같은 순서를 반복하되, A의 갱신을 첫 조회 값으로 계산한 `SET balance = 500`으로 바꿉니다. 최종 잔액이 `500`이 되어 B의 차감이 사라졌습니다.
 
 ```sql
 -- MySQL: 현재 세션의 격리 수준과 활성 트랜잭션 확인
@@ -114,11 +140,11 @@ WHERE backend_xmin IS NOT NULL
 ORDER BY xact_start;
 ```
 
-MySQL에서 Lost Update를 막으려면 읽는 시점에 `SELECT ... FOR UPDATE`로 잠그거나, `version` 컬럼을 둔 낙관적 락을 사용합니다. 잠금 방식이 실제로 어떤 범위를 잠그는지는 [행 잠금·갭 락과 데드락 진단](/posts/row-lock-gap-lock-deadlock-diagnosis/)에서 이어서 다뤘습니다.
+이 차감 예제에서는 상대 갱신으로 두 연산을 보존할 수 있습니다. 읽은 값으로 판단해야 한다면 같은 트랜잭션 안에서 `SELECT ... FOR UPDATE`로 읽고 갱신합니다. 낙관적 락을 적용할 때는 버전 조건을 건 UPDATE의 변경 행 수를 확인합니다. [InnoDB 잠금 범위와 데드락 진단](/posts/row-lock-gap-lock-deadlock-diagnosis/)
 
 ## 운영 함정 및 정리
 
-> 주의: InnoDB REPEATABLE READ에서 `START TRANSACTION` 직후가 아니라 첫 SELECT 시점에 Read View가 생깁니다. 트랜잭션 시작 시점의 스냅샷이 필요하면 `START TRANSACTION WITH CONSISTENT SNAPSHOT`을 사용해야 합니다. 또 `SHOW ENGINE INNODB STATUS`의 `History list length`가 계속 증가한다면 커밋되지 않은 긴 트랜잭션이 purge를 막고 있다는 신호입니다.
+> 주의: InnoDB REPEATABLE READ에서 `START TRANSACTION` 직후가 아니라 첫 일관된 비잠금 읽기 시점에 Read View가 생깁니다. 트랜잭션 시작 시점의 스냅샷이 필요하면 `START TRANSACTION WITH CONSISTENT SNAPSHOT`을 사용해야 합니다. 또 `SHOW ENGINE INNODB STATUS`의 `History list length`가 계속 증가한다면 purge 지연을 살펴볼 신호입니다. 쓰기 부하와 오래 유지된 스냅샷을 함께 확인합니다.
 {: .prompt-warning }
 
 격리 수준은 표를 외우는 것보다 "내 엔진에서 스냅샷이 언제 만들어지고, 쓰기 충돌 시 무엇을 하는가"를 아는 것이 훨씬 실용적이었습니다.

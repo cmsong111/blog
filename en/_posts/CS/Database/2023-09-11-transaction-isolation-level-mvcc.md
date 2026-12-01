@@ -9,12 +9,12 @@ mermaid: true
 
 > Two databases can share the exact same isolation level name and still give you completely different concurrency guarantees. This post reproduces read and write anomalies across two sessions and explains why PostgreSQL and InnoDB handle `REPEATABLE READ` differently under the hood.
 
-> Tested with PostgreSQL 15.4 (default: `READ COMMITTED`) and MySQL 8.0.34 InnoDB (default: `REPEATABLE READ`).
+> The comparison uses PostgreSQL and MySQL InnoDB. I reran the two-session examples on PostgreSQL 17.11 and MySQL 8.4.13 in isolated containers.
 {: .prompt-info }
 
 ## Background
 
-When I first memorized the SQL isolation level matrix in a database class, my takeaway was simple: "`REPEATABLE READ` prevents non-repeatable reads, though phantom reads can still happen." Later, I ran the exact same two-session test script against PostgreSQL and MySQL in a study group, and the two engines produced opposite outcomes. PostgreSQL aborted the transaction with a serialization error, while MySQL committed silently and overwrote the value.
+When I first learned the isolation matrix, I expected the same isolation name to behave the same way in both databases. A two-session test exposes a difference: PostgreSQL can reject a concurrent update at `REPEATABLE READ`, while InnoDB can update the current row even when a plain `SELECT` still sees its earlier value.
 
 That discrepancy exists because the SQL standard only specifies which anomalies an isolation level must forbid—it leaves the storage and concurrency mechanism up to each engine. Both PostgreSQL and InnoDB rely on MVCC (Multi-Version Concurrency Control), yet they store old row versions in different places and resolve concurrent write conflicts in fundamentally different ways.
 
@@ -36,7 +36,7 @@ flowchart TD
 
 **InnoDB** updates the row directly inside the clustered index and writes the previous version to the undo log. Every row carries two hidden system columns: `DB_TRX_ID` (the last transaction that modified the row) and `DB_ROLL_PTR` (a pointer to the previous record in the undo log). When a query reads a row whose `DB_TRX_ID` isn't visible to its Read View, InnoDB walks the undo chain backward until it reconstructs a visible version. Once no active Read View needs those old records, background purge threads clean them up.
 
-Snapshot timing also matters more than most people expect. Under `READ COMMITTED`, the engine takes a fresh snapshot **for every statement**. Under `REPEATABLE READ`, it creates one snapshot **at the first read statement** and reuses it until the transaction ends. Note that the snapshot isn't created at `BEGIN`—it starts on the first query, which trips people up constantly when running two-session experiments.
+PostgreSQL `READ COMMITTED` takes a new snapshot for each statement. At `REPEATABLE READ`, it uses the snapshot from its first non-transaction-control statement. InnoDB takes a new snapshot for each consistent read at `READ COMMITTED` and reuses the first consistent nonlocking read’s snapshot at `REPEATABLE READ`. A transaction can see its own writes. [PostgreSQL transaction isolation](https://www.postgresql.org/docs/15/transaction-iso.html) · [InnoDB consistent reads](https://dev.mysql.com/doc/refman/8.4/en/innodb-consistent-read.html)
 
 ## PostgreSQL vs. InnoDB comparison
 
@@ -47,11 +47,11 @@ Snapshot timing also matters more than most people expect. Under `READ COMMITTED
 | Cleanup mechanism | `VACUUM` / `autovacuum` | Purge threads |
 | `READ UNCOMMITTED` | Behaves like `READ COMMITTED` | Allows dirty reads |
 | Concurrent update conflict in RR | Throws `could not serialize access` | Updates against latest committed row |
-| Phantoms in RR | Prevented by snapshot reads | Snapshot reads prevent them; locking reads use gap locks |
+| Phantoms in RR | Prevented by snapshot reads | Snapshot reads prevent them; locking range scans can protect the scanned gaps with gap or next-key locks |
 
 The biggest behavioral split shows up in **how `REPEATABLE READ` handles concurrent write conflicts**. In PostgreSQL, if your transaction tries to update a row that another transaction committed after your snapshot was taken, PostgreSQL rejects the update and asks the application to retry. In InnoDB, plain `SELECT` uses the Read View (consistent read), whereas `UPDATE` and `SELECT ... FOR UPDATE` perform a **current read** against the latest committed version. That means a plain `SELECT` and an `UPDATE` inside the same InnoDB transaction can see two different versions of the same row.
 
-**When not to raise the isolation level:** Switching PostgreSQL to `REPEATABLE READ` or `SERIALIZABLE` makes serialization failures (`SQLSTATE 40001`) a normal part of operation. If your application doesn't have retry logic for `40001`, raising the isolation level turns concurrency into user-facing errors. Long-running `REPEATABLE READ` transactions also pin old snapshots, blocking `VACUUM` in PostgreSQL or purge in InnoDB and driving table bloat or undo log growth. Bumping the isolation level on simple read-only APIs usually hurts more than it helps.
+**When not to raise the isolation level:** Switching PostgreSQL to `REPEATABLE READ` or `SERIALIZABLE` makes serialization failures (`SQLSTATE 40001`) a normal part of operation. If your application doesn't have retry logic for `40001`, raising the isolation level turns concurrency into user-facing errors. Long-running `REPEATABLE READ` transactions also pin old snapshots, delaying removal of old row versions by `VACUUM` or InnoDB purge and driving table bloat or undo log growth. Bumping the isolation level on simple read-only APIs usually hurts more than it helps.
 
 ## Reproducing anomalies locally
 
@@ -98,7 +98,33 @@ UPDATE account SET balance = balance - 500 WHERE id = 1;
 ROLLBACK;
 ```
 
-Now run the exact same sequence in MySQL 8.0 InnoDB. Session A's `SELECT` continues to show `1000`, yet its `UPDATE` performs a current read on the latest committed value (`700`), subtracts `500`, and commits `200`. While relative arithmetic (`balance - 500`) survives here, most application code reads `1000` into memory, computes `1000 - 500 = 500`, and sends `SET balance = 500`. That silently wipes out Session B's `-300` deduction—a classic Lost Update under InnoDB `REPEATABLE READ`.
+After PostgreSQL rejects the update and A rolls back, B’s deduction remains and the balance is `700`. In MySQL, issue the following statements in the labeled sessions.
+
+```sql
+-- Session B: reset outside a transaction (autocommit)
+UPDATE account SET balance = 1000 WHERE id = 1;
+
+-- Session A
+SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+START TRANSACTION;
+SELECT balance FROM account WHERE id = 1;
+
+-- Session B
+SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+START TRANSACTION;
+UPDATE account SET balance = balance - 300 WHERE id = 1;
+COMMIT;
+
+-- Session A
+SELECT balance FROM account WHERE id = 1;
+UPDATE account SET balance = balance - 500 WHERE id = 1;
+COMMIT;
+
+-- Session B
+SELECT balance FROM account WHERE id = 1;
+```
+
+In this run, the plain reads in A both showed `1000`. The relative update used the current value of `700`, so the final balance was `200`. Reset the row and repeat with A writing `SET balance = 500` based on its first read. The final balance is then `500`, losing B’s deduction.
 
 You can inspect active snapshots and long-running transactions on both engines with these diagnostic queries:
 
@@ -116,11 +142,11 @@ WHERE backend_xmin IS NOT NULL
 ORDER BY xact_start;
 ```
 
-To prevent Lost Updates in MySQL, either lock the row when reading it via `SELECT ... FOR UPDATE` or use optimistic locking with a `version` column. For a closer look at what range those locks actually hold, see [InnoDB row locks, next-key locks, and deadlock diagnosis](/en/posts/row-lock-gap-lock-deadlock-diagnosis/).
+The relative update preserves both deductions in this example. For a read-dependent decision, lock the row with `SELECT ... FOR UPDATE` and write in the same transaction. With an optimistic version check, verify the affected row count. See [InnoDB lock ranges and deadlock diagnosis](/en/posts/row-lock-gap-lock-deadlock-diagnosis/).
 
 ## Production pitfalls and checklist
 
-> Under InnoDB `REPEATABLE READ`, the Read View isn't created at `START TRANSACTION`—it's created on the first `SELECT`. If you need a snapshot anchored to the exact start of the transaction, run `START TRANSACTION WITH CONSISTENT SNAPSHOT`. Also watch `History list length` in `SHOW ENGINE INNODB STATUS`: a steadily climbing number means a long-running uncommitted transaction is holding back purge.
+> Under InnoDB `REPEATABLE READ`, the Read View isn't created at `START TRANSACTION`—it starts on the first consistent nonlocking read. If you need a snapshot anchored to the exact start of the transaction, run `START TRANSACTION WITH CONSISTENT SNAPSHOT`. Also watch `History list length` in `SHOW ENGINE INNODB STATUS`: a rising value indicates purge lag. Both a heavy write workload and long-lived snapshots can contribute.
 {: .prompt-warning }
 
 Knowing when your engine takes a snapshot and what it does on a write conflict is far more useful than memorizing the textbook isolation table. Before shipping concurrent write paths, I check these four items:

@@ -1,5 +1,5 @@
 ---
-title: "TanStack AI로 React에 릴리스 노트 요약 스트리밍하기"
+title: "TanStack AI로 릴리스 노트 요약을 React에 스트리밍하기"
 description: "Next.js에서 TanStack AI와 로컬 Ollama를 연결하고, 실제 요약이 React 화면에 나뉘어 표시되는 과정을 확인합니다."
 date: 2026-12-01 04:00:00 +0900
 tags: [ai, typescript, sse, frontend]
@@ -15,7 +15,7 @@ alt_url: /en/posts/tanstack-ai-react-streaming/
 
 [Vercel AI SDK로 릴리스 노트를 스트리밍했을 때](/posts/vercel-ai-sdk-openrouter-streaming/)는 Next.js 서버가 OpenRouter의 응답을 브라우저에 전달했습니다. 이번에도 Next.js를 두고, 서버 응답을 TanStack AI의 SSE 형식으로 보냈습니다. React의 `useChat`은 `fetchServerSentEvents('/api/chat')`로 연결합니다. Next.js에서 시작하는 경우 `app/api/chat/route.ts`가 연결 지점입니다. [TanStack AI 빠른 시작](https://tanstack.com/ai/latest/docs/getting-started/quick-start)
 
-React와 Ollama 사이에는 요청과 응답을 잇는 서버가 있습니다. React는 대화 메시지를 `POST /api/chat`으로 보냅니다. 서버의 Ollama 어댑터가 모델에 요청하고, `chat()`이 반환한 이벤트를 `toServerSentEventsResponse()`가 AG-UI 이벤트를 SSE로 인코딩해 HTTP 응답에 씁니다. 브라우저에서는 같은 요청의 응답으로 들어오는 조각이 `messages`에 합쳐집니다. [전송 문서](https://tanstack.com/ai/latest/docs/transports/overview)
+React와 Ollama 사이에는 요청과 응답을 잇는 서버가 있습니다. React는 대화 메시지를 `POST /api/chat`으로 보냅니다. 서버의 Ollama 어댑터가 모델에 요청하고, `chat()`이 반환한 AG-UI 이벤트를 `toServerSentEventsResponse()`로 SSE에 인코딩해 HTTP 응답으로 보냅니다. 브라우저에서는 같은 요청의 응답으로 들어오는 조각이 `messages`에 합쳐집니다. [전송 문서](https://tanstack.com/ai/latest/docs/transports/overview)
 
 | 상황 | 이 예제에서 쓰는 방식 |
 | --- | --- |

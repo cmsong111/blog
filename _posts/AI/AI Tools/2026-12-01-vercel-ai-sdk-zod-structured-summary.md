@@ -9,12 +9,13 @@ alt_url: /en/posts/vercel-ai-sdk-zod-structured-summary/
 > Jekyll 4.4.0 릴리스 노트를 구조화된 객체로 요약해 봤습니다. 미리보기에 쓸 부분 출력과 저장에 쓸 최종 객체를 나누고, Zod가 오류를 잡는 시점을 확인했습니다.
 
 > Node.js 22.23.3, Vercel AI SDK `7.0.185`, Zod `4.6.7`에서 확인했습니다. 모델 응답은 SDK의 `MockLanguageModelV4`에 고정된 JSON 조각을 넣어 재현했습니다. 외부 모델 호출 없이 SDK의 스트림 처리와 Zod 검증을 확인한 결과입니다. [AI SDK 테스트 도구](https://ai-sdk.dev/docs/ai-sdk-core/testing)
+{: .prompt-info }
 
 ## 릴리스 노트 한 건의 출력 계약 정하기
 
 Jekyll 4.4.0에서 Ruby 최소 버전은 2.7로 올라갔습니다. Liquid에서 코드 블록의 강조 줄을 지정할 수 있게 됐고, `csv`, `base64`, `json`이 런타임 의존성에 포함됐습니다. 이 내용을 화면에 보여줄 때는 일반 변경 목록과 호환성 변경 목록을 따로 꺼낼 수 있으면 편합니다. [Jekyll 4.4.0 릴리스](https://github.com/jekyll/jekyll/releases/tag/v4.4.0)
 
-[OpenRouter 응답을 직접 파싱한 실습](/posts/openrouter-json-schema-structured-output/)과 동일하게 세 필드를 사용했습니다. `version`은 문자열, `features`와 `breaking_changes`는 문자열 배열입니다. 세 키가 모두 있어야 하고, 해당 사항이 없으면 빈 배열을 반환하도록 했습니다. 정의에 없는 키까지 거부할 수 있게 `z.strictObject`를 선택했습니다. 이렇게 두면 버전을 숫자로 받거나 호환성 목록에 문자열 하나를 받는 경우도 계약 위반으로 다룰 수 있습니다. [Zod 객체 스키마](https://zod.dev/api#zstrictobject)
+[OpenRouter 응답을 직접 파싱한 실습](/posts/openrouter-json-schema-structured-output/)과 동일하게 세 필드를 사용했습니다. `version`은 문자열, `features`와 `breaking_changes`는 문자열 배열입니다. 세 키가 모두 있어야 하고, 해당 사항이 없으면 빈 배열을 반환하도록 했습니다. 정의에 없는 키까지 거부할 수 있게 `z.strictObject`를 선택했습니다. 이렇게 두면 버전을 숫자로 받거나 호환성 목록에 문자열 하나를 받는 경우도 계약 위반으로 다룰 수 있습니다. [Zod 객체 스키마](https://zod.dev/api?id=zstrictobject)
 
 ## SDK가 스키마를 사용하는 두 시점
 

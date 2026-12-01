@@ -1,14 +1,14 @@
 ---
-title: "OpenRouter에서 제공업체 순서와 대체 모델 정하기"
-description: "OpenRouter에서 제공업체 순서와 허용 범위를 정하고 대체 모델을 지정하는 요청을 구성합니다. 공개 엔드포인트와 모의 응답에서 실제 경로를 확인할 필드를 짚습니다."
+title: "OpenRouter에서 제공업체 우선순위와 모델 폴백 설정하기"
+description: "OpenRouter에서 제공업체 순서와 허용 범위를 정하고 대체 모델을 지정하는 요청을 구성합니다. 공개 엔드포인트 목록에서 제공업체 태그를 찾고 모의 응답에서 모델과 제공업체를 읽습니다."
 date: 2026-11-30 14:00:00 +0900
 tags: [ai, llm, architecture, rest-api]
 alt_url: /en/posts/openrouter-provider-routing-and-model-fallbacks/
 ---
 
-> OpenRouter에서 같은 모델의 제공업체가 바뀌는 경우와 다른 모델로 폴백하는 경우를 구분합니다. Jekyll 릴리스 노트 요약 요청을 두 가지로 구성하고, 응답에서 실제로 선택된 모델과 제공업체를 읽습니다.
+> 같은 모델을 실행할 제공업체의 우선순위와 다른 모델로 넘어갈 순서를 각각 설정했습니다. OpenRouter의 공개 목록에서 제공업체 태그를 찾고, 생성 요청 두 가지는 모의 응답으로 검증했습니다.
 
-> 공개 엔드포인트 목록은 2026년 12월 1일 확인했습니다. Bash와 jq 1.7.1에서 본문의 요청 구성과 응답 처리를 실행했고, curl의 HTTP 응답은 모의 데이터로 대체했습니다. 명령을 실제로 보낼 때는 curl 7.76 이상이 필요합니다.
+> 공개 엔드포인트 목록은 2026년 12월 1일 인증 없이 GET으로 조회했습니다. 생성 요청의 본문 구성과 응답 처리는 Bash와 jq 1.7.1에서 모의 curl로 실행했습니다. 명령을 실제로 보낼 때는 curl 7.76 이상이 필요합니다.
 {: .prompt-info }
 
 ## 모델과 제공업체를 따로 기록하는 이유
@@ -72,7 +72,7 @@ jq -n --rawfile notes release-notes.md '{
 }' | openrouter_chat
 ```
 
-모의 테스트에서는 첫 요청에 Crusoe가 실행한 Gemma 응답을, 둘째에는 Gemini 응답을 넣었습니다. 요청 본문에는 의도한 제공업체 목록과 모델 순서가 각각 들어갔고, 두 결과에서 `model`과 `provider`를 읽었습니다. HTTP 503을 흉내 낸 응답에서는 오류 본문과 실패 종료 코드가 남았습니다. HTTP 200의 선택지에 넣은 오류도 출력의 `error`에 나타났습니다. `--fail-with-body`는 HTTP 오류에서 본문을 유지하고, `pipefail`은 앞선 명령의 실패가 파이프라인의 종료 코드에 반영되게 합니다. OpenRouter의 실제 장애 전환은 인증된 요청의 기록에서 확인해야 합니다. [curl 옵션 설명](https://curl.se/docs/manpage.html#--fail-with-body) · [OpenRouter 오류 형식](https://openrouter.ai/docs/api_reference/errors-and-debugging)
+모의 테스트에서는 첫 요청에 Crusoe가 실행한 Gemma 응답을, 둘째에는 Gemini 응답을 넣었습니다. 요청 본문에는 의도한 제공업체 목록과 모델 순서가 각각 들어갔고, 두 결과에서 `model`과 `provider`를 읽었습니다. HTTP 503 사례에서는 모의 curl이 오류 본문과 실패 종료 코드를 반환했습니다. HTTP 200의 선택지에 넣은 오류도 출력의 `error`에 나타났습니다. `--fail-with-body`는 HTTP 오류에서 본문을 유지하고, `pipefail`은 앞선 명령의 실패가 파이프라인의 종료 코드에 반영되게 합니다. OpenRouter의 실제 장애 전환은 인증된 요청의 기록에서 확인해야 합니다. [curl 옵션 설명](https://curl.se/docs/manpage.html#--fail-with-body) · [OpenRouter 오류 형식](https://openrouter.ai/docs/api_reference/errors-and-debugging)
 
 ## 폴백을 켜기 전에 확인할 조건
 

@@ -1,5 +1,5 @@
 ---
-title: "Catching missing facts in JSON summaries with Promptfoo"
+title: "Testing JSON summary checks with Promptfoo Echo"
 description: "Feed fixed responses to Promptfoo Echo to verify that schema errors and missing release facts fail the right checks in a local run."
 date: 2026-12-02 00:30:00 +0900
 tags: [ai, structured-output, testing, ci-cd]
@@ -13,7 +13,7 @@ alt_url: /posts/promptfoo-json-summary-checks/
 
 ## Give structure and release facts their own checks
 
-In my [OpenRouter JSON Schema example](/en/posts/openrouter-json-schema-structured-output/), I checked whether the response fit the structure the application consumed. This time the input is the Jekyll 4.4.0 release note, which raised the minimum Ruby version to 2.7. The shape permits an empty array because some releases have no breaking changes. For this release, the empty array would hide a compatibility requirement. [Jekyll 4.4.0 release notes](https://github.com/jekyll/jekyll/releases/tag/v4.4.0)
+In my [OpenRouter JSON Schema example](/en/posts/openrouter-json-schema-structured-output/), I passed mock HTTP responses through the SDK to test the Python validation. This time the input is the Jekyll 4.4.0 release note, which raised the minimum Ruby version to 2.7. The shape permits an empty array because some releases have no breaking changes. For this release, the empty array would hide a compatibility requirement. [Jekyll 4.4.0 release notes](https://github.com/jekyll/jekyll/releases/tag/v4.4.0)
 
 My [live Ollama comparison](/en/posts/promptfoo-release-summary-eval/) produced an output that put the Ruby requirement in a different field. Here I control the output so I can change one thing at a time and check that the intended assertion fails. The two experiments use the same schema and JavaScript files. [Promptfoo JSON evaluation](https://www.promptfoo.dev/docs/guides/evaluate-json/)
 
@@ -34,7 +34,7 @@ In `summary.schema.json`, I require the version, feature list, and breaking chan
 }
 ```
 
-The function in `release-facts.cjs` receives the output and `vars.expected`. It parses the output, compares the version, and looks for the expected feature terms. This excerpt handles the breaking changes list. The Jekyll case sets `breakingTerm` to `Ruby 2.7`. Cases without that key require an empty list. `result(failures)` returns `{ pass, score, reason }` with a reason based on the accumulated failures. [JavaScript assertion return values](https://www.promptfoo.dev/docs/configuration/expected-outputs/#javascript)
+Promptfoo calls the exported function in `release-facts.cjs` with `(output, context)`. The function parses the output and checks the version and feature terms against `context.vars.expected`. This excerpt handles the breaking changes list. The Jekyll case sets `breakingTerm` to `Ruby 2.7`. Cases without that key require an empty list. `result(failures)` returns `{ pass, score, reason }` with a reason based on the accumulated failures. [JavaScript assertion return values](https://www.promptfoo.dev/docs/configuration/expected-outputs/javascript/#external-script)
 
 ```javascript
 // release-facts.cjs — breaking changes check
@@ -99,7 +99,7 @@ npx --no-install promptfoo eval -c echo.yaml \
   --filter-pattern '^Known good$' --no-cache --no-table --no-write
 ```
 
-I put the eval command and a line that prints `continued after eval` in a local Bash script with `set -e`. The good case returned `0` and reached the print statement. The mixed run returned `100` and stopped before it. That reproduces the exit behavior a shell-based CI step would see. Keep the command's exit status and the exported result. In each result cell, `gradingResult.componentResults` gives you the `pass` flag and `reason` for each assertion. The aggregate pass rate can stay the same while a different condition starts failing. This is the field I would inspect before changing the rule. [CLI exit codes](https://www.promptfoo.dev/docs/usage/command-line/#exit-codes)
+I put the eval command and a line that prints `continued after eval` in a local Bash script with `set -e`. The good case returned `0` and reached the print statement. The mixed run returned `100` and stopped before it. That reproduces the exit behavior a shell-based CI step would see. Keep the command's exit status and the exported result. In each result cell, `gradingResult.componentResults` gives you the `pass` flag and `reason` for each assertion. The aggregate pass rate can stay the same while a different condition starts failing. This is the field I would inspect before changing the rule. [CLI exit codes](https://www.promptfoo.dev/docs/usage/command-line/#promptfoo-eval)
 
 ![Local shell logs showing exit status 0 and continuation for a passing Echo test, and exit status 100 for the mixed evaluation](/assets/images/2026-12-02/promptfoo-echo-exit.webp)
 _Figure 2. Output from the local Bash run. Only the passing case reached the line after the eval command._

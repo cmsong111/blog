@@ -13,7 +13,7 @@ alt_url: /posts/promptfoo-release-summary-eval/
 
 ## Give both prompts the same release notes
 
-When I [streamed a Jekyll summary into React](/en/posts/tanstack-ai-react-streaming/), the model skipped the Ruby 2.7 minimum. I wanted to see whether instructions about versions and dependencies would help. Promptfoo takes the templates under `prompts`, the model under `providers`, and the inputs and expected values under `tests`. With one provider, I get a column per prompt and a row per input. [Promptfoo quick start](https://www.promptfoo.dev/docs/getting-started/) · [Web viewer](https://www.promptfoo.dev/docs/usage/web-ui/)
+When I [streamed a Jekyll summary into React](/en/posts/tanstack-ai-react-streaming/), SmolLM2 skipped the Ruby 2.7 minimum. For this comparison, I reused the same Jekyll excerpt and ran both prompts on Qwen2.5 1.5B. Promptfoo takes the templates under `prompts`, the model under `providers`, and the inputs and expected values under `tests`. With one provider, I get a column per prompt and a row per input. [Promptfoo quick start](https://www.promptfoo.dev/docs/getting-started/) · [Web viewer](https://www.promptfoo.dev/docs/usage/web-ui/)
 
 I used two inputs. Jekyll 4.4.0 raised the Ruby minimum, let users select the lines that Liquid highlights in a code block, and added `csv`, `base64`, and `json` as explicit runtime dependencies. The second input describes a synthetic 1.2.0 release that adds CSV export and has no breaking changes. The Jekyll case checks where the runtime requirement goes. The synthetic case checks what the model does with an empty category. [Jekyll 4.4.0 release notes](https://github.com/jekyll/jekyll/releases/tag/v4.4.0)
 
@@ -78,17 +78,17 @@ I ran one request at a time and disabled the Promptfoo cache to generate a fresh
 
 ## Read the four real model responses
 
-The Ollama log showed four `POST /api/chat` requests, all HTTP 200. All four outputs parsed as JSON. The evaluation recorded **1 pass, 3 failures, and 0 errors**. The CLI returned `100` because the outputs failed checks. The HTTP status tells me whether I received a response. The assertion results tell me what that response contains. [CLI exit codes](https://www.promptfoo.dev/docs/usage/command-line/#exit-codes)
+The Ollama log showed four `POST /api/chat` requests, all HTTP 200. All four outputs parsed as JSON. The evaluation recorded **1 pass, 3 failures, and 0 errors**. The CLI returned `100` because the outputs failed checks. The HTTP status tells me whether I received a response. The assertion results tell me what that response contains. [CLI exit codes](https://www.promptfoo.dev/docs/usage/command-line/#promptfoo-eval)
 
 | Input | Short instruction | Detailed instruction |
 | --- | --- | --- |
 | Jekyll 4.4.0 | Passed the schema. It put Ruby 2.7 in `features` and left `breaking_changes` empty. | It placed the runtime in breaking changes and used object elements in the arrays. Both assertions failed. |
 | Synthetic CSV export 1.2.0 | Passed both checks with a CSV export feature and an empty `breaking_changes` array. | It returned object elements and put version 1.1.0 in breaking changes, even though the input never mentioned it. Both assertions failed. |
 
-![Promptfoo live evaluation with the Jekyll Ruby requirement failure beside the detailed prompt's array type error](/assets/images/2026-12-02/promptfoo-live-comparison.webp)
-_Figure 1. The local Promptfoo viewer shows real responses from Ollama. The Jekyll row shows a factual failure in the first column and a schema failure in the second._
+![Promptfoo results showing Ruby 2.7 in features for the short prompt and a string type error at features[0] for the detailed prompt](/assets/images/2026-12-02/promptfoo-live-comparison.webp)
+_Figure 1. The local Promptfoo viewer shows real responses from Ollama. In the Jekyll row, the left cell leaves Ruby 2.7 out of breaking changes. The right cell fails the schema because its first feature is an object._
 
-The detailed Jekyll answer contained Ruby and 2.7 as separate values in an object. My fact check expects a list of strings. Once the schema fails, I open the output before interpreting its missing-term messages. The short Jekyll answer has the right shape, so its factual failure points to the field I should inspect.
+I checked the full responses in `live-results.json`. The detailed Jekyll answer contained Ruby and 2.7 as separate values in a breaking-change object. The detailed response to the synthetic CSV release added version 1.1.0, which was absent from the source. My fact check expects a list of strings. Once the schema fails, I open the output before interpreting its missing-term messages. The short Jekyll answer has the right shape, so its factual failure points to the field I should inspect.
 
 ## Use the failure to pick the next test
 

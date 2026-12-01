@@ -13,7 +13,7 @@ alt_url: /en/posts/promptfoo-release-summary-eval/
 
 ## 같은 모델에 같은 릴리스 노트 보내기
 
-[TanStack AI로 React에 요약을 표시한 예제](/posts/tanstack-ai-react-streaming/)에서 모델이 Ruby 2.7 최소 지원 조건을 빠뜨렸습니다. 프롬프트에 버전과 의존성을 구체적으로 적으면 이런 누락이 줄어드는지 보고 싶었습니다. Promptfoo의 `prompts`에 비교할 템플릿을, `providers`에 모델을, `tests`에 입력과 기대값을 둡니다. 결과표에서는 프롬프트마다 한 열이 생기고 테스트 입력마다 한 행이 생깁니다. [Promptfoo 빠른 시작](https://www.promptfoo.dev/docs/getting-started/) · [웹 뷰어](https://www.promptfoo.dev/docs/usage/web-ui/)
+[TanStack AI로 React에 요약을 표시한 예제](/posts/tanstack-ai-react-streaming/)에서는 SmolLM2가 Ruby 2.7 최소 지원 조건을 빠뜨렸습니다. 이번에는 같은 Jekyll 발췌문을 사용하고, 두 프롬프트 모두 Qwen2.5 1.5B로 평가했습니다. Promptfoo의 `prompts`에 비교할 템플릿을, `providers`에 모델을, `tests`에 입력과 기대값을 둡니다. 결과표에서는 프롬프트마다 한 열이 생기고 테스트 입력마다 한 행이 생깁니다. [Promptfoo 빠른 시작](https://www.promptfoo.dev/docs/getting-started/) · [웹 뷰어](https://www.promptfoo.dev/docs/usage/web-ui/)
 
 입력은 두 개입니다. Jekyll 4.4.0에는 Ruby 최소 버전 변경, Liquid의 강조 줄 선택, `csv`·`base64`·`json` 의존성이 있습니다. 두 번째 입력은 CSV 내보내기만 추가한 가상 1.2.0 릴리스입니다. 이 사례에서는 `breaking_changes`가 비어 있어야 합니다. 두 입력 모두 같은 모델과 같은 검사에 넣었습니다. [Jekyll 4.4.0 릴리스](https://github.com/jekyll/jekyll/releases/tag/v4.4.0)
 
@@ -76,17 +76,17 @@ npx --no-install promptfoo view
 
 ## 실제 요청 네 건을 결과표에서 읽기
 
-Ollama 로그에는 `POST /api/chat` 네 건이 모두 HTTP 200으로 남았습니다. 네 출력 모두 JSON으로 파싱됐고, 평가는 **1통과·3실패·0오류**였습니다. 결과표의 실패 세 건은 모두 응답에 적용한 assertion에서 나왔습니다. 검사 실패가 있어 CLI는 종료 코드 `100`을 반환했습니다. [CLI 종료 코드](https://www.promptfoo.dev/docs/usage/command-line/#exit-codes)
+Ollama 로그에는 `POST /api/chat` 네 건이 모두 HTTP 200으로 남았습니다. 네 출력 모두 JSON으로 파싱됐고, 평가는 **1통과·3실패·0오류**였습니다. 결과표의 실패 세 건은 모두 응답에 적용한 assertion에서 나왔습니다. 검사 실패가 있어 CLI는 종료 코드 `100`을 반환했습니다. [CLI 종료 코드](https://www.promptfoo.dev/docs/usage/command-line/#promptfoo-eval)
 
 | 입력 | 짧은 프롬프트 | 상세 프롬프트 |
 | --- | --- | --- |
 | Jekyll 4.4.0 | 스키마 통과. Ruby 2.7을 `features`에 넣고 `breaking_changes`를 비웠습니다. | 런타임을 호환성 변경에 넣었지만 배열 원소가 객체였습니다. 스키마와 필수 사실 검사 모두 실패했습니다. |
 | 가상 CSV 내보내기 1.2.0 | `features`에 CSV 내보내기를 넣고 `breaking_changes`를 비워 두 검사 모두 통과했습니다. | 객체 배열을 반환하고 원문에 없는 1.1.0을 호환성 변경에 넣었습니다. 두 검사 모두 실패했습니다. |
 
-![Promptfoo 실제 평가 결과표에서 Jekyll의 Ruby 요구 사항 누락과 상세 프롬프트의 문자열 배열 오류가 나란히 표시된 화면](/assets/images/2026-12-02/promptfoo-live-comparison.webp)
-_그림 1. Promptfoo 로컬 뷰어에 표시된 실제 Ollama 응답입니다. 짧은 프롬프트는 Jekyll의 사실 검사에서, 상세 프롬프트는 두 입력의 스키마 검사에서도 실패했습니다._
+![짧은 프롬프트는 Ruby 2.7을 기능 목록에 넣었고 상세 프롬프트는 기능 목록의 첫 원소가 문자열이어야 한다는 오류를 낸 Promptfoo 결과표](/assets/images/2026-12-02/promptfoo-live-comparison.webp)
+_그림 1. 실제 Ollama 응답의 검사 결과입니다. Jekyll 행에서 왼쪽은 호환성 변경에 Ruby 2.7이 빠졌고, 오른쪽은 기능 목록의 첫 원소가 문자열이 아니어서 스키마 검사를 통과하지 못했습니다._
 
-Jekyll의 상세 프롬프트는 Ruby와 2.7을 별도 키로 반환했습니다. 사실 검사는 문자열 배열을 전제로 하므로 이때 나온 누락 메시지를 그대로 해석하기 어렵습니다. 먼저 스키마 오류를 보고 응답 객체를 열어 확인했습니다. 반면 짧은 프롬프트의 응답은 형태가 맞았으므로 필수 사실 검사에서 잘못 들어간 필드를 좁힐 수 있었습니다.
+내보낸 `live-results.json`에서 전체 응답을 확인했습니다. 상세 프롬프트는 Jekyll의 호환성 변경 객체에서 Ruby와 2.7을 별도 필드의 값으로 반환했고, 가상 CSV 릴리스에는 원문에 없는 1.1.0을 넣었습니다. 사실 검사는 문자열 배열을 전제로 하므로 이때 나온 누락 메시지를 그대로 해석하기 어렵습니다. 먼저 스키마 오류를 보고 응답 객체를 열어 확인했습니다. 반면 짧은 프롬프트의 응답은 형태가 맞았으므로 필수 사실 검사에서 잘못 들어간 필드를 좁힐 수 있었습니다.
 
 ## 결과표를 보고 다음 실험 고르기
 

@@ -1,12 +1,12 @@
 ---
-title: "LiteLLM 모델 폴백의 호출 순서 확인하기"
+title: "LiteLLM에서 기본 모델 재시도와 폴백 순서 확인하기"
 description: "모의 상위 서버에서 오류를 반환하고 LiteLLM이 대체 모델을 선택하는 과정을 응답 헤더와 호출 기록에서 확인합니다."
 date: 2026-12-01 03:10:00 +0900
 tags: [ai, llm, architecture, rest-api]
 alt_url: /en/posts/litellm-model-fallback/
 ---
 
-> LiteLLM에 요약을 요청했더니 기본 모델을 가리키는 경로는 503을 반환했고, 대체 모델의 응답이 돌아왔습니다. 재시도 설정을 바꿨을 때 호출 순서가 어떻게 달라졌는지 상위 서버 로그와 응답 헤더를 대조했습니다.
+> 실행 중인 LiteLLM Proxy에 요약을 요청했습니다. 로컬 모의 서버는 기본 경로에서 503을, 대체 경로에서 고정 요약과 HTTP 200을 반환했습니다. 재시도 설정을 바꾸고 상위 서버의 호출 순서와 최종 응답 헤더를 대조했습니다.
 
 > LiteLLM Proxy `v1.111.1`과 Docker Compose에서 HTTP 요청을 실제로 보냈습니다. 기본 경로의 503과 대체 경로의 성공 응답은 같은 로컬 모의 서버에서 만들었습니다. [LiteLLM 릴리스](https://github.com/BerriAI/litellm/releases/tag/v1.111.1)
 {: .prompt-info }
@@ -21,7 +21,7 @@ alt_url: /en/posts/litellm-model-fallback/
 | 기본 모델 실패 뒤 다른 모델 그룹 사용 | `fallbacks`와 대체 후보 |
 | 같은 모델 그룹의 여러 배포 중 하나 선택 | `routing_strategy`와 모델 그룹의 배포 목록 |
 
-[OpenRouter의 제공업체와 대체 모델 실습](/posts/openrouter-provider-routing-and-model-fallbacks/)에서는 상위 게이트웨이의 모델과 제공업체를 확인했습니다. LiteLLM 뒤에 별도 게이트웨이를 연결하면 두 계층에 재시도가 있을 수 있습니다. 이번에는 모의 상위 서버 하나를 사용해 LiteLLM에서 발생하는 호출만 셌습니다.
+[OpenRouter의 제공업체와 대체 모델 실습](/posts/openrouter-provider-routing-and-model-fallbacks/)에서는 공개 목록에서 제공업체 태그를 찾고 모의 응답에서 최종 모델과 제공업체를 읽었습니다. LiteLLM 뒤에 별도 게이트웨이를 연결하면 두 계층에 재시도가 있을 수 있습니다. 이번에는 모의 상위 서버 하나를 사용해 LiteLLM에서 발생하는 호출만 셌습니다.
 
 ## 기본 경로만 503을 반환하게 설정하기
 
@@ -89,7 +89,7 @@ jq -r '"body.model: \(.model)", "body.content: \(.choices[0].message.content)"' 
 두 응답의 `x-litellm-model-id`는 `fixture-backup`이고, `x-litellm-attempted-fallbacks`는 `1`이었습니다. 이번 실행에서 `x-litellm-attempted-retries`는 두 경우 모두 `0`이었습니다. 그런데 상위 서버 기록에는 재시도를 한 케이스에서 기본 경로가 두 번 나타났습니다. 최종 헤더를 보는 것만으로 앞선 기본 경로의 호출 횟수까지 확인하기 어려웠습니다. 그래서 헤더에는 최종 결과를, 상위 로그에는 각 경로가 받은 요청을 대조했습니다.
 
 ![LiteLLM 폴백 테스트에서 재시도 설정에 따라 기본 503 호출 횟수가 달라지고 두 경우 모두 대체 경로가 200을 반환한 실행 화면](/assets/images/2026-12-01/litellm-model-fallback.webp)
-_그림 1. 실행 출력에서 읽은 모의 상위 서버 호출 순서와 최종 LiteLLM 응답 헤더입니다._
+_그림 1. 두 재시도 설정에서 기록한 모의 상위 서버의 호출 순서와 LiteLLM의 최종 응답 헤더를 실행 출력에서 발췌했습니다._
 
 ## 운영에서 모델이 바뀌었을 때 남길 기록
 

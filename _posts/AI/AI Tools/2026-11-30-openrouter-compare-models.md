@@ -1,12 +1,12 @@
 ---
-title: "OpenRouter 요청에서 실제 모델과 사용량 확인하기"
-description: "무료 OpenRouter 요청으로 Jekyll 릴리스 노트를 요약하고, 응답과 실제 요청 로그에서 모델·제공업체·토큰·비용을 확인합니다. Python 예제는 한 요청이 실패해도 다음 모델의 결과를 기록합니다."
+title: "OpenRouter에서 응답 모델과 토큰 사용량 확인하기"
+description: "브라우저에서 보낸 OpenRouter 무료 요청의 모델·제공업체·토큰·비용을 읽고, Python의 오류 처리와 결과 기록은 모의 응답으로 확인합니다."
 date: 2026-11-30 12:00:00 +0900
 tags: [ai, llm, rest-api, prompt-engineering]
 alt_url: /en/posts/openrouter-compare-models/
 ---
 
-> `openrouter/free`로 요청을 보내면 코드에 적은 모델 ID와 응답에 찍힌 모델 ID가 다를 수 있습니다. Jekyll 릴리스 노트 요약을 예로 실제 모델과 제공업체, 토큰 사용량을 어디서 확인하는지 살펴봅니다.
+> `openrouter/free`로 요청을 보내면 코드에 적은 모델 ID와 응답에 찍힌 모델 ID가 다를 수 있습니다. 브라우저로 Jekyll 릴리스 노트를 요약한 요청의 로그에서 모델과 토큰 사용량을 확인했습니다. Python 예제는 모의 응답으로 결과 기록을 검증했습니다.
 
 > Python 3.14.7과 OpenAI Python SDK 3.60.0에서 본문의 응답 처리 코드를 모의 HTTP 응답으로 실행했습니다. 실제 무료 요청 로그는 별도의 브라우저 요약 실습에서 캡처했습니다. [OpenAI Python SDK](https://pypi.org/project/openai/3.60.0/)
 {: .prompt-info }
@@ -144,7 +144,7 @@ _그림 1. 브라우저 요약 실습에서 `openrouter/free`로 보낸 요청 �
 | --- | --- |
 | `requested_model`, `response_model`, `provider` | 코드에서 보낸 ID와 실제 모델·제공업체를 대조합니다. |
 | `generation_id` | OpenRouter에서 같은 요청을 찾을 때 사용합니다. |
-| `usage.prompt_tokens`, `usage.completion_tokens`, `usage.cost` | 입력·출력 토큰과 청구된 크레딧을 읽습니다. `usage`가 없으면 비용도 확인되지 않은 상태입니다. |
+| `usage.prompt_tokens`, `usage.completion_tokens`, `usage.cost` | 입력·출력 토큰과 청구된 크레딧을 읽습니다. `usage.cost`가 빠져 있으면 응답만으로는 비용을 알 수 없습니다. |
 | `finish_reason`, `summary` | 종료 사유와 요약을 함께 봅니다. `length`라면 출력 토큰 한도에 도달한 결과입니다. |
 
 같은 원문을 보내도 모델마다 토크나이저가 달라 토큰 수가 달라질 수 있습니다. 비용을 살펴볼 때는 요청마다 응답 모델과 사용량을 함께 기록합니다. [OpenRouter 사용량 집계](https://openrouter.ai/docs/cookbook/administration/usage-accounting)
@@ -157,7 +157,7 @@ _그림 1. 브라우저 요약 실습에서 `openrouter/free`로 보낸 요청 �
 python compare_models.py 'FIRST_MODEL_ID' 'SECOND_MODEL_ID' > results.jsonl
 ```
 
-모의 HTTP 테스트에서 첫 응답을 `{"choices":[null]}`로 바꿨습니다. 첫 줄에는 `status=error`와 `error_type=ValueError`가 기록됐고, 두 번째 모델의 정상 응답은 다음 줄에 남았습니다. 같은 방식으로 HTTP 200의 본문 오류, 요청 한도 초과, 잘린 출력, 거절도 확인했습니다. 이 테스트는 Python 코드가 응답을 처리하는 경로입니다. 위 콘솔 캡처는 브라우저에서 한 실제 요청의 기록입니다.
+모의 HTTP 테스트에서 첫 응답을 `{"choices":[null]}`로 바꿨습니다. 첫 줄에는 `status=error`와 `error_type=ValueError`가 기록됐고, 두 번째 모델의 정상 응답은 다음 줄에 남았습니다. 같은 방식으로 HTTP 200의 본문 오류, 요청 한도 초과, 잘린 출력, 거절도 확인했습니다. 두 모델을 비교하는 Python 실행에는 모의 응답을 사용했습니다. 위 콘솔 캡처는 별도의 브라우저 실습에서 보낸 실제 요청 한 건의 기록입니다.
 
 두 요약이 정상이라면 원문에 대조합니다. Ruby 2.7은 최소 지원 버전입니다. Liquid의 강조 줄 선택과 `csv`·`base64`·`json` 세 의존성도 요약에 남았는지 확인합니다. `401`은 키, `402`는 크레딧과 예산, `429`는 요청 한도부터 확인합니다. `Retry-After`가 있으면 서버가 안내한 시점 이후에 재시도합니다. [오류별 대응](https://openrouter.ai/docs/api_reference/errors-and-debugging)
 

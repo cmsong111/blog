@@ -1,14 +1,14 @@
 ---
-title: "LiteLLM에서 요청별 토큰과 비용 확인하기"
+title: "LiteLLM 지출 로그에서 요청별 토큰 사용량과 비용 확인하기"
 description: "LiteLLM의 요청 로그에서 모델과 키, 토큰과 비용을 확인하고 로컬 추론과 가격 설정을 적용한 모의 응답을 비교합니다."
 date: 2026-12-01 03:20:00 +0900
 tags: [ai, llm, observability, rest-api]
 alt_url: /en/posts/litellm-request-usage-and-cost/
 ---
 
-> LiteLLM에서 성공한 요청의 토큰은 보이는데 비용 헤더가 비어 있었습니다. 응답 ID로 PostgreSQL에 저장된 로그 한 건을 찾고, 로컬 모델의 사용량과 테스트 단가를 적용한 요청의 비용을 비교했습니다.
+> LiteLLM에서 성공한 요청의 토큰은 보이는데 비용 헤더가 없었습니다. 응답 ID로 PostgreSQL에 저장된 로그 한 건을 찾고, 로컬 모델의 사용량과 테스트 단가를 적용한 요청의 비용을 비교했습니다.
 
-> LiteLLM Proxy `v1.111.1`, PostgreSQL 17, Ollama 0.40.18, curl, jq에서 실행했습니다. 첫 요청의 응답은 실제로 Ollama에서 생성됐습니다. 둘째 요청은 로컬 모의 서버가 반환한 고정 토큰 수로 LiteLLM의 비용 계산을 확인한 것입니다. [LiteLLM 릴리스](https://github.com/BerriAI/litellm/releases/tag/v1.111.1)
+> LiteLLM Proxy `v1.111.1`, PostgreSQL 17, Ollama 0.40.18, curl, jq에서 실행했습니다. 두 요청 모두 실행 중인 LiteLLM Proxy를 통과했습니다. 첫 응답은 Ollama가 생성했고, 둘째는 로컬 모의 서버가 고정 토큰 수를 반환해 LiteLLM의 비용 계산을 확인했습니다. [LiteLLM 릴리스](https://github.com/BerriAI/litellm/releases/tag/v1.111.1)
 {: .prompt-info }
 
 ## 성공 응답에서 토큰을 먼저 읽기
@@ -77,11 +77,11 @@ curl -fsSG "$GATEWAY/spend/logs/v2" \
 모의 요청은 `80 × 0.000002 + 20 × 0.000006 = 0.00028`이었습니다. 게이트웨이 헤더와 저장된 지출 값이 모두 계산식과 일치했습니다. 로컬 모델은 토큰을 실제로 생성했고, 이 설정에서 기록한 프록시 비용은 0이었습니다. 이 값으로 로컬 장비의 운영 비용까지 계산할 수는 없습니다.
 
 ![LiteLLM에서 실제 로컬 추론과 가격을 적용한 모의 요청의 응답 ID, 토큰 수와 지출 로그를 나란히 확인한 실행 화면](/assets/images/2026-12-01/litellm-request-usage-and-cost.webp)
-_그림 1. 실행 출력에서 ID를 줄여 표시했습니다. 두 요청 모두 응답 본문 ID와 지출 로그의 요청 ID가 일치합니다._
+_그림 1. 실제 Ollama 생성과 고정 토큰 수를 반환한 모의 요청의 로그입니다. 두 실행에서 응답 ID와 지출 로그 ID가 일치했습니다. 그림에서는 ID를 줄였습니다._
 
 ## 비용이 없거나 0으로 보일 때 확인할 순서
 
-먼저 본문에 `usage`가 들어 있는지 확인합니다. 토큰이 있는데 헤더가 비어 있다면 같은 요청의 지출 로그를 읽습니다. 외부 공급자를 쓴다면 프록시 모델의 가격 매핑과 해당 공급자의 청구 내역도 확인합니다. OpenRouter 직접 요청에서는 [응답과 공급자 로그의 비용을 함께 읽는 방식](/posts/openrouter-compare-models/)을 사용했습니다.
+먼저 본문에 `usage`가 들어 있는지 확인합니다. 토큰이 있는데 헤더가 비어 있다면 같은 요청의 지출 로그를 읽습니다. 외부 공급자를 쓴다면 프록시 모델의 가격 매핑과 해당 공급자의 청구 내역도 확인합니다. OpenRouter에 직접 요청한 브라우저 실습에서도 [OpenRouter 활동 로그에서 모델과 비용을 확인했습니다](/posts/openrouter-compare-models/#실제-요청-로그에서-모델과-비용-확인하기).
 
 - 비교 요율의 단위가 USD/토큰인지 USD/백만 토큰인지 확인합니다.
 - 로그가 늦게 보이면 요청이 속한 UTC 구간과 실제 조회 ID를 확인합니다.

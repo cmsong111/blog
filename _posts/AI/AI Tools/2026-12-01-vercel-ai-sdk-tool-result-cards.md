@@ -1,5 +1,5 @@
 ---
-title: "Vercel AI SDK 채팅에서 릴리스 조회 결과를 카드로 보여주기"
+title: "Vercel AI SDK 채팅에서 도구 호출 상태를 카드로 표시하기"
 description: "Jekyll 버전 조회 도구의 호출과 결과를 Vercel AI SDK의 메시지 조각으로 읽고, 채팅에서 대기와 성공, 실패 상태를 카드로 보여줍니다."
 date: 2026-12-01 00:30:00 +0900
 tags: [ai, typescript, tool-calling, frontend]
@@ -61,7 +61,7 @@ export function ReleaseLookupCard({ part }: { part: ToolUIPart<LookupTools> }) {
 읽기 전용 실습이라 승인 상태는 기본 분기로 처리합니다. 승인하는 흐름을 추가하면 승인 요청과 결정 상태에도 별도의 화면을 둡니다. [채팅 도구 상태](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-tool-usage)
 
 ![로컬 모의 모델의 Jekyll 조회에서 입력 수신, 인자 확정, 출력 도착, 오류로 렌더링된 채팅 카드](/assets/images/2026-12-01/vercel-ai-sdk-tool-result-card-states.webp)
-_그림 1. 로컬 모의 모델의 이벤트를 AI SDK로 읽고, React로 렌더링한 네 가지 상태를 브라우저에서 확인한 화면입니다._
+_그림 1. 모의 모델 이벤트로 렌더링한 카드 여섯 개입니다. 위쪽은 성공한 조회의 세 시점이고, 아래쪽은 결과 없음, 실행 오류, 잘못된 입력입니다._
 
 ## 로컬 조회에서 확인한 결과
 

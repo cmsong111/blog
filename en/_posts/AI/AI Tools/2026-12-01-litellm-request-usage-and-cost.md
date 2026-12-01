@@ -1,5 +1,5 @@
 ---
-title: "Reading token usage and cost in LiteLLM logs"
+title: "Checking token usage and cost in LiteLLM spend logs"
 description: "Look up tokens and cost for a LiteLLM request, then compare a local model run with a mock reply using explicit price settings."
 date: 2026-12-01 03:20:00 +0900
 tags: [ai, llm, observability, rest-api]
@@ -8,7 +8,7 @@ alt_url: /posts/litellm-request-usage-and-cost/
 
 > The summary came back with token counts, but the response had no cost header. I matched its response ID to a row in LiteLLM's spend logs, then compared it with a mock request that used explicit token prices.
 
-> I ran LiteLLM Proxy `v1.111.1` with PostgreSQL 17, Ollama 0.40.18, curl, and jq. Ollama generated the first response locally. A local fixture supplied fixed token counts for the second request so I could check how LiteLLM calculated the price. [LiteLLM release](https://github.com/BerriAI/litellm/releases/tag/v1.111.1)
+> I ran LiteLLM Proxy `v1.111.1` with PostgreSQL 17, Ollama 0.40.18, curl, and jq. Both requests went through a running LiteLLM Proxy. Ollama generated the first response locally. A local fixture supplied fixed token counts for the second request so I could check how LiteLLM calculated the price. [LiteLLM release](https://github.com/BerriAI/litellm/releases/tag/v1.111.1)
 {: .prompt-info }
 
 ## Start with the usage in the response
@@ -74,14 +74,14 @@ curl -fsSG "$GATEWAY/spend/logs/v2" \
 | Real local Ollama generation | 84 / 22 | Absent | USD 0 |
 | Mock response with fixed usage | 80 / 20 | 0.00028 | USD 0.00028 |
 
-The fixture's prices give `80 × 0.000002 + 20 × 0.000006 = 0.00028`. Both the header and the stored row showed that value. Ollama returned 106 total tokens and the proxy recorded zero spend in this setup. That zero is the value tracked by the proxy for the request. The laptop's resources are a separate operating cost.
+The fixture's prices give `80 × 0.000002 + 20 × 0.000006 = 0.00028`. Both the header and the stored row showed that value. Ollama reported 106 tokens in total and the proxy recorded zero spend in this setup. That zero is the value tracked by the proxy for the request. The laptop's resources are a separate operating cost.
 
 ![LiteLLM execution output matching the response ID to spend logs for an Ollama request and a priced mock reply](/assets/images/2026-12-01/litellm-request-usage-and-cost.webp)
-_Figure 1. I shortened the IDs in the captured output. Both response body IDs match their spend log request IDs._
+_Figure 1. The local proxy logged an Ollama completion and a mock reply with fixed token counts. The response ID matched the spend log ID in both runs. The figure uses shortened IDs._
 
 ## Check the pricing data when a charge looks wrong
 
-Start with the usage in the body. If the token counts are present and the cost header is missing, look up the request in the spend log. For a paid upstream, check the proxy's pricing entry for the deployment and reconcile it with the provider's usage. In the [direct OpenRouter example](/en/posts/openrouter-compare-models/), I read the provider's own response and request log for the same reason.
+Start with the usage in the body. If the token counts are present and the cost header is missing, look up the request in the spend log. For a paid upstream, check the proxy's pricing entry for the deployment and reconcile it with the provider's usage. In the browser exercise that called OpenRouter directly, I checked [the model and cost in OpenRouter's Activity log](/en/posts/openrouter-compare-models/#check-the-model-and-cost-in-a-real-log).
 
 - Confirm the units on the prices. A rate per token and a rate per million tokens belong in different fields or calculations.
 - Check the UTC date range and the actual ID before concluding a record is missing.

@@ -1,5 +1,5 @@
 ---
-title: "Promptfoo로 JSON 요약에서 빠진 내용 찾기"
+title: "Promptfoo Echo로 JSON 요약 검사와 종료 코드 확인하기"
 description: "Promptfoo의 Echo 공급자에 고정 응답을 넣고, JSON 스키마와 필수 사실 검사가 서로 다른 오류를 잡는지 확인합니다."
 date: 2026-12-02 00:30:00 +0900
 tags: [ai, structured-output, testing, ci-cd]
@@ -13,7 +13,7 @@ alt_url: /en/posts/promptfoo-json-summary-checks/
 
 ## JSON 구조와 원문 사실에 다른 검사 적용하기
 
-[OpenRouter 응답을 JSON Schema로 검증한 예제](/posts/openrouter-json-schema-structured-output/)에서는 애플리케이션이 읽을 수 있는 형식을 확인했습니다. 이번에는 Jekyll 4.4.0 요약에서 `breaking_changes`의 자료형이 맞아도 필요한 사실이 그 안에 있는지 확인합니다. 원문에 따르면 Ruby 2.7은 최소 지원 버전입니다. 빈 배열이 반환되면 형식 검사를 통과하더라도 호환성 변경을 놓치게 됩니다. [Jekyll 4.4.0 릴리스](https://github.com/jekyll/jekyll/releases/tag/v4.4.0)
+[OpenRouter 응답을 JSON Schema로 검증한 예제](/posts/openrouter-json-schema-structured-output/)에서는 모의 HTTP 응답으로 Python의 JSON 검증 동작을 확인했습니다. 이번에는 Jekyll 4.4.0 요약에서 `breaking_changes`의 자료형이 맞아도 필요한 사실이 그 안에 있는지 확인합니다. 원문에 따르면 Ruby 2.7은 최소 지원 버전입니다. 빈 배열이 반환되면 형식 검사를 통과하더라도 호환성 변경을 놓치게 됩니다. [Jekyll 4.4.0 릴리스](https://github.com/jekyll/jekyll/releases/tag/v4.4.0)
 
 [실제 Ollama 프롬프트 비교](/posts/promptfoo-release-summary-eval/)에서는 모델이 Ruby 2.7을 다른 필드에 담았습니다. 이번 검사의 입력은 직접 작성한 정상·실패 응답입니다. 한 가지 조건만 바꾼 JSON을 차례로 통과시켜 어느 assertion이 반응하는지 볼 수 있습니다. [Promptfoo JSON 평가](https://www.promptfoo.dev/docs/guides/evaluate-json/)
 
@@ -34,7 +34,7 @@ alt_url: /en/posts/promptfoo-json-summary-checks/
 }
 ```
 
-`release-facts.cjs`에서 JSON을 읽은 뒤 `vars.expected`에 기록한 버전과 기능 키워드를 먼저 비교합니다. 아래는 호환성 변경을 검사하는 부분입니다. 이 케이스의 `breakingTerm`은 `Ruby 2.7`입니다. 그 키를 주지 않은 케이스는 빈 배열을 기대합니다. `result(failures)`는 실패 목록을 바탕으로 `{ pass, score, reason }`을 반환합니다. [사용자 정의 검사 반환값](https://www.promptfoo.dev/docs/configuration/expected-outputs/#javascript)
+Promptfoo는 `release-facts.cjs`의 함수를 `(output, context)`로 호출합니다. 함수는 출력을 파싱하고 `context.vars.expected`에 기록한 버전과 기능 키워드를 비교합니다. 아래는 호환성 변경을 검사하는 부분입니다. 이 케이스의 `breakingTerm`은 `Ruby 2.7`입니다. 그 키를 주지 않은 케이스는 빈 배열을 기대합니다. `result(failures)`는 실패 목록을 바탕으로 `{ pass, score, reason }`을 반환합니다. [사용자 정의 검사 반환값](https://www.promptfoo.dev/docs/configuration/expected-outputs/javascript/#external-script)
 
 ```javascript
 // release-facts.cjs — breaking changes check
@@ -99,7 +99,7 @@ npx --no-install promptfoo eval -c echo.yaml \
   --filter-pattern '^Known good$' --no-cache --no-table --no-write
 ```
 
-같은 평가를 `set -e`를 켠 로컬 Bash에서 실행했습니다. 정상 케이스만 있는 실행은 `0`을 반환하고 평가 다음 줄을 실행했습니다. 실패를 섞은 실행은 `100`을 반환하면서 그 줄에 도달하기 전에 종료했습니다. CI에 옮길 때는 검사 명령의 종료 상태가 그대로 단계에 전달돼야 합니다. 결과 파일의 `gradingResult.componentResults`에는 검사마다 `pass`와 `reason`이 남습니다. 전체 통과율이 같아도 어느 조건이 실패했는지 이 배열에서 확인할 수 있습니다. [CLI 종료 코드](https://www.promptfoo.dev/docs/usage/command-line/#exit-codes)
+같은 평가를 `set -e`를 켠 로컬 Bash에서 실행했습니다. 정상 케이스만 있는 실행은 `0`을 반환하고 평가 다음 줄을 실행했습니다. 실패를 섞은 실행은 `100`을 반환하면서 그 줄에 도달하기 전에 종료했습니다. CI에 옮길 때는 검사 명령의 종료 상태가 그대로 단계에 전달돼야 합니다. 결과 파일의 `gradingResult.componentResults`에는 검사마다 `pass`와 `reason`이 남습니다. 전체 통과율이 같아도 어느 조건이 실패했는지 이 배열에서 확인할 수 있습니다. [CLI 종료 코드](https://www.promptfoo.dev/docs/usage/command-line/#promptfoo-eval)
 
 ![Echo 정상 실행은 종료 상태 0으로 다음 줄을 실행하고 실패 응답이 섞인 실행은 종료 상태 100을 반환한 터미널 출력](/assets/images/2026-12-02/promptfoo-echo-exit.webp)
 _그림 2. 로컬 Bash에서 실행한 실제 CLI 출력입니다. 위쪽의 정상 실행에서만 평가 다음 줄이 실행됐습니다._
