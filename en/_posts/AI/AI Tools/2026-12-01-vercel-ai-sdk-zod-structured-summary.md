@@ -15,7 +15,7 @@ alt_url: /posts/vercel-ai-sdk-zod-structured-summary/
 
 I wanted the release page to show routine changes and compatibility changes in separate lists. Jekyll 4.4.0 made this a concrete example. It raised the minimum Ruby version to 2.7, added a Liquid option for choosing highlighted lines in a code block, and declared `csv`, `base64`, and `json` as runtime dependencies. The Ruby change belongs in the compatibility list so a reader can spot it before upgrading. [Jekyll 4.4.0 release](https://github.com/jekyll/jekyll/releases/tag/v4.4.0)
 
-I kept the same keys as in the [OpenRouter JSON Schema exercise](/en/posts/openrouter-json-schema-structured-output/). The object needs a `version` string and two arrays of strings, `features` and `breaking_changes`. An empty array represents a list with no entries. I used `z.strictObject` to reject keys outside those three. This gives the application a stable shape to read and makes a one-off key like `remarks` a validation error. [Zod object schemas](https://zod.dev/api?id=zstrictobject)
+The summary object defines three fields: a `version` string and two arrays of strings, `features` and `breaking_changes`. An empty array represents a list with no entries. I used `z.strictObject` to reject keys outside those three. This gives the application a stable shape to read and makes a one-off key like `remarks` a validation error. [Zod object schemas](https://zod.dev/api?id=zstrictobject)
 
 ## Let the SDK apply the schema
 

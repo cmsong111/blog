@@ -21,7 +21,7 @@ alt_url: /en/posts/litellm-model-fallback/
 | 기본 모델 실패 뒤 다른 모델 그룹 사용 | `fallbacks`와 대체 후보 |
 | 같은 모델 그룹의 여러 배포 중 하나 선택 | `routing_strategy`와 모델 그룹의 배포 목록 |
 
-[OpenRouter의 제공업체와 대체 모델 실습](/posts/openrouter-provider-routing-and-model-fallbacks/)에서는 공개 목록에서 제공업체 태그를 찾고 모의 응답에서 최종 모델과 제공업체를 읽었습니다. LiteLLM 뒤에 별도 게이트웨이를 연결하면 두 계층에 재시도가 있을 수 있습니다. 이번에는 모의 상위 서버 하나를 사용해 LiteLLM에서 발생하는 호출만 셌습니다.
+LiteLLM 뒤에 별도 게이트웨이를 연결하면 두 계층 모두에서 재시도가 겹칠 수 있습니다. 이번에는 모의 상위 서버 하나를 사용해 LiteLLM에서 발생하는 호출만 셌습니다.
 
 ## 기본 경로만 503을 반환하게 설정하기
 

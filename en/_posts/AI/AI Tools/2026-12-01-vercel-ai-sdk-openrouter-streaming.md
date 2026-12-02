@@ -13,14 +13,14 @@ alt_url: /posts/vercel-ai-sdk-openrouter-streaming/
 
 ## Move the release-note summary into the browser
 
-I reused the Jekyll 4.4.0 excerpt from the [OpenRouter request and usage example](/en/posts/openrouter-compare-models/). The browser posts the text to `/api/chat`. The Next.js route calls OpenRouter and sends UI message events back to the client. The summary grows as those events arrive.
+I prefilled the input box with an excerpt from the Jekyll 4.4.0 release notes. The browser posts the text to `/api/chat`. The Next.js route calls OpenRouter and sends UI message events back to the client. The summary grows as those events arrive.
 
 | What the screen needs | Where I’d start |
 | --- | --- |
 | One result after generation completes | A regular HTTP response |
 | Visible progress and text while generation is running | An AI SDK UI message stream with `useChat` |
 
-This screen displays a text summary. For a program that needs specific fields and types, the [structured output example](/en/posts/openrouter-json-schema-structured-output/) shows how to validate a generated result before using it.
+This screen displays a text summary. For a program that needs specific fields and types, validate the generated result against a JSON Schema before using it downstream.
 
 ## Use a temporary key for the free router
 

@@ -21,7 +21,7 @@ The app requests `release-summary` in both runs. A retry gives the primary route
 | Move to a different model group after the primary fails | `fallbacks` and its ordered list of alternatives |
 | Choose a deployment within the same group | `routing_strategy` and the deployments in that model group |
 
-In the [OpenRouter routing exercise](/en/posts/openrouter-provider-routing-and-model-fallbacks/), I looked up provider tags in the public catalog and read the final route from mock completions. When LiteLLM sits in front of another gateway, each layer can add attempts. A single local fixture made it possible to count the calls LiteLLM sent in this experiment.
+When LiteLLM sits in front of another gateway, both layers can add retry attempts. A single local fixture made it possible to count only the calls LiteLLM sent in this experiment.
 
 ## Make the primary route return a controlled 503
 

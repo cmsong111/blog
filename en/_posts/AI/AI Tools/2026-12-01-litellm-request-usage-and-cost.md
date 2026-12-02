@@ -81,7 +81,7 @@ _Figure 1. The local proxy logged an Ollama completion and a mock reply with fix
 
 ## Check the pricing data when a charge looks wrong
 
-Start with the usage in the body. If the token counts are present and the cost header is missing, look up the request in the spend log. For a paid upstream, check the proxy's pricing entry for the deployment and reconcile it with the provider's usage. In the browser exercise that called OpenRouter directly, I checked [the model and cost in OpenRouter's Activity log](/en/posts/openrouter-compare-models/#check-the-model-and-cost-in-a-real-log).
+Start with the usage in the body. If the token counts are present and the cost header is missing, look up the request in the spend log. For a paid upstream, check the proxy's pricing entry for the deployment and reconcile it with the provider's billing usage.
 
 - Confirm the units on the prices. A rate per token and a rate per million tokens belong in different fields or calculations.
 - Check the UTC date range and the actual ID before concluding a record is missing.

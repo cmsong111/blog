@@ -13,7 +13,7 @@ alt_url: /posts/litellm-virtual-keys-model-access/
 
 ## Restrict what each app can call
 
-In my [OpenRouter request walkthrough](/en/posts/openrouter-compare-models/), one app called a model with its own API key. A shared gateway adds a decision about which models each app needs. I used a reader app that can summarize releases and a reviewer app that can also call a separate review alias. The proxy checks the model permissions associated with each virtual key. The app sends the gateway's `model_name`, and the gateway configuration identifies the deployment in `litellm_params.model`. This lets me keep app access rules in terms of the model names the apps see. [LiteLLM virtual keys](https://docs.litellm.ai/docs/proxy/virtual_keys) · [Model configuration](https://docs.litellm.ai/docs/proxy/configs)
+When multiple apps share one LLM gateway, you need a way to restrict which models each app can call. I used a reader app that can summarize releases and a reviewer app that can also call a separate review alias. The proxy checks the model permissions associated with each virtual key. The app sends the gateway's `model_name`, and the gateway configuration identifies the deployment in `litellm_params.model`. This lets me keep app access rules in terms of the model names the apps see. [LiteLLM virtual keys](https://docs.litellm.ai/docs/proxy/virtual_keys) · [Model configuration](https://docs.litellm.ai/docs/proxy/configs)
 
 | What I need | Where I would start |
 | --- | --- |

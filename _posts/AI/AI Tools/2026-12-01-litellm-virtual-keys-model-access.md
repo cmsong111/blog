@@ -13,7 +13,7 @@ alt_url: /en/posts/litellm-virtual-keys-model-access/
 
 ## 같은 게이트웨이에서 앱마다 모델을 제한하기
 
-[OpenRouter에 요약 요청을 보낸 실습](/posts/openrouter-compare-models/)에서는 한 앱이 API 키로 모델을 직접 호출했습니다. 요약 앱과 검토 앱을 같이 운영하면 앱마다 쓸 수 있는 모델을 정하고 싶어집니다. LiteLLM Proxy는 앱이 보낸 가상 키에 연결된 모델 목록을 확인합니다. 이 목록에는 앱에서 요청하는 `model_name`이 들어갑니다. 서버가 상위 추론 서비스에 보낼 모델 ID는 프록시 설정의 `litellm_params.model`에 둡니다. [LiteLLM 가상 키](https://docs.litellm.ai/docs/proxy/virtual_keys) · [모델 설정](https://docs.litellm.ai/docs/proxy/configs)
+여러 앱이 하나의 LLM 게이트웨이를 공유하면 앱마다 호출할 수 있는 모델을 분리해야 합니다. LiteLLM Proxy는 앱이 보낸 가상 키에 연결된 모델 목록을 확인합니다. 이 목록에는 앱에서 요청하는 `model_name`이 들어갑니다. 서버가 상위 추론 서비스에 보낼 모델 ID는 프록시 설정의 `litellm_params.model`에 둡니다. [LiteLLM 가상 키](https://docs.litellm.ai/docs/proxy/virtual_keys) · [모델 설정](https://docs.litellm.ai/docs/proxy/configs)
 
 | 필요한 것 | 선택 |
 | --- | --- |
