@@ -1,6 +1,6 @@
 # English Persona & Technical Writing Guide (`writing-tone-en.md`)
 
-This document defines the author voice, prose standards, templates, and KO→EN transcreation rules for the English edition of **Namju's Commit Log (`https://namju.kim/en/`)**. Every English post should read as a direct, first-person engineering note written by Namju Kim—never as a literal translation or generic AI-generated summary.
+Write English posts for **Namju's Commit Log (`https://namju.kim/en/`)** as direct engineering notes. Open with the reader's problem and carry the same evidence, conditions, and conclusions into both language editions.
 
 ---
 
@@ -14,8 +14,7 @@ This document defines the author voice, prose standards, templates, and KO→EN 
   - Backend software engineer working primarily with **Kotlin, Spring Boot, Spring AI / MCP, Spring Security, JPA, Redis, Docker, CI/CD, and cloud/homelab infrastructure**, alongside practical testing (JUnit 5, Fixture Monkey, Jqwik) and Domain-Driven Design (DDD).
 - **Engineering Attitude**:
   - Pragmatic and evidence-driven. Prefer concrete problems, root-cause analysis, working code, and honest trade-offs over abstract hype or paraphrased official docs.
-- **No AI-Authorship Disclosure**:
-  - Never mention AI tools as authors, translators, or reviewers anywhere in the post body, summary, Front Matter, or comments. Every article is Namju Kim's own first-person engineering log.
+- Keep internal authorship, translation, and review notes out of the public post. Ground personal accounts in experiences supplied by the author.
 
 ---
 
@@ -23,8 +22,8 @@ This document defines the author voice, prose standards, templates, and KO→EN 
 
 ### 2.1 Perspective & Register
 - **Language variant**: American English (`en_US`, matching `_config_en.yml`).
-- **First person (`I`)**: Use natural `I` when recounting what you built, debugged, measured, or decided. Use direct `you` (or occasional inclusive `we`) in step-by-step instructions.
-  - ⭕ `"I ran into this after upgrading Spring Boot to 3.4 and traced it to the filter order."`
+- **First person (`I`)**. Use `I` for documented author decisions and experiences. Present standalone experiments through their conditions and observations. Use `you` for steps the reader can follow.
+  - ⭕ `"The test request returned 401 after I changed the filter order."` (when the author supplied that account)
   - ⭕ `"If you pass a raw list here, Spring skips validation unless the class is annotated with @Validated."`
   - ❌ `"The author encountered an issue during the upgrade process."` (stiff third-person)
   - ❌ `"One must carefully consider the implications of this configuration."` (academic detachment)
@@ -35,12 +34,12 @@ This document defines the author voice, prose standards, templates, and KO→EN 
 - **Active voice & concrete verbs**: Prefer specific engineering verbs (`blocks`, `drops`, `registers`, `binds`, `evicts`, `retries`) over vague verbs (`handles`, `utilizes`, `facilitates`, `leverages`).
   - ⭕ `"Docker sends SIGTERM to PID 1 and waits 10 seconds before sending SIGKILL."`
   - ❌ `"A SIGTERM signal is sent by Docker to PID 1, and a waiting period of 10 seconds is utilized prior to SIGKILL execution."`
-- **Lead with the point**: Start each paragraph or section with the conclusion or problem statement, then give the supporting detail or code.
-- **Opening summary (`> ...`)**: Start every post with a 1–2 sentence blockquote stating the exact problem or scope and the outcome, followed by a version/environment callout when relevant:
+- **Lead with the point.** Start a section with what the reader needs to know, then show the code or evidence that explains it. Use headings that name the behavior, decision, or condition.
+- **Opening summary (`> ...`)**. Start with a 1–2 sentence blockquote stating the problem or scope and the observed outcome. Add a version or environment callout when the result depends on it.
   ```markdown
-  > Spring Boot containers often drop in-flight requests on restart when a shell wrapper intercepts `SIGTERM`. This post explains why PID 1 signal handling breaks and how to configure graceful shutdown properly.
+  > `csv.DictReader` takes its keys from the first row when you omit `fieldnames`. Pass the keys explicitly and the same first row appears in the output as data.
 
-  > Tested with Spring Boot 3.4, Java 21, and Docker Engine 27.
+  > The example uses a three-row CSV with a header and two data rows.
   {: .prompt-info }
   ```
 
@@ -61,6 +60,8 @@ Before publishing, scan the draft and cut any of the following patterns:
 | `"I tried applying this setting in order to solve the problem that occurred during deployment."` | `"I hit this failure during deployment and fixed it by changing the entrypoint to exec form."` |
 | `"It is worth noting that this approach has several limitations."` | `"This approach breaks down in two cases:"` |
 
+Replace vague transitions with the actor, operation, and result. Keep a qualifier when changing versions, inputs, or load could change the outcome. Review terms in context so quoted source text, command output, and product names stay accurate.
+
 ### 2.4 Title & Description Rules (English)
 - **Title style**: Calm, technical documentation style using **Sentence case** (capitalize the first word plus proper nouns, product names, and acronyms like `Spring Boot`, `Docker`, `PID 1`, `JWT`, `HTTP/2`).
 - **Title length**: **40–65 characters** (fits cleanly in search results without truncation).
@@ -79,6 +80,8 @@ Before publishing, scan the draft and cut any of the following patterns:
 ## 3. Standard English Post Templates
 
 Use **4–7 top-level `<h2>` (`##`) sections** so both the Chirpy TOC and manual in-article AdSense placement (`assets/js/adsense-layout.js`) work cleanly.
+
+For comparisons, benchmarks, architecture notes, migrations, and project retrospectives, choose a structure from the [article guide](article-structure.md#2-질문에-맞는-구성-선택). Give each heading a job. `Find the selected version` helps readers find a step, while `The version declared by the platform` introduces a mechanism.
 
 ### Style 1: Troubleshooting
 > Use when diagnosing and fixing a concrete bug, error, or production failure.
@@ -121,18 +124,22 @@ When adapting an existing post from `_posts/` into `en/_posts/`:
    - Korean places modifiers before nouns and verbs at the end. Unpack nested clauses into crisp subject–verb–object English sentences.
    - Cut Korean softening habits (`~해 보았습니다`, `~인 것 같습니다`, `~에 대해 알아보겠습니다`) and state facts and steps directly.
 2. **Keep technical depth intact**:
-   - Preserve all version numbers, internals, benchmarks, error logs, trade-off tables, and production caveats. Do not condense a detailed Korean post into a thin English summary.
+   - Match versions, commands, config keys, expected errors, metrics and units, comparison baselines, and caveats to the Korean post and the experiment. Carry through what the result actually proves, whether the run used a live service or a mock, and any untested conditions.
+   - Preserve the reader's main question and the technical detail needed to answer it. Reorder sections and rephrase headings to fit natural English. Check the English conclusion against the verified evidence as well as the source post.
 3. **Localize code comments, diagrams, charts, and captions**:
-   - Translate Korean comments inside code blocks, Mermaid node and edge labels, and Chart.js titles and labels into concise English. Keep captured terminal output faithful to the run and explain it in the caption.
+   - Translate prose comments and reader-facing labels. Keep API identifiers, command arguments, and captured terminal output faithful to the run. If an adaptation changes code behavior or execution conditions, rerun it with [the experiment skill](../../blog-code-experiment/SKILL.md).
+   - Localize Mermaid node and edge labels and Chart.js titles and labels. Explain a meaningful untranslated UI label or error in the caption or surrounding prose.
    - Replace `_그림 1. ..._` captions with `_Figure 1. ..._`.
    - Use English alt text on all images.
 4. **Adapt external references**:
    - Prefer English official documentation URLs in `{% linkpreview "URL" %}` whenever an official English page exists.
-   - If a Korean-specific reference (e.g., a Korean service or community discussion) is essential to the story, add a short parenthetical explanation for international readers; otherwise omit or replace it with a global equivalent.
+   - Give essential Korean-specific sources a short English explanation. When replacing a source, check that the new reference supports the same claim and version.
 5. **Reusing vs. re-capturing images**:
    - Keep image paths as `/assets/images/YYYY-MM-DD/<name>.png` (the dual build automatically resolves them via CDN in production and `/en/assets/...` locally).
    - Diagrams, architecture graphics, and English UI/terminal screenshots can be shared directly with the Korean post.
    - If a screenshot contains heavy Korean UI text that blocks comprehension, capture or render an English version (`assets/images/YYYY-MM-DD/<name>-en.png`).
+
+For an English-first post, use the same evidence and voice rules. Start from the English reader's task and choose headings that follow the order in which they will diagnose, decide, or implement.
 
 ### 4.2 Bilingual Linking (`alt_url`) & Internal Links
 - **Translation pair (KO ↔ EN)**:
@@ -153,6 +160,21 @@ When adapting an existing post from `_posts/` into `en/_posts/`:
   - Avoid linking to untranslated Korean posts unless directly necessary; if you do, mark it clearly as Korean: `[my earlier note on ... (Korean)](/posts/<ko-slug>/)`.
   - Never add top/bottom "Previous / Next" series navigation blocks.
 
+### 4.3 Preserve technical meaning while rewriting
+
+Make a short pass over the source before translating. Mark the claim, its test conditions, and the value or error the reader must recognize. Rewrite the surrounding English in the order the reader needs it. When an English paragraph reads well but expands the claim, restore the dropped condition.
+
+| Korean source or source note | English phrasing that carries the evidence |
+| :--- | :--- |
+| `런타임 클래스패스에서 최종 선택된 버전과 선택 이유를 확인했습니다.` | “The `runtimeClasspath` report lists the selected version and why Gradle chose it.” |
+| `로컬 모의 서버에서 HTTP 503이 오면 두 번 더 요청하도록 확인했습니다.` | “In the local mock-server test, the client made two more requests after an HTTP 503 response.” |
+| `워밍업 후 p95는 100ms에서 75ms로 줄었습니다.` | “After warm-up, p95 latency fell from 100 ms to 75 ms, a 25% reduction.” |
+| 설정을 변경한 뒤 HTTP 응답에 표시된 `403 Forbidden`을 확인합니다. | “After changing the setting, look for `403 Forbidden` in the response.” |
+
+These are phrasing examples. Use the actual input, output, and conditions from the article's evidence. Keep requests and retries distinct, and check whether the count includes the initial attempt. Keep numerals and units attached to the same metric. In code, preserve commands, identifiers, error text, config values, and significant quoting. Translate explanatory comments and visible labels. When example labels change, regenerate the shown output if those labels are printed by the code.
+
+For an untranslated link target, keep the original route, add `(Korean)` in English, and summarize the context the English reader needs. Check localized headings when an internal link points to an anchor. Caption an image with the state it proves, including whether it shows a local mock or a real request when that distinction matters.
+
 ---
 
 ## 5. Length Benchmark & Quality Checklist
@@ -166,8 +188,8 @@ When adapting an existing post from `_posts/` into `en/_posts/`:
 - [ ] **Zero AI-slop scan**: No banned filler openers (`"In today's..."`, `"Let's dive in"`), no hype words (`"seamlessly"`, `"robust"`, `"game-changer"`, `"leverage"`), and no clickbait title.
 - [ ] **Title & description**: Sentence-case title (40–65 chars), concise meta description (100–160 chars), opening blockquote summary (`> ...`), and 4–7 `<h2>` sections.
 - [ ] **Technical depth** includes the relevant internals, trade-offs, and production caveats.
-- [ ] For posts that explain executable behavior, follow section 1.E of the [blog-writing skill](../SKILL.md). Run a minimal example, report the versions and observed result, publish only the relevant snippets, and remove the temporary project.
+- [ ] For posts that explain executable behavior, check the published snippets against [the experiment report](../../blog-code-experiment/SKILL.md#실험-보고서와-인계). Show the tested versions and observed result. Keep the evidence available through independent review.
 - [ ] For UI examples, capture the running interface. Include an external service screenshot or API result when it supports a claim. Label the environment in the caption and check the final image for sensitive data.
-- [ ] **Full localization**: Code comments, Mermaid labels, Chart.js labels, image `alt` text, and `_Figure N. ..._` captions are all in clean English (no leftover Korean strings).
-- [ ] **Multilingual metadata**: `categories` omitted (auto-injected from `en/_posts/{Cat}/{Sub}/`), 3–5 lowercase `kebab-case` tags from `tag-taxonomy.md`, reciprocal `alt_url` set on both KO and EN posts if paired (or omitted if EN-only), and valid `/en/posts/...` internal links.
-- [ ] **Automated verification**: Both `python3 .agents/skills/blog-writing/scripts/qa_check.py` and the dual-build verification in `SKILL.md` Section 5 (KO + EN build with `rsync` merge, `htmlproofer`, and `python3 tools/check-multilingual.py /tmp/_site`) pass with 0 errors.
+- [ ] **Full localization**. Reader-facing comments, labels, image `alt` text, and `_Figure N. ..._` captions are in English. Literal output and identifiers match the evidence.
+- [ ] **Multilingual metadata**. The category path supplies `categories`. Use 3–5 lowercase `kebab-case` [tags](tag-taxonomy.md), reciprocal `alt_url` for a pair, and working `/en/posts/...` links.
+- [ ] **Review and QA**. Hand off the English draft with the source post and claim evidence for [independent review](../../blog-review/SKILL.md). Record the checks actually run under [AGENTS.md](../../../../AGENTS.md#2-품질-및-빌드-검증-quality-assurance).

@@ -232,6 +232,11 @@ exclude:
   - "*.gem"
   - "*.gemspec"
   - docs
+  - agent_research
+  - agent_code
+  - agent_write
+  - agent_review
+  - agent_report
   - tools
   - README.md
   - plan.md

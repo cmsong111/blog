@@ -30,3 +30,6 @@ assets/js/dist
 *.DS_Store
 # CI-generated config (jsDelivr commit-pinned CDN)
 _config_ci.yml
+
+
+agent_*/
