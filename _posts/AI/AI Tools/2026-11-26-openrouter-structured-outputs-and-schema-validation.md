@@ -21,7 +21,7 @@ image:
 
 1. **엔드포인트별 파라미터 미지원**: 모델 카탈로그가 `structured_outputs`를 지원하더라도, 실제 요청이 라우팅된 개별 추론 엔드포인트는 `response_format`만 지원하거나 둘 다 지원하지 않을 수 있습니다. 이 경우 파라미터가 무시되어 일반 문장 응답이 돌아옵니다.
 2. **토큰 상한 절단(`finish_reason: "length"`)과 모델 거절(`refusal`)**: 제약 디코딩(constrained decoding)이 켜져 있어도 `max_completion_tokens`에 도달하면 JSON 문자열이 중간에서 끊깁니다. 정책상 거절된 응답은 `message.content`가 비어 있고 `message.refusal`에 사유가 채워집니다.
-3. **구문 결함과 스키마 위반의 혼동**: 일부 모델이나 폴백 경로는 JSON 앞뒤에 `` ```json `` 코드펜스를 붙이거나 후행 쉼표를 남깁니다. 반대로 JSON 문법은 멀쩡하지만 필수 키가 빠지거나 허용하지 않은 키가 추가되는 스키마 위반도 발생합니다.
+3. **구문 결함과 스키마 위반의 혼동**: 일부 모델이나 폴백 경로는 JSON 앞뒤에 `json` 코드펜스를 붙이거나 후행 쉼표를 남깁니다. 반대로 JSON 문법은 멀쩡하지만 필수 키가 빠지거나 허용하지 않은 키가 추가되는 스키마 위반도 발생합니다.
 4. **도메인 불변식 불일치**: JSON Schema는 타입과 필수 필드를 검증할 뿐, `sum(quantity * unit_price) == subtotal`이나 `subtotal + tax == total` 같은 비즈니스 산술 관계는 검증하지 못합니다. 스키마를 통과한 응답이라도 회계 시스템에 그대로 적재하면 정산 오류가 발생합니다.
 
 ## 공개 API로 structured_outputs 지원 엔드포인트 확인하기
@@ -276,7 +276,7 @@ PRINT_TABLE=1 python3 -m unittest -v test_invoice_pipeline.py
 | `C7_req_params_off` | FAIL | Amazon Bedrock | `stage2_json_parse` | 미지원 엔드포인트로 라우팅되어 일반 문장 반환 → 파싱 실패 |
 | `C7_req_params_on` | **PASS** | DeepInfra | `-` | 미지원 엔드포인트 제외 후 `deepinfra/turbo`로 라우팅 → 4단계 통과 |
 | `C9_valid_invoice` | **PASS** | DeepInfra | `-` | 정상 인보이스 JSON 추출(`total: 165000`) → 4단계 통과 |
-| `C8_syntax_heal_off` | FAIL | DeepInfra | `stage2_json_parse` | `` ```json `` 코드펜스 + 후행 쉼표 포함 응답 → `json.loads` 실패 |
+| `C8_syntax_heal_off` | FAIL | DeepInfra | `stage2_json_parse` | `json` 코드펜스 + 후행 쉼표 포함 응답 → `json.loads` 실패 |
 | `C8_syntax_heal_on` | **PASS** | DeepInfra | `-` | `response-healing`이 코드펜스·후행 쉼표 제거 → 4단계 통과 |
 | `C9_length_truncated` | FAIL | DeepInfra | `stage1_envelope` | `finish_reason=length`로 잘린 JSON을 파싱 전 Stage 1에서 즉시 차단 |
 | `C9_model_refusal` | FAIL | DeepInfra | `stage1_envelope` | `message.refusal` 감지 → 파싱 시도 없이 Stage 1에서 차단 |
