@@ -27,8 +27,8 @@
 ### 5. 보안 · 인증 (6)
 `security` · `jwt` · `oauth2` · `sso` · `oidc` · `https`
 
-### 6. Docker · Linux · DevOps · 홈랩 (15)
-`docker` · `docker-compose` · `homelab` · `linux` · `ci-cd` · `github-actions` · `github` · `git` · `nginx` · `healthcheck` · `monitoring` · `prometheus` · `grafana` · `observability` · `logging` · `automation`
+### 6. Docker · Kubernetes · Linux · DevOps · 홈랩 (17)
+`docker` · `docker-compose` · `kubernetes` · `homelab` · `linux` · `ci-cd` · `github-actions` · `github` · `git` · `nginx` · `healthcheck` · `monitoring` · `prometheus` · `grafana` · `observability` · `logging` · `automation`
 
 ### 7. 프론트엔드 · Vite · 빌드 (14)
 `frontend` · `vite` · `vite-plugin` · `rollup` · `build-tools` · `css` · `assets` · `dev-server` · `ssr` · `monorepo` · `code-splitting` · `compression` · `dx` · `documentation`
