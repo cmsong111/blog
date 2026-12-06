@@ -1,7 +1,7 @@
 ---
 title: "멀티 레포 환경을 위한 Gradle 공유 Version Catalog와 사내 BOM 배포"
 description: "멀티 레포 환경에서 Gradle version-catalog와 java-platform BOM을 Nexus로 배포하고, 소비자 서비스에서 platform()과 enforcedPlatform()으로 버전을 통제하는 방법을 정리합니다."
-date: 2026-12-06 10:00:00 +0900
+date: 2026-08-29 10:00:00 +0900
 tags: [gradle, spring-boot, build-tools, architecture, java]
 alt_url: /en/posts/gradle-shared-version-catalog-and-company-bom/
 mermaid: true

@@ -1,7 +1,7 @@
 ---
 title: "Designing Gradle settings and Spring convention plugins"
 description: "Enforce internal repositories with a Gradle Settings plugin and standardize Spring Boot JARs, dependency policies, and Configuration Cache across repositories."
-date: 2026-12-07 00:10:00 +0900
+date: 2026-08-30 10:00:00 +0900
 tags: [gradle, spring-boot, build-tools, architecture, testing]
 alt_url: /posts/gradle-settings-plugin-and-publishable-conventions/
 mermaid: true

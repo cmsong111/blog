@@ -1,7 +1,7 @@
 ---
 title: "Comparing Gradle shadowJar and bootJar for internal SDKs"
 description: "Compare Gradle shadowJar and Spring Boot bootJar layouts, fix mergeServiceFiles drops, isolate conflicts with relocate, and publish clean Nexus POMs."
-date: 2026-12-07 00:30:00 +0900
+date: 2026-09-05 10:00:00 +0900
 tags: [gradle, spring-boot, build-tools, java]
 alt_url: /posts/gradle-shadowjar-vs-bootjar-internal-sdk/
 mermaid: true

@@ -1,7 +1,7 @@
 ---
 title: "Gradle Settings Plugin과 배포형 Spring 컨벤션 플러그인 설계"
 description: "멀티 레포와 사내 Nexus 환경에서 Plugin<Settings>로 레포지토리를 통제하고, 배포형 Spring 컨벤션 플러그인으로 bootJar·금지 의존성·Configuration Cache를 표준화하는 방법을 다룹니다."
-date: 2026-12-07 00:10:00 +0900
+date: 2026-08-30 10:00:00 +0900
 tags: [gradle, spring-boot, build-tools, architecture, testing]
 alt_url: /en/posts/gradle-settings-plugin-and-publishable-conventions/
 mermaid: true

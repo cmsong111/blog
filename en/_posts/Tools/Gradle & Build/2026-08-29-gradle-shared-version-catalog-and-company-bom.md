@@ -1,7 +1,7 @@
 ---
 title: "Sharing Gradle version catalogs and company BOMs across repos"
 description: "Publish a shared Gradle version catalog and java-platform BOM to Nexus, then compare platform(), enforcedPlatform(), and extra overrides in consumer builds."
-date: 2026-12-06 10:00:00 +0900
+date: 2026-08-29 10:00:00 +0900
 tags: [gradle, spring-boot, build-tools, architecture, java]
 alt_url: /posts/gradle-shared-version-catalog-and-company-bom/
 mermaid: true

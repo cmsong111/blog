@@ -1,7 +1,7 @@
 ---
 title: "사내 공통 SDK 배포를 위한 Gradle shadowJar와 bootJar 비교"
 description: "Gradle shadowJar와 Spring Boot bootJar의 내부 구조 차이를 비교하고, 사내 SDK 배포 시 mergeServiceFiles 설정, relocate 격리, Nexus POM 정리 방법을 검증합니다."
-date: 2026-12-07 00:30:00 +0900
+date: 2026-09-05 10:00:00 +0900
 tags: [gradle, spring-boot, build-tools, java]
 alt_url: /en/posts/gradle-shadowjar-vs-bootjar-internal-sdk/
 mermaid: true
