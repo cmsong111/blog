@@ -78,13 +78,13 @@ description: 남주의 커밋로그 한국어·영어 기술 글을 작성·번�
 
 - `_plugins/category-folder-hook.rb`가 폴더 경로로 `categories`를 자동 주입하므로 **한국어(`_posts/`)·영어(`en/_posts/`) 모두 Front Matter에서 `categories`는 생략하고 `tags`만 작성**합니다.
 - **표준 카테고리 폴더**:
-  - `AI > Concept / Spring AI / SDK-Gateway / Eval-CLI`: `_posts/AI/{중분류}/` (영문: `en/_posts/AI/{중분류}/`)
-  - `Backend > Java / Kotlin / Spring / Data / Security / Testing / Observability`: `_posts/Backend/{중분류}/`
-  - `Dev Story > Blog`: `_posts/Dev Story/{중분류}/` (향후 `Essay`·`Book` 등 확장)
-  - `Fundamentals > Architecture / Database / JVM / Web-Network`: `_posts/Fundamentals/{중분류}/`
-  - `Infrastructure > Container / Compose / Swarm / Kubernetes / Home Lab`: `_posts/Infrastructure/{중분류}/`
-  - `Projects > Java Swing / Wanted-Challenge / Gnuboard`: `_posts/Projects/{중분류}/`
-  - `Tools > Vite / Build / Workflow`: `_posts/Tools/{중분류}/`
+  - `AI > AI Concept / Spring AI / AI SDK & Gateway / AI Eval & CLI`: `_posts/AI/{중분류}/` (영문: `en/_posts/AI/{중분류}/`)
+  - `Backend > Java / Kotlin / Spring / Data & Cache / Auth & Security`: `_posts/Backend/{중분류}/`
+  - `CS & Architecture > Web & Network / Database / JVM / DDD & Design`: `_posts/CS & Architecture/{중분류}/`
+  - `Dev Story > Blog & Jekyll`: `_posts/Dev Story/{중분류}/` (향후 `Retrospective` 등 확장)
+  - `Infrastructure > Docker / Kubernetes / Home Lab`: `_posts/Infrastructure/{중분류}/`
+  - `Projects > Java Swing / Wanted Challenge / Gnuboard`: `_posts/Projects/{중분류}/`
+  - `Tools > Vite / Gradle & Build / Dev Utilities`: `_posts/Tools/{중분류}/`
 
 ```yaml
 ---
