@@ -6,13 +6,11 @@
 # The folder names on disk are the Single Source of Truth for category names.
 #
 # Examples:
-#   _posts/Spring/Feature/post.md          => categories: ["Spring", "Feature"]
-#   _posts/Spring/AI/post.md               => categories: ["Spring", "AI"]
-#   _posts/Spring/Wanted-Challenge/post.md => categories: ["Spring", "Wanted-Challenge"]
-#   _posts/Java/Swing/post.md              => categories: ["Java", "Swing"]
-#   _posts/Blog/Jekyll/post.md             => categories: ["Blog", "Jekyll"]
-#   _posts/Dev/Book/post.md                => categories: ["Dev", "Book"]
-#   _posts/Dev/post.md                     => categories: ["Dev"]
+#   _posts/Backend/Spring/post.md          => categories: ["Backend", "Spring"]
+#   _posts/AI/Spring AI/post.md            => categories: ["AI", "Spring AI"]
+#   _posts/Tools/Vite/post.md              => categories: ["Tools", "Vite"]
+#   _posts/Infrastructure/Home Lab/post.md => categories: ["Infrastructure", "Home Lab"]
+#   _posts/Dev Story/Blog/post.md          => categories: ["Dev Story", "Blog"]
 
 Jekyll::Hooks.register :site, :post_read do |site|
   site.posts.docs.each do |post|

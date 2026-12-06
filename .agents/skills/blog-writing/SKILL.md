@@ -78,25 +78,13 @@ description: 남주의 커밋로그 한국어·영어 기술 글을 작성·번�
 
 - `_plugins/category-folder-hook.rb`가 폴더 경로로 `categories`를 자동 주입하므로 **한국어(`_posts/`)·영어(`en/_posts/`) 모두 Front Matter에서 `categories`는 생략하고 `tags`만 작성**합니다.
 - **표준 카테고리 폴더**:
-  - `AI > Concept`: `_posts/AI/Concept/` (영문: `en/_posts/AI/Concept/`)
-  - `AI > AI Tools`: `_posts/AI/AI Tools/`
-  - `Blog > Jekyll`: `_posts/Blog/Jekyll/`
-  - `Book > DDD`: `_posts/Book/DDD/`
-  - `CS > Database / JVM / Web-Network`: `_posts/CS/{중분류}/`
-  - `Dev`: `_posts/Dev/`
-  - `Docker > Compose / Container / Image / Network`: `_posts/Docker/{중분류}/`
-  - `Home Server > Containers`: `_posts/Home Server/Containers/`
-  - `Java > Standard`: `_posts/Java/Standard/`
-  - `Java > Swing`: `_posts/Java/Swing/`
-  - `Kotlin > Practice`: `_posts/Kotlin/Practice/`
-  - `Spring > Feature`: `_posts/Spring/Feature/`
-  - `Spring > JPA`: `_posts/Spring/JPA/`
-  - `Spring > Observability`: `_posts/Spring/Observability/`
-  - `Spring > Redis`: `_posts/Spring/Redis/`
-  - `Spring > Spring-AI`: `_posts/Spring/Spring-AI/`
-  - `Spring > Testing`: `_posts/Spring/Testing/`
-  - `Spring > Wanted-Challenge`: `_posts/Spring/Wanted-Challenge/`
-  - `Vite`: `_posts/Vite/`
+  - `AI > Concept / Spring AI / SDK-Gateway / Eval-CLI`: `_posts/AI/{중분류}/` (영문: `en/_posts/AI/{중분류}/`)
+  - `Backend > Java / Kotlin / Spring / Data / Security / Testing / Observability`: `_posts/Backend/{중분류}/`
+  - `Dev Story > Blog`: `_posts/Dev Story/{중분류}/` (향후 `Essay`·`Book` 등 확장)
+  - `Fundamentals > Architecture / Database / JVM / Web-Network`: `_posts/Fundamentals/{중분류}/`
+  - `Infrastructure > Container / Compose / Swarm / Kubernetes / Home Lab`: `_posts/Infrastructure/{중분류}/`
+  - `Projects > Java Swing / Wanted-Challenge / Gnuboard`: `_posts/Projects/{중분류}/`
+  - `Tools > Vite / Build / Workflow`: `_posts/Tools/{중분류}/`
 
 ```yaml
 ---
