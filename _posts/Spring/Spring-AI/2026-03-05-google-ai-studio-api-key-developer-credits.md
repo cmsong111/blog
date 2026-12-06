@@ -1,185 +1,88 @@
 ---
-title: "Google AI Studio API 키 발급과 Gemini Pro 구독자 매월 $10 크레딧 연동 가이드"
-description: Google AI Studio API 키 발급 절차와 Google One AI Premium(Gemini Pro) 구독자 대상 매월 $10(약 15,000원) 개발자 크레딧 연동, 선불 결제 계정을 통한 Pay-as-you-go 활성화 노하우를 정리합니다.
+title: "Google AI Studio 무료 Gemini API와 월 $10 크레딧 사용법"
+description: "Google AI Studio에서 결제 없이 Gemini API 키를 발급받고 Flash-Lite를 호출합니다. Google AI Pro 구독자는 AI Studio에서 월 $10 개발자 크레딧을 신청하고 선불 잔액을 확인할 수 있습니다."
 date: 2026-03-05 12:00:00 +0900
-tags: [gemini, ai, configuration]
+tags: [gemini, ai, configuration, rest-api]
 alt_url: /en/posts/google-ai-studio-api-key-developer-credits/
-mermaid: true
-image:
-  path: /assets/images/2026-03-05/google-developer-benefits-monthly-credit.png
-  alt: Google Developer Program 월간 크레딧 혜택 대시보드
 ---
 
-> Google AI Studio에서 Gemini API 키를 발급받는 기본 절차부터, Google One AI Premium(Gemini Pro) 구독 시 제공되는 **Google Developer Program 매월 $10(약 ₩15,348) 프로모션 크레딧**을 수령하여 유료 API(Pay-as-you-go)를 사실상 무료로 운용하는 실전 연동 팁을 정리합니다. 무료 티어(Free Tier)의 데이터 학습 정책과 속도 제한을 회피하고, 프로덕션 수준의 종량제 인프라를 구축하는 과정을 다룹니다.
+> 코드에서 Gemini를 호출해 보고 싶다면 결제를 연결하지 않은 Free Tier 프로젝트에서 시작할 수 있습니다. Google AI Pro 구독자는 AI Studio 안에서 월 $10 Cloud 크레딧을 신청하고, 결제를 연결한 프로젝트의 적격 Gemini API 비용에 사용할 수 있습니다.
 
----
+> 2026년 12월 5일 기준입니다. Google은 11월 13일부터 AI Studio에서 개발자 크레딧 신청과 Cloud Billing 연결을 한 화면에서 지원한다고 안내했습니다. [Google의 기능 발표](https://blog.google/innovation-and-ai/technology/developers-tools/google-cloud-credits-gdp-ai-studio/)
+{: .prompt-info }
 
-## 무료 티어(Free Tier)의 한계와 유료 전환의 필요성
+## 무료로 시작하는 방법
 
-Google AI Studio는 별도의 신용카드 등록 없이도 무료 API 키를 발급받아 Gemini 모델을 즉시 테스트할 수 있는 훌륭한 개발 환경을 제공합니다. 그러나 백엔드 서비스를 구축하거나 실무 프로덕션 연동을 준비할 때는 무료 티어의 치명적인 제약 조건을 반드시 고려해야 합니다.
+| 하려는 일 | 시작할 곳 | 확인할 조건 |
+| :--- | :--- | :--- |
+| 브라우저에서 프롬프트 실험 | Google AI Studio의 Chat에서 모델을 골라 실행 | 유료 기능에 유료 프로젝트 키를 연결하면 해당 사용량에 요금이 붙습니다. |
+| 코드에서 Gemini 호출 | Free Tier 프로젝트의 API 키와 무료 등급 지원 모델 | 모델별 요청·토큰 한도 안에서 실습합니다. 일부 프로젝트에는 인증이 필요합니다. |
+| 이미 구독 중인 Google AI Pro 혜택 사용 | AI Studio에서 월 $10 Cloud 크레딧 신청 | 크레딧을 받은 결제 계정에 프로젝트를 연결합니다. Prepay 계정은 선불 잔액이 필요합니다. |
 
-### 1. 사용자 데이터의 모델 학습 활용 (Data Privacy)
+저라면 브라우저에서 답변만 확인할 때는 Chat에서 시작하고, 앱에 연동할 때 Free Tier 키로 첫 요청을 보냅니다. API 무료 등급에서는 지원 모델을 프로젝트별 한도 안에서 호출할 수 있습니다. 분당 요청 수(RPM), 분당 입력 토큰 수(TPM), 일일 요청 수(RPD)는 모델에 따라 달라집니다. 같은 프로젝트의 키를 추가해도 한도를 공유합니다. [AI Studio 결제 FAQ](https://aistudio.google.com/docs/billing#is-AI-Studio-free) · [Gemini API 사용량 한도](https://aistudio.google.com/docs/rate-limits)
 
-Google AI Studio 공식 이용 약관에 따르면, **무료 티어로 전송된 프롬프트와 응답 데이터는 구글의 모델 개선 및 검토자의 품질 평가 목적으로 수집·학습에 활용될 수 있습니다.** 
+## Free Tier API 키로 첫 요청 보내기
 
-반면 결제 계정(Billing Account)이 연결된 종량제(Pay-as-you-go) 프로젝트에서는 고객 데이터가 구글 모델 학습에 일절 반영되지 않으며, 전송 데이터의 비공개 보안이 엄격하게 보장됩니다.
+1. AI Studio의 **프로젝트**에서 실습할 프로젝트가 `Free Tier`인지 확인합니다. 새 사용자라면 약관 동의 후 생성된 기본 프로젝트를 사용할 수 있습니다.
+2. **API 키**에서 해당 프로젝트의 키를 선택하거나 새로 만듭니다. 현재 AI Studio의 새 키는 Generative Language API로 기본 제한된 인증 키입니다.
+3. 프로젝트에 **Verification needed**가 표시되면 프로젝트 페이지의 기기 인증을 먼저 완료합니다. 인증은 프로젝트 단위로 적용됩니다. [AI Studio API 키](https://aistudio.google.com/api-keys) · [키 관리 문서](https://aistudio.google.com/docs/api-key) · [프로젝트 인증 안내](https://aistudio.google.com/docs/verification)
 
-### 2. 분당 요청 수(RPM/TPM) 및 서비스 티어 차이
+이 예제는 `gemini-3.5-flash-lite`에 텍스트만 보냅니다. 가격표의 **Standard → Free Tier**에서 입력과 출력 모두 무료로 표시됩니다. 모델을 바꾸거나 검색 그라운딩을 켤 때는 해당 항목의 지원 범위를 확인합니다. 무료 서비스의 입력과 응답은 제품 개선에 사용될 수 있으므로 실습에는 공개 문장이나 더미 데이터를 씁니다. 데이터 처리에는 지역별 약관 예외가 있습니다. [Flash-Lite 가격표](https://aistudio.google.com/docs/pricing#gemini-3.5-flash-lite) · [무료 서비스 약관](https://aistudio.google.com/docs/terms#data-use-unpaid)
 
-무료 티어는 분당 요청 수(RPM)와 분당 토큰 수(TPM)가 엄격하게 제한되어 실시간 스트리밍 채팅이나 대량 배치 처리 시 `429 Too Many Requests` 에러가 빈번하게 발생합니다. 또한 호출 메타데이터의 `serviceTier`가 제한되지만, 결제 계정 연결 시 정식 `standard` 티어로 처리되어 안정적인 레이턴시를 보장받습니다.
-
-```mermaid
-flowchart TD
-    subgraph FreeTier["무료 티어 (Free Tier)"]
-        F1["API 호출"] --> F2["속도 제한 엄격 (낮은 RPM/TPM)"]
-        F1 --> F3["사용자 데이터 모델 학습 활용 가능"]
-        F1 --> F4["개발/프로토타입 전용"]
-    end
-    subgraph PaidTier["종량제 티어 (Pay-as-you-go)"]
-        P1["API 호출"] --> P2["표준 처리 티어 (serviceTier: standard)"]
-        P3["고객 데이터 학습 배제 (보안 보장)"]
-        P4["Google Developer 크레딧 우선 소진 (매월 $10 지원)"]
-    end
-```
-
----
-
-## Gemini Pro(Google One AI Premium) 구독자의 숨은 혜택: 매월 $10 크레딧
-
-개인적으로 ChatGPT Plus나 Gemini Advanced를 구독 중인 개발자라면 높은 확률로 **Google One AI Premium(Gemini Pro)** 요금제를 이용하고 계실 것입니다. 구글은 이 요금제 구독자에게 [Google Developer Program](https://developers.google.com) 멤버십과 함께 **매달 $10(원화 약 ₩15,348) 상당의 Google Cloud 및 GenAI 프로모션 크레딧**을 무상 지급합니다.
-
-### 혜택 수령 경로
-
-1. 브라우저에서 Google One AI Premium을 구독 중인 구글 계정으로 로그인합니다.
-2. [Google Developer Program 혜택 대시보드(me.developers.google.com/benefits)](https://me.developers.google.com/benefits)에 접속합니다.
-3. 상단의 `혜택` 탭을 선택하면 아래와 같이 매달 갱신되는 **생성형 AI 및 Cloud 크레딧 카드**를 확인할 수 있습니다.
-
-![Google Developer Program 월간 크레딧 혜택 대시보드](/assets/images/2026-03-05/google-developer-benefits-monthly-credit.png)
-_Google Developer Program 대시보드에서 매월 제공되는 ₩15,348 크레딧과 결제 계정 연결 상태_
-
-이 크레딧은 1회성 지급이 아니라 **매달 새롭게 충전**되며, 각 크레딧 카드는 발급일로부터 약 1년간 유효합니다. `gemini-3.5-flash-lite`와 같은 가성비 높은 모델을 사용할 경우 백엔드 개발 및 테스트용으로는 매달 수백만 토큰을 무료로 소화할 수 있는 충분한 금액입니다.
-
----
-
-## Google Cloud 결제 계정 연결 및 선불(Tier 1) 활성화
-
-크레딧을 Google AI Studio에서 사용하려면 크레딧이 입금되는 **Google Cloud 결제 계정(Billing Account)**을 AI Studio 프로젝트에 연결해야 합니다.
-
-### 1. 결제 계정 설정 및 $5 선불 결제
-
-구글 클라우드 결제 계정이 처음이라면 해외 결제 가능한 체크/신용카드를 등록해야 합니다. 신규 생성 시 구글은 어뷰징 방지를 위해 최소 **$5(선불)** 충전을 요구할 수 있습니다. 
-
-> 결제 계정에 충전된 $5 잔액과 카드 결제금은 매달 지급되는 **₩15,348 프로모션 크레딧이 먼저 차감**된 후에만 청구됩니다. 따라서 개발 용도로 사용하는 한 카드에서 추가 결제가 일어날 가능성은 거의 없습니다.
-{: .prompt-tip }
-
-### 2. Google AI Studio 프로젝트에 결제 계정 연결
-
-1. [Google AI Studio(aistudio.google.com)](https://aistudio.google.com)에 접속합니다.
-2. 좌측 메뉴에서 **프로젝트(Projects)**를 클릭합니다.
-3. API를 연동할 프로젝트의 결제 설정(Billing)을 `무료 등급`에서 방금 크레딧을 연동한 결제 계정(`Tier 1 · 선불`)으로 변경합니다.
-
-![Google AI Studio 프로젝트 결제 등급 비교 화면](/assets/images/2026-03-05/google-ai-studio-projects-prepaid-tier.png)
-_Google AI Studio 프로젝트 목록: 일반 '무료 등급'과 결제 계정이 연결된 'Tier 1 · 선불' 등급의 차이_
-
-화면에서 확인할 수 있듯이, 결제 계정을 연결하면 프로젝트 등급이 `Tier 1 · 선불`로 전환됩니다. 이제 해당 프로젝트에서 발급된 API 키는 유료 인프라로 동작합니다.
-
----
-
-## API 키 발급 및 환경 변수 안전 관리
-
-### 1. API 키 생성
-
-1. AI Studio 좌측 메뉴의 **API 키(API keys)** 탭으로 이동합니다.
-2. `새 API 키 만들기(Create API key)`를 클릭하고, 방금 결제 계정을 연결한 `Tier 1` 프로젝트를 선택합니다.
-3. 생성된 키 문자열(`AIzaSy...`)을 안전한 장소에 복사합니다.
-
-> 발급받은 API 키는 절대 GitHub 공개 저장소나 클라이언트 코드에 하드코딩해서는 안 됩니다. 소스코드 유출 시 무단 과금 사고가 발생할 수 있습니다.
-{: .prompt-danger }
-
-### 2. 로컬 환경 변수(`.env`) 설정
-
-프로젝트 루트의 `.env` 파일에 발급받은 키를 등록하고, `.gitignore`에 `.env`가 등록되어 있는지 반드시 확인합니다:
+Bash 또는 Zsh에서 첫 줄을 실행한 뒤 키를 붙여넣고 Enter를 누릅니다. 입력값은 화면에 표시되지 않습니다. 둘째 줄로 환경 변수를 등록합니다. 키는 Git 저장소나 브라우저에서 실행되는 JavaScript에 넣지 않습니다.
 
 ```bash
-# .env (절대 깃 커밋 금지)
-SPRING_AI_GOOGLE_GENAI_API_KEY=AIzaSyDxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+read -rs GEMINI_API_KEY
+export GEMINI_API_KEY
 ```
 
-터미널이나 쉘 프로필에서 로컬 테스트를 진행할 때는 아래와 같이 환경 변수를 로드합니다:
+`curl` 7.76.0 이상에서 다음 명령을 실행합니다. `x-goog-api-key` 헤더로 인증하고 응답 JSON을 터미널에 출력합니다. [Gemini API 빠른 시작](https://aistudio.google.com/docs/quickstart)
 
 ```bash
-export SPRING_AI_GOOGLE_GENAI_API_KEY="AIzaSyDxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+curl --fail-with-body -sS \
+  -H "x-goog-api-key: ${GEMINI_API_KEY:?Set GEMINI_API_KEY first}" \
+  -H 'Content-Type: application/json' \
+  --data '{"contents":[{"parts":[{"text":"Reply with OK."}]}]}' \
+  'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent'
 ```
 
----
+성공 응답에서 `candidates[].content.parts[].text`는 모델 답변이고, `usageMetadata.totalTokenCount`는 해당 요청에 기록된 토큰 수입니다. 로컬 모의 서버에서 `curl`은 HTTP 200에 응답 본문을 출력하고 `0`으로 종료했습니다. HTTP 429에서는 오류 JSON을 남기고 `22`로 종료했습니다. 실제 프로젝트의 한도는 AI Studio의 **비율 제한**에서 확인합니다. [응답 필드](https://aistudio.google.com/api-reference/generate-content) · [비율 제한 화면](https://aistudio.google.com/rate-limit)
 
-## curl을 활용한 유료 표준 티어(standard) 동작 검증
+## AI Studio에서 월 $10 크레딧 신청하기
 
-발급된 API 키가 정상적으로 동작하며 실제 유료 표준 티어(`serviceTier: standard`)로 라우팅되는지 cURL 명령어로 즉시 검증할 수 있습니다. 
+Google AI Pro는 구독자 본인에게 Google Developer Program을 통해 월 **US$10** 상당의 Cloud 크레딧을 제공합니다. 이 개발자 혜택은 가족 그룹과 공유할 수 없습니다. 개발자 혜택을 처음 활성화한 날을 기준으로 매월 지급되며, 각 지급분은 발급일로부터 12개월간 유효합니다. 원화로 적용되는 금액은 적용 시점의 환율에 따라 달라집니다. [Google AI Pro 혜택](https://support.google.com/googleone/answer/14534406) · [개발자 프로그램 크레딧 FAQ](https://developers.google.com/profile/help/benefits#google-cloud-credits)
 
-2026년 기준 Google GenAI의 권장 초경량 모델인 `gemini-3.5-flash-lite` 엔드포인트를 호출해 봅니다:
+1. **Google AI Pro를 구독 중인 계정**으로 AI Studio에 로그인합니다.
+2. 왼쪽 메뉴의 크레딧 표시를 엽니다. 미수령 크레딧이 있다면 **Claim Google Cloud Credits** 창에서 **Redeem and Continue**를 선택합니다.
+3. 화면 안내에 따라 Google Developer Program 프로필을 연결하거나 만들고, 크레딧을 받을 **Cloud Billing 계정**을 선택합니다. AI Studio에서 결제 계정을 설정하고 이후 지급분의 자동 적용까지 설정할 수 있습니다. [AI Studio 크레딧 신청 가이드](https://aistudio.google.com/learn/claim-google-ai-plan-credits-in-ai-studio)
+4. API를 사용할 프로젝트가 무료 등급이라면 **프로젝트 → 결제 등급(Billing Tier) → 결제 설정(Set up billing)**에서 크레딧을 받은 결제 계정을 선택합니다. 프로젝트의 연결 상태를 확인한 뒤, **사용량 및 결제 → 결제** 상단의 **사용 가능한 GCP 크레딧 잔액**에서 적용된 크레딧을 확인합니다. [프로젝트 결제 연결](https://aistudio.google.com/docs/billing#setup-billing) · [AI Studio 결제 화면](https://aistudio.google.com/billing)
 
-```bash
-curl -s -X POST "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${SPRING_AI_GOOGLE_GENAI_API_KEY}" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "contents": [
-      {
-        "parts": [
-          { "text": "Hello, reply in 5 words." }
-        ]
-      }
-    ]
-  }' | jq .
-```
+신청할 크레딧이 있는 계정이라면 Google 공식 안내의 **Claim your credits → Open AI Studio** 버튼으로도 신청 화면을 열 수 있습니다. 로그인 상태에 따라 AI Studio 왼쪽 메뉴에 신청 카드 또는 현재 잔액이 표시됩니다. [공식 크레딧 신청 안내](https://aistudio.google.com/learn/claim-google-ai-plan-credits-in-ai-studio)
 
-### 실행 결과 및 응답 페이로드 분석
+![공식 신청 안내의 Claim your credits 카드와 강조 표시된 Open AI Studio 버튼](/assets/images/2026-12-05/ai-studio-credit-claim-guide.webp)
+_그림 1. Google 공식 신청 안내에서 **Open AI Studio**를 선택하면 크레딧 신청 화면으로 이동합니다._
 
-터미널에서 위 명령어를 실행하면 다음과 같이 깔끔한 응답 JSON이 수신됩니다:
+![Google AI Studio의 결제 메뉴와 사용 가능한 GCP 크레딧 잔액 표시](/assets/images/2026-12-05/ai-studio-gcp-credit-balance-ko.webp)
+_그림 2. 실제 AI Studio에서 왼쪽 **결제** 메뉴를 열고 상단의 **사용 가능한 GCP 크레딧 잔액**을 선택하면 크레딧 상세 내역을 볼 수 있습니다. 계정과 실제 금액은 가렸습니다._
 
-![Gemini API curl 호출 터미널 검증 콘솔](/assets/images/2026-03-05/gemini-api-curl-terminal-test.png)
-_실제 curl 호출 응답: serviceTier가 standard로 지정되어 데이터 프라이버시와 정규 처리 속도가 보장됨_
+신청 항목이 보이지 않으면 로그인한 계정과 구독 계정이 같은지 확인하고, Google Developer Program의 **My Benefits**에서 크레딧 상태를 확인합니다. 여기서 결제 계정을 고를 때 **Always use this billing account**를 선택하면 이후 지급분도 같은 계정에 자동 적용됩니다. 이미 적용된 크레딧은 다른 결제 계정으로 옮길 수 없으므로 프로젝트의 결제 계정을 먼저 대조합니다. [My Benefits](https://me.developers.google.com/benefits) · [크레딧 적용 및 자동 수령 안내](https://developers.google.com/profile/help/benefits#google-cloud-credits)
 
-반환된 JSON 메타데이터에서 주목할 핵심 필드는 다음과 같습니다:
+## 선불 잔액과 실제 비용 확인하기
 
-```json
-{
-  "candidates": [
-    {
-      "content": {
-        "parts": [
-          {
-            "text": "Hello, how can I help?"
-          }
-        ],
-        "role": "model"
-      },
-      "finishReason": "STOP",
-      "index": 0
-    }
-  ],
-  "usageMetadata": {
-    "promptTokenCount": 8,
-    "candidatesTokenCount": 7,
-    "totalTokenCount": 15,
-    "serviceTier": "standard"
-  },
-  "modelVersion": "gemini-3.5-flash-lite"
-}
-```
+**Prepay(선불)** 계정에서 크레딧을 API 비용에 쓰려면 최소 **US$5 또는 현지 통화 상당액**을 먼저 충전합니다. 내 계정의 최소 금액은 AI Studio 구매 화면에서 확인합니다. 선불 잔액이 0보다 클 때 적격 Cloud 크레딧이 선불 잔액보다 먼저 차감됩니다. 선불 잔액이 0이면 월간 크레딧이 남아 있어도 적용이 멈추며, 연결된 API 키에서 `402 Payment Required`가 발생할 수 있습니다. 결제 화면에서 프로모션 크레딧, 선불 잔액, 자동 충전 설정을 각각 확인합니다. [선불 충전](https://aistudio.google.com/docs/billing#purchase-prepay) · [Prepay 차감 순서](https://aistudio.google.com/docs/billing#cloud-credits-prepay)
 
-- `"serviceTier": "standard"`: 무료 티어의 제한적 인프라가 아닌, 엔터프라이즈급 정규 서비스 티어로 요청이 처리되었음을 나타냅니다. 데이터는 모델 재학습에 활용되지 않습니다.
-- `"modelVersion": "gemini-3.5-flash-lite"`: 가성비와 속도가 탁월하여 실무 마이크로서비스 연동에 최적화된 최신 경량 모델이 정상 응답했습니다.
-- `"totalTokenCount": 15`: 8개 입력 토큰과 7개 출력 토큰이 기록되었으며, 해당 비용은 월간 $10 크레딧 잔액에서 우선 차감됩니다.
+> **₩16,000을 충전하는 경우** 그 금액은 직접 구매한 선불 잔액에 들어갑니다. 월 $10 프로모션 크레딧은 별도로 표시됩니다. 실제 최소 충전액은 **결제 → 크레딧 구매하기**에서 지역과 등급에 맞춰 안내됩니다. 다음 월간 크레딧이 들어올 때 선불 잔액이 0보다 크면, 그 크레딧으로 적격 API 비용을 결제할 수 있습니다. [계정별 최소 충전액](https://aistudio.google.com/docs/billing#purchase-prepay)
+{: .prompt-info }
 
----
+`serviceTier: standard`는 요청 처리 방식입니다. 무료·유료 가격표가 모두 Standard 항목을 사용하므로 청구 등급이나 크레딧 차감 여부는 결제 화면에서 확인합니다. 월 $10은 적격 비용에 적용하는 크레딧입니다. 설정이 제공되는 프로젝트에서는 실험 기능인 지출 한도를 별도로 설정할 수 있습니다. 한도 반영이 지연되는 동안 사용한 금액은 청구될 수 있습니다. 일반 Google Cloud 신규 가입용 Welcome 크레딧은 현재 Gemini API 비용에 적용되지 않습니다. [결제 FAQ](https://aistudio.google.com/docs/billing#cloud-credits) · [프로젝트 지출 한도](https://aistudio.google.com/docs/billing#project-spend-caps)
 
-## 정리 및 다음 단계
+## 요청이 막혔을 때 확인할 항목
 
-이번 글에서는 다음 사항들을 살펴보았습니다:
-1. Google AI Studio 무료 티어의 데이터 프라이버시(학습 활용) 리스크와 속도 제한 극복 필요성
-2. Google One AI Premium(Gemini Pro) 구독자를 위한 Google Developer Program 매월 $10(₩15,348) 크레딧 수령 경로
-3. AI Studio 프로젝트를 선불 결제 계정에 연결하여 `Tier 1 · 선불` 인프라를 활성화하는 방법
-4. `gemini-3.5-flash-lite` 엔드포인트를 통한 API 키 동작 및 `standard` 서비스 티어 검증
+| 상태 | 먼저 볼 곳 |
+| :--- | :--- |
+| `403`과 `FREE_TIER_VERIFICATION_REQUIRED` | **프로젝트**에서 기기 인증을 완료합니다. |
+| `429 RESOURCE_EXHAUSTED` | **비율 제한**에서 요청에 사용한 프로젝트와 모델의 한도를 확인합니다. |
+| `402 Payment Required` | 선불 프로젝트라면 **결제**에서 연결된 계정과 선불 잔액을 확인합니다. |
+| API는 응답하지만 비용이 보이지 않음 | **사용량**에서 호출을 확인하고, **결제** 또는 **지출**에서 비용을 확인합니다. Cloud Billing의 비용 반영에는 24시간 이상 걸릴 수 있습니다. |
 
-다음 포스트에서는 이번에 발급받은 API 키를 기반으로 **Spring Boot 4.x / Spring AI 2.0.1의 공식 Google GenAI 스타터(`spring-ai-starter-model-google-genai`)**를 연동하고, `ChatClient` Fluent API를 활용한 동기 텍스트 생성과 구조화된 DTO 매핑을 구현해 봅니다.
+대시보드에서 보고 있는 프로젝트와 API 키가 발급된 프로젝트가 같은지 먼저 확인합니다. Spring 백엔드에 연결할 때는 키를 환경 변수로 전달하는 방식을 이어서 적용할 수 있습니다. [Gemini API 오류 문서](https://aistudio.google.com/docs/api-errors) · [청구 반영 지연](https://aistudio.google.com/docs/billing#delayed-billing) · [Spring AI에서 Google GenAI ChatClient 사용하기](/posts/spring-ai-google-genai-chat-client/)

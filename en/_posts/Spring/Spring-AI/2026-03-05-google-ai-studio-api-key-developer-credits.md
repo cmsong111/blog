@@ -1,168 +1,88 @@
 ---
-title: "Setting up Google AI Studio keys with monthly developer credits"
-description: "Issue a Google AI Studio API key, claim the $10 monthly Google Developer Program credit from Gemini Pro, and verify Tier 1 standard billing with curl."
+title: "Google AI Studio free Gemini API and monthly developer credits"
+description: "Try the Gemini API on a Free Tier project and claim the monthly $10 Google AI Pro Cloud credit inside Google AI Studio. Check how Prepay uses the credit."
 date: 2026-03-05 12:00:00 +0900
-tags: [gemini, ai, configuration]
+tags: [gemini, ai, configuration, rest-api]
 alt_url: /posts/google-ai-studio-api-key-developer-credits/
-mermaid: true
-image:
-  path: /assets/images/2026-03-05/google-developer-benefits-monthly-credit.png
-  alt: Google Developer Program monthly credit benefits dashboard
 ---
 
-> Google AI Studio's free tier is convenient for quick experiments, but its data-training policy and tight rate limits make it a poor fit for real backend work. Here is how I issue an API key, claim the monthly $10 Google Developer Program credit included with Google One AI Premium (Gemini Pro), and activate pay-as-you-go Tier 1 billing.
+> Start with a Free Tier project to make a Gemini API call without setting up billing. If you already subscribe to Google AI Pro, claim the monthly $10 Cloud credit in AI Studio and apply it to eligible Gemini API usage on a billed project.
 
-## Free tier limits and why billing matters
+> This guide reflects the December 5, 2026 documentation. Google announced in-product credit redemption and Cloud Billing setup on November 13. [Google's announcement](https://blog.google/innovation-and-ai/technology/developers-tools/google-cloud-credits-gdp-ai-studio/)
+{: .prompt-info }
 
-Google AI Studio lets you generate an API key without a credit card and start calling Gemini models right away. Once you wire that key into a Spring Boot backend or test suite, though, two free-tier constraints get in the way fast.
+## Choosing where to start
 
-### 1. Data privacy and model training
+| What you want to do | Where to start | What to check |
+| :--- | :--- | :--- |
+| Try a prompt in the browser | Open Chat in Google AI Studio and select a model. | Linking a paid project key to use paid features incurs charges on that key. |
+| Call Gemini from your code | Use an API key from a Free Tier project and pick a model with free pricing. | Model quotas apply. Some free projects require device verification. |
+| Use an existing Google AI Pro benefit | Claim the monthly $10 Cloud credit in AI Studio. | Link the project to the billing account that receives the credit. Prepay accounts need a positive balance. |
 
-Under the Google AI Studio terms, prompts and responses sent on the **Free Tier** may be collected and reviewed to improve Google's models. You shouldn't send internal schemas, customer payloads, or proprietary source code through a free-tier key.
+I start in Chat when all I need is a prompt result. When I need to wire Gemini into an application, I make the first request with a Free Tier key. The API's free allocation is governed by model and project limits. Those can include requests per minute, input tokens per minute, and requests per day. Two keys in the same project share its limits. Check the project and model in AI Studio to see the quota available to you. [Billing FAQ](https://aistudio.google.com/docs/billing#is-AI-Studio-free) · [Rate limits](https://aistudio.google.com/docs/rate-limits)
 
-When you attach a **Google Cloud Billing Account** to the project (Pay-as-you-go), Google excludes your API prompts and responses from model training.
+## Making a Free Tier API call
 
-### 2. Rate limits (RPM/TPM) and service tier
+1. Open **Projects** in AI Studio and confirm the project you want to use shows `Free Tier`. New users can start with the default project AI Studio creates after they accept the terms.
+2. Open **API keys** and select or create a key in that project. New keys in AI Studio are authorization keys with a default restriction to the Generative Language API.
+3. If the project shows **Verification needed**, complete device verification from the Projects page. Verification applies at the project level. [AI Studio API keys](https://aistudio.google.com/api-keys) · [Key management](https://aistudio.google.com/docs/api-key) · [Project verification](https://aistudio.google.com/docs/verification)
 
-Free-tier keys hit strict requests-per-minute (RPM) and tokens-per-minute (TPM) caps. Running streaming chat tests or parallel integration suites quickly triggers `429 Too Many Requests`. Switching to a billed project upgrades requests to the standard paid tier (`serviceTier: standard`) with higher quotas and steadier latency.
+This sample sends a plain text prompt to `gemini-3.5-flash-lite`. The model's **Standard → Free Tier** pricing lists free input and output. Check the relevant pricing rows before changing the model or enabling Search grounding. Use a public prompt or dummy data for the exercise. Google may use unpaid input and output to improve its products, with exceptions in some regions. [Flash-Lite pricing](https://aistudio.google.com/docs/pricing#gemini-3.5-flash-lite) · [Unpaid Services terms](https://aistudio.google.com/docs/terms#data-use-unpaid)
 
-```mermaid
-flowchart TD
-    Req["Gemini API Request"] --> Check{"Billing Account Linked?"}
-    Check -->|"No (Free Tier)"| Free["Strict RPM/TPM Limits & Training Eligible"]
-    Check -->|"Yes (Tier 1 Prepaid)"| Paid["Standard Tier & Excluded from Training"]
-    Paid --> Credit["Monthly $10 Developer Credit Applied First"]
-```
-
-| Option | Data privacy | Rate limits | Best fit |
-| :--- | :--- | :--- | :--- |
-| **AI Studio Free Tier** | May be used for model improvement | Low RPM/TPM | Public demos, throwaway prompt tests |
-| **AI Studio Pay-as-you-go (Tier 1)** | Excluded from model training | Production-ready quotas | Personal backends, side projects, Spring AI dev |
-| **Vertex AI (GCP)** | Enterprise IAM, VPC-SC, regional SLA | High / custom quotas | Regulated production workloads and team orgs |
-
-**When not to use AI Studio API keys**: If your organization requires IAM-based authentication instead of static API keys, regional data residency guarantees, or VPC Service Controls, skip AI Studio and connect through **Vertex AI** on Google Cloud instead.
-
-## Claiming the $10 monthly credit from Gemini Pro
-
-If you already subscribe to **Google One AI Premium (Gemini Pro)**, your account includes a [Google Developer Program](https://developers.google.com) benefit: **$10 per month (roughly ₩15,348) in Google Cloud and GenAI promotional credits**.
-
-Here is how to claim it:
-
-1. Sign in to your browser with the Google account that holds your Google One AI Premium subscription.
-2. Open the [Google Developer Program benefits dashboard](https://me.developers.google.com/benefits).
-3. Select the **Benefits** tab to view your recurring monthly **GenAI and Cloud credit** card and link it to your billing account.
-
-![Google Developer Program monthly credit benefits dashboard](/assets/images/2026-03-05/google-developer-benefits-monthly-credit.png)
-_Figure 1. Monthly promotional credit card (₩15,348 / $10) and linked billing account status in the Google Developer Program dashboard._
-
-This isn't a one-time voucher—a fresh credit is issued every month, and each grant stays valid for roughly a year. Paired with a low-cost model like `gemini-3.5-flash-lite`, $10 covers millions of tokens per month, which is plenty for backend development and integration testing.
-
-## Linking a Google Cloud billing account for Tier 1
-
-Credits land in a **Google Cloud Billing Account**, so you need to bind that billing account to your Google AI Studio project before the project upgrades out of the free tier.
-
-### 1. Creating the billing account and the $5 prepaid deposit
-
-If this is your first Google Cloud billing account, Google requires a payment card and may ask for a minimum **$5 prepaid deposit** as an anti-abuse measure.
-
-> Monthly promotional credits are consumed **before** your $5 prepaid balance or card is charged. As long as your development traffic stays under $10 a month, you won't see additional card charges.
-{: .prompt-tip }
-
-### 2. Switching your AI Studio project to Tier 1
-
-1. Open [Google AI Studio](https://aistudio.google.com).
-2. Click **Projects** in the left navigation bar.
-3. Change the billing setting on your target project from **Free tier** to the billing account holding your developer credits (**Tier 1 · Prepaid**).
-
-![Google AI Studio project billing tier comparison](/assets/images/2026-03-05/google-ai-studio-projects-prepaid-tier.png)
-_Figure 2. Google AI Studio Projects view comparing a Free tier project with a billed Tier 1 prepaid project._
-
-Once the project badge switches to `Tier 1`, every API key created under that project routes through the paid infrastructure.
-
-## Issuing and securing your API key
-
-1. Go to **API keys** in the left menu of Google AI Studio.
-2. Click **Create API key** and select your newly upgraded `Tier 1` project.
-3. Copy the generated `AIzaSy...` key into a local secret store or `.env` file.
-
-> Never commit API keys to Git or embed them in client-side code. A leaked key on a billed project can rack up unexpected charges within minutes.
-{: .prompt-danger }
-
-Add the key to your project's `.env` file and double-check that `.env` is listed in `.gitignore`:
+In Bash or Zsh, run the first line, paste your key, and press Enter. The terminal hides what you type. The second line exports the variable for local use. Keep the value out of Git and client-side JavaScript.
 
 ```bash
-# .env (never commit to Git)
-SPRING_AI_GOOGLE_GENAI_API_KEY=AIzaSyDxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+read -rs GEMINI_API_KEY
+export GEMINI_API_KEY
 ```
 
-For quick terminal tests, export it in your shell session:
+Run this command with `curl` 7.76.0 or later. It sends the API key in the `x-goog-api-key` header and prints the response body. [Gemini API quickstart](https://aistudio.google.com/docs/quickstart)
 
 ```bash
-export SPRING_AI_GOOGLE_GENAI_API_KEY="AIzaSyDxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+curl --fail-with-body -sS \
+  -H "x-goog-api-key: ${GEMINI_API_KEY:?Set GEMINI_API_KEY first}" \
+  -H 'Content-Type: application/json' \
+  --data '{"contents":[{"parts":[{"text":"Reply with OK."}]}]}' \
+  'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent'
 ```
 
-## Verifying the standard service tier with curl
+On success, look in `candidates[].content.parts[].text` for the model's reply. `usageMetadata.totalTokenCount` gives the token count recorded for that request. With a local mock server, the command printed the body and exited with `0` on HTTP 200. It kept the error JSON and exited with `22` on HTTP 429. The **Rate limits** page shows the quotas for your real project. [Response fields](https://aistudio.google.com/api-reference/generate-content) · [AI Studio Rate limits](https://aistudio.google.com/rate-limit)
 
-Before wiring the key into Spring Boot, verify with `curl` that the key works and that Google routes it to the paid `standard` tier. I tested against `gemini-3.5-flash-lite`:
+## Claiming the monthly $10 in AI Studio
 
-```bash
-curl -s -X POST "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${SPRING_AI_GOOGLE_GENAI_API_KEY}" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "contents": [
-      {
-        "parts": [
-          { "text": "Hello, reply in 5 words." }
-        ]
-      }
-    ]
-  }' | jq .
-```
+Google AI Pro includes **US$10 in monthly Cloud credits** for the primary subscriber through the Google Developer Program. The benefit is personal to the subscriber. Grants follow the date you first activated the developer benefit, and each grant stays valid for 12 months from issue. For a local-currency billing account, Google converts the amount at redemption. [Google AI Pro benefits](https://support.google.com/googleone/answer/14534406) · [Developer Program credit FAQ](https://developers.google.com/profile/help/benefits#google-cloud-credits)
 
-Running this command returns the generated response along with billing and token metadata:
+1. Sign in to AI Studio with the Google account that holds your Google AI Pro subscription.
+2. Open the credit indicator in the left navigation. If there are credits to claim, choose **Redeem and Continue** in the **Claim Google Cloud Credits** dialog.
+3. Follow the prompts to link or create your Google Developer Program profile and select a **Cloud Billing account**. The flow supports billing setup and automatic application of future monthly grants. [AI Studio's claim guide](https://aistudio.google.com/learn/claim-google-ai-plan-credits-in-ai-studio)
+4. If the project is on the Free Tier, open **Projects → Billing Tier → Set up billing** and select the account that received the credit. Confirm the project is linked, then open **Usage and billing → Billing** to see the available GCP credits. [Linking billing to a project](https://aistudio.google.com/docs/billing#setup-billing) · [AI Studio Billing](https://aistudio.google.com/billing)
 
-![Gemini API curl verification terminal output](/assets/images/2026-03-05/gemini-api-curl-terminal-test.png)
-_Figure 3. Terminal curl response confirming serviceTier is set to standard._
+When your account has credits to claim, **Claim your credits → Open AI Studio** in Google's guide also opens the claim screen. The AI Studio sidebar shows a claim card when credits are available to redeem or a balance after redemption. [Google's claim guide](https://aistudio.google.com/learn/claim-google-ai-plan-credits-in-ai-studio)
 
-Check three fields in the JSON payload:
+![Claim your credits card in Google's official guide with the Open AI Studio button highlighted](/assets/images/2026-12-05/ai-studio-credit-claim-guide.webp)
+_Figure 1. Choose **Open AI Studio** in Google's claim guide to open the redemption screen._
 
-```json
-{
-  "candidates": [
-    {
-      "content": {
-        "parts": [
-          {
-            "text": "Hello, how can I help?"
-          }
-        ],
-        "role": "model"
-      },
-      "finishReason": "STOP",
-      "index": 0
-    }
-  ],
-  "usageMetadata": {
-    "promptTokenCount": 8,
-    "candidatesTokenCount": 7,
-    "totalTokenCount": 15,
-    "serviceTier": "standard"
-  },
-  "modelVersion": "gemini-3.5-flash-lite"
-}
-```
+![Google AI Studio Billing menu and the highlighted eligible GCP credits indicator](/assets/images/2026-12-05/ai-studio-gcp-credit-balance-en.webp)
+_Figure 2. Open **Billing** in AI Studio, then select **eligible GCP credits** at the top to view credit details. The account and balance are hidden._
 
-- `"serviceTier": "standard"` confirms the request ran on the paid tier rather than the free tier, so your prompt data is excluded from model training.
-- `"modelVersion": "gemini-3.5-flash-lite"` confirms the target lightweight model answered the request.
-- `"totalTokenCount": 15` logs 8 input tokens and 7 output tokens, deducted from your monthly $10 developer credit first.
+If no claim option appears, check the signed-in account and visit **My Benefits** in the Developer Program. When you apply a credit there, **Always use this billing account** applies future grants to the same account automatically. Check which account pays for your project before accepting the grant. Google prevents transfers of credits after application. [My Benefits](https://me.developers.google.com/benefits) · [Credit application and auto-redemption FAQ](https://developers.google.com/profile/help/benefits#google-cloud-credits)
 
-## Production caveats and checklist
+## Checking Prepay and actual charges
 
-Before using this key in CI pipelines or backend services, verify these four items:
+On **Prepay**, first buy at least **US$5 or the local currency equivalent** in prepaid credits. The AI Studio purchase screen shows the minimum for your account. While the prepaid balance is positive, eligible Cloud credits cover Gemini API usage first. At a zero prepaid balance, Google stops applying those credits. A key from the billed project can then return `402 Payment Required` even while a monthly grant remains. The Billing screen shows prepaid and promotional balances. Check the auto-reload setting there too. [Buying prepaid credits](https://aistudio.google.com/docs/billing#purchase-prepay) · [Cloud credits and Prepay](https://aistudio.google.com/docs/billing#cloud-credits-prepay)
 
-- **Set a Cloud Billing budget alert**: Configure a $5 or $10 budget threshold in Google Cloud Billing so a runaway retry loop notifies you before touching your card.
-- **Restrict the API key in GCP**: In Google Cloud Console under *APIs & Services → Credentials*, restrict the key to the *Generative Language API* only.
-- **Confirm `.env` is ignored**: Run `git status` after adding your local `.env` file to be sure it isn't tracked.
-- **Separate dev and prod projects**: Keep personal monthly credits on a dev project and isolate production traffic under a dedicated organization billing account.
+> **For example, if you add ₩16,000**, that amount goes into your purchased Prepay balance. The monthly $10 promotional credit appears separately. **Billing → Buy credits** shows the minimum for your region and tier. If your Prepay balance is still positive when your next grant arrives, you can use that grant for eligible API charges. [Account-specific purchase minimum](https://aistudio.google.com/docs/billing#purchase-prepay)
+{: .prompt-info }
 
-With the `Tier 1` API key verified, you can wire it straight into Spring Boot 4 and Spring AI 2.0.1—see [Using Spring AI ChatClient with Google GenAI for sync calls](/en/posts/spring-ai-google-genai-chat-client/) for the full `spring-ai-starter-model-google-genai` setup.
+`serviceTier: standard` describes how the API processes a request. Both Free Tier and Paid Tier use Standard pricing rows, so use Billing to check credit application. The $10 grant offsets eligible charges. If the experimental project spend cap is available, you can set it to limit spending. Allow for the delay before Google enforces it. The current Cloud Welcome credit excludes Gemini API charges. [Billing FAQ](https://aistudio.google.com/docs/billing#cloud-credits) · [Project spend caps](https://aistudio.google.com/docs/billing#project-spend-caps)
+
+## Diagnosing a blocked request
+
+| What you see | What to check |
+| :--- | :--- |
+| `403` with `FREE_TIER_VERIFICATION_REQUIRED` | Open **Projects** and finish device verification. |
+| `429 RESOURCE_EXHAUSTED` | In **Rate limits**, check the project and model the request used. |
+| `402 Payment Required` | For a Prepay project, check the linked account and its prepaid balance in **Billing**. |
+| The API replies, but no charges appear | Check the call in **Usage** and the cost in **Billing** or **Spend**. Cloud Billing costs can take more than 24 hours to appear. |
+
+Check that the dashboard project matches the project that issued your key. That connects the response, usage, and billing details to the same request path. Use the same environment variable pattern when adding the key to a Spring service. [Gemini API errors](https://aistudio.google.com/docs/api-errors) · [Billing data delay](https://aistudio.google.com/docs/billing#delayed-billing) · [Using Google GenAI with Spring AI ChatClient](/en/posts/spring-ai-google-genai-chat-client/)
