@@ -79,7 +79,7 @@ Replace vague transitions with the actor, operation, and result. Keep a qualifie
 
 ## 3. Standard English Post Templates
 
-Use **4–7 top-level `<h2>` (`##`) sections** so both the Chirpy TOC and manual in-article AdSense placement (`assets/js/adsense-layout.js`) work cleanly.
+Use **5–6 top-level `<h2>` (`##`) sections** for standard posts and **7–8 `##` sections** for deep dives so both the Chirpy TOC and manual in-article AdSense placement (`assets/js/adsense-layout.js`: first ad before the 2nd `<h2>` when `>= 2`, second ad at 68% when `>= 7`) land cleanly. Give the first `##` section enough substance so the first ad does not appear immediately after a one-paragraph intro, and keep `###` subheadings sparse so the sidebar TOC stays scannable.
 
 For comparisons, benchmarks, architecture notes, migrations, and project retrospectives, choose a structure from the [article guide](article-structure.md#2-질문에-맞는-구성-선택). Give each heading a job. `Find the selected version` helps readers find a step, while `The version declared by the platform` introduces a mechanism.
 
@@ -179,14 +179,15 @@ For an untranslated link target, keep the original route, add `(Korean)` in Engl
 
 ## 5. Length Benchmark & Quality Checklist
 
-### 5.1 Recommended Length (5-Minute Read)
-- **Target**: **800–1,600 words** of prose (excluding fenced code blocks and Mermaid diagrams) — roughly a focused 5-minute engineering read.
+### 5.1 Recommended Length & Deep-Dive Discipline
+- **Standard posts (troubleshooting / quick start)**: **1,200–2,200 words** of prose (excluding fenced code blocks and Mermaid diagrams).
+- **Architecture / internals / source-code deep dives**: **2,000–3,500 words** of prose. Write one file per turn for long or series posts so prose is not compressed.
 - **Thin content floor**: Never publish an English post under **300 words** in `en/_posts/` (keep rough notes in `en/_drafts/`).
 
 ### 5.2 Pre-Publish English Quality Checklist
 - [ ] **Voice check**: Reads like a calm, direct first-person engineer (Namju Kim), with natural contractions and active voice—no stiff third-person or chatty slang.
 - [ ] **Zero AI-slop scan**: No banned filler openers (`"In today's..."`, `"Let's dive in"`), no hype words (`"seamlessly"`, `"robust"`, `"game-changer"`, `"leverage"`), and no clickbait title.
-- [ ] **Title & description**: Sentence-case title (40–65 chars), concise meta description (100–160 chars), opening blockquote summary (`> ...`), and 4–7 `<h2>` sections.
+- [ ] **Title & description**: Sentence-case title (40–65 chars), concise meta description (100–160 chars), opening blockquote summary (`> ...`), substantial first `<h2>`, and 5–6 `<h2>` (standard) or 7–8 `<h2>` (deep dive) sections.
 - [ ] **Technical depth** includes the relevant internals, trade-offs, and production caveats.
 - [ ] For posts that explain executable behavior, check the published snippets against [the experiment report](../../blog-code-experiment/SKILL.md#실험-보고서와-인계). Show the tested versions and observed result. Keep the evidence available through independent review.
 - [ ] For UI examples, capture the running interface. Include an external service screenshot or API result when it supports a claim. Label the environment in the caption and check the final image for sensitive data.
