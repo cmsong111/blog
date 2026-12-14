@@ -1,77 +1,109 @@
 ---
-title: "esbuild를 활용한 Vite 의존성 사전 번들링 메커니즘과 캐시 제어"
-description: "Vite가 CommonJS 호환성과 네트워크 요청 폭포 문제를 해결하기 위해 Go 기반 esbuild로 의존성을 사전 번들링하는 내부 메커니즘과 .vite/deps 캐시 생명주기를 분석합니다."
+title: "Vite 의존성 사전 번들링 내부 구조와 Rolldown 캐시 제어"
+description: "Vite가 CommonJS 호환성과 요청 폭포를 해결하는 의존성 사전 번들링 구조, Vite 8 Rolldown 전환, _metadata.json 해시 캐시 무효화와 운영 설정을 소스 코드 기준으로 분석합니다."
 date: 2026-08-05 12:00:00 +0900
 tags: [vite, build-tools, performance, caching]
 alt_url: /en/posts/vite-esbuild-pre-bundling-cache/
 mermaid: true
 ---
 
-> 브라우저의 Native ESM 지원만으로는 CommonJS 규격의 레거시 npm 패키지와 수백 개의 파일로 쪼개진 모듈 요청 폭포(Waterfall) 현상을 완전히 해결할 수 없습니다. 본 글에서는 Vite가 Go 기반의 초고속 번들러 esbuild를 활용하여 의존성을 사전에 번들링(Pre-bundling)하는 구조적 원리를 분석하고, `node_modules/.vite/deps` 디스크 캐시 및 브라우저 HTTP 캐시 제어 전략을 정리합니다.
+> Native ESM 개발 서버는 소스를 요청 시점에 변환하지만, `node_modules`의 CommonJS 패키지와 수백 개 파일로 쪼개진 의존성은 그대로 서빙할 수 없습니다. `vitejs/vite` `v8.4.3`(`rolldown@~1.4.0`) 소스 기준으로 사전 번들링 파이프라인, Vite 8 Rolldown 전환, `_metadata.json` 캐시 무효화와 `optimizeDeps` 설정을 정리합니다.
 
----
+> **Vite 8(`v8.4.3`, `rolldown@~1.4.0`)** 기준입니다. Vite 5~7은 `esbuild`로 사전 번들링했지만, Vite 8은 `esbuild`를 필수 의존성에서 제거하고 Rust 기반 **Rolldown**(`rolldownDepPlugin.ts`, `scan.ts`)으로 개발·프로덕션 엔진을 통합했습니다. 본문 캡처는 Vite 7(esbuild) 실행 화면입니다.
+{: .prompt-info }
 
-## 1. 배경: Native ESM 환경에서 마주하는 두 가지 현실적 과제
+## 1. Native ESM 개발 서버에서 의존성 사전 번들링이 필요한 이유
 
-앞선 글에서 살펴본 것처럼 Native ESM은 애플리케이션 코드를 온디맨드로 서빙하는 데 이상적입니다. 하지만 실무 프로젝트에서 외부 서드파티 라이브러리(`node_modules`)를 다룰 때는 다음과 같은 두 가지 심각한 장벽에 부딪히게 됩니다.
+[Native ESM 개발 서버 아키텍처](/posts/vite-native-esm-architecture/)처럼 Vite는 개발 중 애플리케이션 소스를 미리 번들링하지 않고 요청된 모듈만 변환합니다. 하지만 `node_modules` 패키지를 그대로 서빙하면 두 가지 병목이 생깁니다.
 
-### 1.1 CommonJS 및 UMD 모듈 호환성 부재
+첫째는 **CommonJS(CJS)·UMD 호환성**입니다. `react`, `react-dom` 등 많은 npm 패키지는 여전히 CJS/UMD로 배포됩니다. 브라우저는 `require()`와 `module.exports`를 실행할 수 없으므로 CJS를 정적 분석해 ESM으로 감싸고 중첩 `require`까지 하나의 ESM 그래프로 정리해야 합니다.
 
-npm에 배포된 수많은 패키지(예: `react`, `react-dom`)는 여전히 CommonJS(CJS) 또는 UMD 형식으로 작성되어 있습니다. CJS 모듈은 브라우저 환경에서 직접 실행할 수 없으며, 브라우저의 Native ESM은 `require`나 `module.exports` 문법을 이해하지 못합니다. 브라우저가 이를 정상적으로 임포트하려면 CJS 모듈을 표준 ESM 문법으로 변환해 주는 브릿지가 반드시 필요합니다.
-
-### 1.2 네트워크 요청 폭포(Network Waterfall) 현상
-
-트리쉐이킹을 위해 모든 함수가 개별 파일로 분리된 라이브러리가 대표적입니다. 예를 들어 `lodash-es`는 내부적으로 600개가 넘는 세부 모듈 파일로 구성되어 있습니다. 브라우저가 `import { debounce } from 'lodash-es'` 구문을 만났을 때 아무런 사전 처리 없이 Native ESM으로 순차 요청하게 되면, 수백 개의 HTTP 요청이 동시에 쏟아지며 네트워크 병목이 발생하고 페이지 로딩이 수 초간 멈추게 됩니다.
+둘째는 **네트워크 요청 폭포(Network Waterfall)**입니다. 순수 ESM이라도 함수마다 파일을 나눈 `lodash-es`는 `import { debounce } from 'lodash-es'` 한 줄로 600개 이상의 연쇄 HTTP 요청을 일으켜 초기 로딩을 지연시킵니다.
 
 ```mermaid
 flowchart TD
-    subgraph ProblemWaterfall["사전 번들링이 없는 경우 (요청 폭포 병목)"]
-        Browser["브라우저"] -->|"1. import lodash-es"| Server["Dev Server"]
-        Server -->|"2. lodash.js 반환 (내부 import 600개)"| Browser
-        Browser -->|"3. GET /debounce.js"| Server
-        Browser -->|"4. GET /isObject.js"| Server
-        Browser -->|"5. GET /now.js ... (600개 동시 요청 폭주)"| Server
-    end
+    B["브라우저 (Native ESM)"] -->|"1. import lodash-es"| S["Vite Dev Server"]
+    S -->|"2. lodash.js 반환"| B
+    B -->|"3. 내부 모듈 600+ 요청"| W["네트워크 요청 폭포"]
+    W -->|"사전 번들링 적용"| P["lodash-es.js 단일 청크"]
+    P -->|"1회 요청 + immutable 캐시"| B
 ```
 
----
+의존성 사전 번들링은 애플리케이션 소스는 온디맨드 ESM으로 유지하면서 `node_modules`만 단일(또는 소수의 공유) ESM 청크로 합치는 하이브리드 계층입니다. CJS 오류와 요청 폭포를 동시에 해소하고 안정적인 브라우저 캐시 키를 만듭니다.
 
-## 2. esbuild를 활용한 의존성 사전 번들링(Pre-bundling)
+## 2. 정적 스캔부터 번들 커밋까지 의존성 최적화 파이프라인
 
-Vite는 개발 서버를 기동하기 직전, Go 언어로 작성된 초고속 번들러 **esbuild**를 실행하여 외부 의존성만을 타깃으로 사전 번들링(Pre-bundling)을 수행합니다.
+`packages/vite/src/node/optimizer/`의 `scan.ts`, `index.ts`, `optimizer.ts`는 **진입점 결정 → 정적 스캔 → 임시 폴더 번들링 → 원자적 커밋 → 런타임 추가 발견** 순서로 동작합니다.
 
 ```mermaid
-flowchart LR
-    subgraph PreBundlingProcess["esbuild 의존성 사전 번들링 흐름"]
-        Scan["1. 코드 정적 스캔 (HTML, TSX 등)"] --> Discover["2. 외부 모듈 식별 (react, lodash-es)"]
-        Discover --> Esbuild["3. esbuild 실행 (CommonJS -> ESM 변환 & 단일 파일 병합)"]
-        Esbuild --> Cache["4. .vite/deps 디렉토리에 캐싱"]
-    end
+flowchart TD
+    E["1. computeEntries (진입점 결정)"] --> S["2. rolldownScanPlugin (의존성 스캔)"]
+    S --> B["3. prepareRolldownOptimizerRun (임시 번들)"]
+    B --> M["4. _metadata.json + rename 커밋"]
+    M --> C["5. onCrawlEnd / registerMissingImport"]
+    C -->|"새 의존성 발견 시"| B
 ```
 
-### 2.1 사전 번들링의 핵심 역할
+서버 시작 시 `createDepsOptimizer()`(`optimizer.ts`)의 `init()`이 `loadCachedDepOptimizationMetadata()`로 기존 캐시를 검사합니다. 캐시가 없으면 `scanImports()`(`scan.ts`)가 `computeEntries()`(`optimizeDeps.entries` → `config.input`/`build.rolldownOptions.input` → `**/*.html`)로 진입점을 찾습니다.
 
-1. **모듈 포맷 변환 (CommonJS -> ESM)**:
-   - CJS 모듈의 `module.exports`를 정적으로 분석하여 브라우저가 인식할 수 있는 Named Export 구문으로 래핑합니다.
-2. **모듈 평탄화(Flattening)**:
-   - 수백 개의 내부 파일로 쪼개진 `lodash-es`를 단 하나(또는 소수)의 ESM 청크 파일(`lodash-es.js`)로 압축 결합하여 브라우저의 HTTP 요청 수를 1개로 줄입니다.
-3. **esbuild의 압도적인 속도**:
-   - esbuild는 Go 언어로 작성되어 병렬 처리에 최적화되어 있으며, 메모리 재사용률이 높습니다. 일반적인 JavaScript 기반 번들러 대비 10배에서 100배 빠른 속도로 동작하므로, 수십 개의 의존성을 변환하는 데 20~50밀리초 내외밖에 걸리지 않습니다.
+`prepareRolldownScanner()`는 `rolldownScanPlugin()`으로 Rolldown `scan()`을 실행합니다. `.html`·`.vue`·`.svelte`·`.astro`·`.imba`(`htmlTypesRE`)의 `<script>`를 가상 모듈로 추출하고, TS/JSX `import.meta.glob`는 Oxc `transformSync`로 변환해 크롤링합니다. 외부 패키지는 경로만 `deps`에 기록해 외부화하며, `orderedDependencies()`로 정렬해 `browserHash`를 고정합니다.
 
----
+수집 목록과 `optimizeDeps.include`는 `runOptimizeDeps()`(`index.ts`)에서 임시 폴더(`processingCacheDir`, `{"type": "module"}` `package.json`)에 번들링됩니다. `prepareRolldownOptimizerRun()`이 `flattenId()`로 경로를 평탄화(`react-dom_client.js`)해 ESM 청크(`sourcemap: 'hidden'`)를 쓰고, 진입점마다 `fileHash = getHash(metadata.hash + file + JSON.stringify(chunk.imports))`를 기록합니다. `commit()`은 `_metadata.json`을 쓴 뒤 기존 `deps`를 임시 경로로 rename하고 새 폴더를 `deps`로 rename한 다음 이전 폴더를 `fsp.rm()`으로 삭제해 캐시 손상을 막습니다.
 
-## 3. 캐시 저장소 분석: `node_modules/.vite/deps`
+스캐너가 놓친 동적 import는 `holdUntilCrawlEnd`(기본 `true`)로 처리합니다. `waitForRequestsIdle().then(onCrawlEnd)`까지 커밋을 보류했다가 `registerMissingImport()`로 추가된 패키지가 있으면 첫 결과를 취소하고 한 번에 재번들링합니다. 워밍업 뒤 런타임 발견은 `debounceMs = 100`(100ms) 동안 모아 `rerun()`합니다.
 
-사전 번들링된 의존성 결과물은 로컬 디스크의 `node_modules/.vite/deps` 경로에 안전하게 보관됩니다.
+## 3. Vite 5~7 esbuild에서 Vite 8 Rolldown 단일 엔진으로의 전환
 
-실제 프로젝트 디렉토리를 열어 캐시 구조와 메타데이터 파일을 확인해 보겠습니다.
+Vite 5~7은 개발 사전 번들링에 `esbuild`, 프로덕션 빌드에 `Rollup`을 쓰는 이중 번들러 구조였습니다. 두 도구의 AST 파서와 CJS Interop 규칙이 달라 개발에서는 동작하던 패키지가 빌드 후 `default` export 오류를 내는 문제가 발생했습니다.
+
+**Vite 8(`v8.4.3`)**은 Rust 기반 **Rolldown**(Oxc 코어)으로 두 파이프라인을 통합했습니다. `packages/vite/package.json`에서 `esbuild`가 `dependencies`에서 제거되고 선택적 `peerDependencies`로만 남았습니다.
+
+```json
+// packages/vite/package.json (vitejs/vite v8.4.3 발췌)
+{
+  "name": "vite",
+  "version": "8.4.3",
+  "dependencies": {
+    "lightningcss": "^1.33.0",
+    "picomatch": "^4.0.7",
+    "postcss": "^8.5.35",
+    "rolldown": "~1.4.0",
+    "tinyglobby": "^0.2.17"
+  },
+  "peerDependencies": {
+    "esbuild": "^0.27.0 || ^0.28.0"
+  },
+  "peerDependenciesMeta": {
+    "esbuild": { "optional": true }
+  }
+}
+```
+
+사전 번들링 내부는 `rolldownDepPlugin.ts`가 세 역할로 분담합니다.
+
+- **`vite:dep-pre-bundle-assets`**: `.css`, `.wasm`, `.vue`, `.svelte`, `.astro`, `.jsx`, `.tsx`와 에셋(`externalTypes`)을 외부화하고, CJS의 `require('./style.css')`는 `vite:dep-pre-bundle:external-conversion`으로 ESM `import`로 변환합니다.
+- **`vite:dep-pre-bundle`**: `esmPackageCache`·`cjsPackageCache`를 분리해 해석합니다. 외부화된 Node 내장 모듈은 개발 모드에서 `Object.create(new Proxy({}, ...))` 스텁으로 경고하고, `new URL('./worker.js', import.meta.url)`은 `.vite/deps` 상대 경로로 재작성합니다.
+- **`rolldownCjsExternalPlugin`**: `platform === 'browser'`에서 `exclude` 패키지를 CJS `require()`로 호출할 때 `vite:cjs-external-facade`(`import * as m from ...; module.exports = { ...m }`)로 감쌉니다.
+
+Interop 여부는 `extractExportsData()`(`es-module-lexer` + `transformWithOxc` 폴백)와 `needsInterop()`이 `!hasModuleSyntax` 또는 `isSingleDefaultExport`를 감지해 결정합니다.
+
+| 항목 | Vite 5 ~ 7 (이중 번들러) | Vite 8 (`v8.4.3`, Rolldown) |
+| :--- | :--- | :--- |
+| **사전 번들링** | `esbuild` (`esbuildDepPlugin`) | `rolldown@~1.4.0` (`rolldownDepPlugin.ts`) |
+| **스캐너** | `esbuild` 스캐너 | `rolldown` `scan()` + `rolldownScanPlugin` |
+| **프로덕션 빌드** | `Rollup` | `rolldown` (단일 엔진) |
+| **옵티마이저 옵션** | `esbuildOptions` | `rolldownOptions` |
+| **JSX/TS 폴백** | `esbuild` 로더 | Oxc `transformWithOxc` / `transformSync` |
+| **CJS Interop** | esbuild·Rollup 불일치 가능 | 개발·프로덕션 동일 규칙 |
+
+## 4. 디스크 캐시 `_metadata.json` 구조와 해시 무효화 조건
+
+사전 번들링 산출물은 기본 `node_modules/.vite/deps`(`cacheDir`로 변경)에 저장됩니다. 의존성이 꼬이면 이 폴더와 `_metadata.json`으로 번들 목록과 해시를 확인합니다.
 
 ![Vite .vite/deps 캐시 디렉토리 구조 및 메타데이터 확인](/assets/images/2026-08-05/vite-node-modules-deps-cache-inspection.png)
-_node_modules/.vite/deps 디렉토리 트리 및 _metadata.json 캐시 해시 정보_
+_그림 1. Vite 7(esbuild) 환경의 `node_modules/.vite/deps` 디렉토리 트리와 `_metadata.json` 캐시 해시._
 
-### 3.1 `_metadata.json`의 구조와 역할
-
-캐시 디렉토리 내부의 `_metadata.json` 파일은 사전 번들링의 신선도(Freshness)를 판별하는 기준점입니다:
+`_metadata.json` 스키마는 Vite 8에서도 동일하며, 진입점 번들은 `optimized`, 공유·동적 청크는 `chunks`에 기록됩니다.
 
 ```json
 // node_modules/.vite/deps/_metadata.json
@@ -84,107 +116,46 @@ _node_modules/.vite/deps 디렉토리 트리 및 _metadata.json 캐시 해시 �
     "react": {
       "src": "../../react/index.js",
       "file": "react.js",
-      "fileHash": "4a71c89e"
+      "fileHash": "4a71c89e",
+      "needsInterop": true
     },
     "react-dom/client": {
       "src": "../../react-dom/client.js",
       "file": "react-dom_client.js",
-      "fileHash": "9b52f10c"
+      "fileHash": "9b52f10c",
+      "needsInterop": true
     },
     "lodash-es": {
       "src": "../../lodash-es/lodash.js",
       "file": "lodash-es.js",
-      "fileHash": "3c84e12d"
+      "fileHash": "3c84e12d",
+      "needsInterop": false
     }
-  }
+  },
+  "chunks": {}
 }
 ```
 
-- **`lockfileHash`**: `pnpm-lock.yaml`, `package-lock.json`, `yarn.lock` 등의 락파일 해시값입니다. 패키지를 새로 설치하거나 버전을 업그레이드하면 이 값이 변경됩니다.
-- **`configHash`**: `vite.config.ts` 내의 `optimizeDeps` 관련 설정 변경 여부를 감지합니다.
-- **`browserHash`**: 브라우저 요청 시 쿼리 스트링(`?v=8c5a21ef`)으로 전달되어, 캐시가 유효한 동안 브라우저가 서버에 요청조차 보내지 않고 브라우저 캐시에서 즉각 꺼내 쓰도록 유도합니다.
+캐시 무효화는 `index.ts`의 네 해시 함수로 결정됩니다.
 
----
+1. **`lockfileHash` (`getLockfileHash`)**: `.pnpm/lock.yaml`, `.package-lock.json`, `.yarn-state.yml`, `bun.lock`(폴백 `yarn.lock`)을 해싱하며, npm·bun·Yarn PnP는 `patches/` 안의 `.patch` 이름과 `mtimeMs`까지 포함합니다.
+2. **`configHash` (`getConfigHash`)**: `NODE_ENV`/`mode`, `root`, `tsconfig`, `resolve`, `assetsInclude`, `plugins` 이름, `optimizeDeps.include`/`exclude`, `rolldownOptions`, `optimizeDepsPluginNames`를 직렬화합니다.
+3. **`hash` (`getDepHash`)**: `getHash(lockfileHash + configHash)`로 시작 시 캐시 무효화를 결정합니다.
+4. **`browserHash` (`getOptimizedBrowserHash`)**: `getHash(hash + JSON.stringify(deps) + timestamp)`로 런타임 의존성 추가 시 브라우저 URL만 갱신합니다.
 
-## 4. 캐시 무효화(Cache Invalidation)와 강제 재번들링
-
-개발 서버를 구동할 때마다 의존성을 다시 번들링한다면 불필요한 지연이 발생합니다. 따라서 Vite는 캐시를 재활용하되, 다음 세 가지 조건 중 하나라도 충족되면 자동으로 사전 번들링을 다시 수행합니다:
-
-1. 패키지 매니저 락파일(`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`)의 내용이 변경된 경우
-2. `package.json`의 `dependencies` 목록이 변경된 경우
-3. `vite.config.ts` 내의 `optimizeDeps` 필드 설정이 변경된 경우
-
-### 4.1 `--force` 옵션을 통한 수동 캐시 갱신
-
-npm 패키지를 `npm link` 등으로 로컬 심볼릭 링크하여 테스트하거나 캐시 파일이 꼬였을 때는 `--force` 플래그를 전달하여 캐시를 즉시 파기하고 재생성할 수 있습니다.
+`npm link`/`pnpm link` 패키지나 `node_modules` 직접 수정은 두 해시를 바꾸지 않으므로 `--force --debug deps`로 캐시를 강제 갱신합니다.
 
 ```bash
-# bash
-# .vite 디렉토리를 지우고 강제로 사전 번들링 수행
+# 기존 .vite/deps 캐시를 삭제하고 스캔·최적화 디버그 로그 출력
 pnpm vite --force --debug deps
 ```
 
 ![Vite --force 플래그를 통한 사전 번들링 강제 실행 콘솔 로그](/assets/images/2026-08-05/vite-esbuild-pre-bundling-terminal-log.png)
-_vite --force 실행 시 이전 캐시를 제거하고 esbuild를 통해 의존성을 17.8ms 만에 재번들링하는 콘솔 화면_
+_그림 2. Vite 7(esbuild) 환경에서 `--force --debug deps` 실행 시 4개 패키지를 17.82ms 만에 재번들링한 출력._
 
-로그에서 확인할 수 있듯이, Vite는 기존 캐시를 정리한 뒤 4개의 주요 패키지를 esbuild를 통해 단 17.82ms 만에 ESM 규격으로 새롭게 번들링하여 디스크와 메모리에 적재합니다.
+## 5. 브라우저 불변 HTTP 캐시와 런타임 재최적화 연동
 
----
-
-## 5. 실무 설정: `optimizeDeps` 세부 제어
-
-대부분의 프로젝트에서는 Vite의 자동 의존성 탐색 기능이 훌륭하게 작동하지만, 동적 import나 복잡한 모노레포 구조에서는 명시적인 설정이 필요할 때가 있습니다.
-
-### 5.1 `vite.config.ts` 설정 예제
-
-다음은 의존성 사전 번들링을 미세 조정할 수 있는 설정 파일 예시입니다:
-
-```typescript
-// vite.config.ts
-import { defineConfig } from 'vite';
-import react from '@vitejs/plugin-react';
-
-export default defineConfig({
-  plugins: [react()],
-  optimizeDeps: {
-    // 1. 소스 코드에서 동적 임포트(dynamic import)되어 자동 스캔에서 누락될 수 있는 패키지 강제 포함
-    include: [
-      'lodash-es',
-      'dayjs',
-      'dayjs/plugin/utc',
-      'dayjs/plugin/timezone'
-    ],
-
-    // 2. 이미 완벽한 ESM 형태로 제공되며, 로컬 심볼릭 링크로 자주 수정되는 내부 패키지는 번들링에서 제외
-    exclude: [
-      '@my-org/shared-utils'
-    ],
-
-    // 3. esbuild 빌드 옵션 커스텀 조정 (JSX 팩토리나 타깃 설정)
-    esbuildOptions: {
-      target: 'es2022',
-      define: {
-        global: 'globalThis'
-      }
-    }
-  }
-});
-```
-
-### 5.2 주요 옵션 사용 가이드
-
-- **`include`**:
-  - Vite는 기본적으로 정적 `import` 구문만을 크롤링하여 사전 번들링 대상을 찾습니다.
-  - 만약 `const module = await import('heavy-library')`와 같이 런타임에 동적으로 로드되는 패키지가 있다면, 최초 호출 시점에 지연이나 에러가 발생할 수 있습니다. 이를 방지하기 위해 `include` 배열에 명시해 두면 서버 기동 시점에 미리 번들링됩니다.
-- **`exclude`**:
-  - 이미 순수 Native ESM으로만 구성되어 있고 단일 파일로 잘 배포된 모던 라이브러리는 굳이 사전 번들링을 거치지 않아도 됩니다.
-  - 특히 모노레포 환경에서 자주 수정되는 워크스페이스 내부 패키지는 `exclude`에 추가해야 코드 수정 시 매번 사전 번들링이 재실행되는 것을 막을 수 있습니다.
-
----
-
-## 6. 브라우저 캐싱 전략과의 결합
-
-Vite는 이렇게 생성된 사전 번들링 파일들을 브라우저에 서빙할 때 매우 공격적인 캐시 정책을 적용합니다:
+Vite는 수정이 잦은 프로젝트 소스(`/src/App.tsx`)는 `Cache-Control: no-cache`와 `ETag`(`304`)로 검증하지만, `.vite/deps/` 파일은 `getOptimizedDepId()`로 `?v=<browserHash>`를 붙이고 불변 헤더로 응답합니다.
 
 ```http
 HTTP/1.1 200 OK
@@ -193,28 +164,75 @@ Cache-Control: max-age=31536000, immutable
 ETag: W/"8c5a21ef"
 ```
 
-- **`immutable`**: 브라우저에게 "이 파일은 절대 변경되지 않으니 새로고침 시에도 서버에 유효성 검증 요청을 보내지 말라"고 지시합니다.
-- **버전 쿼리 스트링(`?v=xxx`)**: 만약 의존성이 갱신되어 `browserHash`가 달라지면 브라우저는 새로운 URL로 인식하여 최신 번들 파일을 다시 다운로드합니다.
+`immutable` 덕분에 브라우저는 새로고침 시 `If-None-Match` 검증 없이 캐시에서 즉시 로드합니다. 런타임에 미등록 패키지를 만나면 `optimizer.ts`가 다음 순서로 처리합니다.
 
-결과적으로 개발자는 최초 1회 방문 이후에는 외부 라이브러리 로딩에 따른 네트워크 지연을 사실상 0밀리초(Zero latency)에 가깝게 누릴 수 있습니다.
+1. `registerMissingImport()`가 패키지를 `metadata.discovered`에 넣고 `processing` Promise로 요청을 대기시킵니다.
+2. `debouncedProcessing()`이 100ms(`debounceMs`) 동안 추가 발견을 모아 `runOptimizer()`를 실행합니다.
+3. **`needsReload`**는 `needsInteropMismatch`, `metadata.hash` 변경, 기존 의존성 `fileHash` 변경 시에만 참이 됩니다.
+4. 기존 `fileHash`가 그대로면 `browserHash`를 유지해 **전체 새로고침 없이** 새 모듈만 내려줍니다. 공유 청크가 바뀌면 `moduleGraph.invalidateAll()`과 `{ type: 'full-reload', path: '*' }`로 전체를 갱신합니다.
 
----
+구버전 코드가 보일 때는 Network 탭의 `?v=`와 `_metadata.json`의 `browserHash`를 대조합니다. 다르면 브라우저 캐시, 같으면 디스크 캐시 문제이며, DevTools `Disable cache`는 `immutable`을 무력화하므로 속도 측정 시 꺼 둡니다.
 
-## 7. 차세대 Vite의 진화: esbuild 이중 번들러에서 Vite 8 Rolldown 단일 통합으로
+## 6. `optimizeDeps` 설정 전략과 사전 번들링을 피해야 할 상황
 
-esbuild를 활용한 사전 번들링은 개발 서버의 속도를 획기적으로 개선했지만, 아키텍처적으로 한 가지 근본적인 과제를 남겼습니다. 바로 **"개발 환경(esbuild)과 프로덕션 빌드(Rollup)의 번들러 불일치(Dual-Bundler Divergence)"** 문제입니다.
+동적 import, 중첩 CJS, 모노레포 패키지가 섞이면 `vite.config.ts`에서 `optimizeDeps`를 명시적으로 제어해야 합니다. Vite 8에서는 `esbuildOptions`가 `@deprecated`이고 `rolldownOptions`가 표준입니다.
 
-- **Vite 5~7 (이중 번들러 체제)**:
-  - 개발 환경에서는 Go 기반의 esbuild가 CommonJS 변환 및 사전 번들링을 수행하고, 프로덕션 빌드에서는 JavaScript 기반의 Rollup이 전체 번들링을 수행합니다.
-  - 두 도구의 AST 파서와 CommonJS 상호운용성(Interop) 처리 규칙이 미묘하게 달라, "개발 서버에서는 정상 동작하던 라이브러리가 프로덕션 빌드 배포 후에만 CJS export 참조 에러를 내뿜는" 고질적인 트러블슈팅 포인트가 존재했습니다.
-- **Vite 8 (Rolldown 기반 단일 Rust 코어 통합)**:
-  - 차세대 **Vite 8**에서는 Rust 기반 초고속 번들러인 **Rolldown(VoidZero 주도, Oxc 코어)**이 esbuild의 사전 번들링 영역까지 전면 대체합니다.
-  - 개발 서버의 사전 번들링과 프로덕션 빌드가 **단일 Rolldown 엔진으로 통일**됨으로써, 이중 번들러 불일치가 완전히 해소되고 개발과 프로덕션이 100% 동일한 모듈 변환 결과를 보장받게 됩니다.
+```typescript
+// vite.config.ts (Vite 8 기준)
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
 
----
+export default defineConfig({
+  plugins: [react()],
+  optimizeDeps: {
+    // 1. 스캐너가 놓치는 동적 import나 중첩 CJS 패키지 명시
+    include: [
+      'lodash-es',
+      'dayjs/plugin/utc',
+      'dayjs/plugin/timezone',
+      'my-esm-wrapper > legacy-cjs-dep',
+    ],
+    // 2. 모노레포 내부 ESM 패키지나 Vite 플러그인 변환이 필요한 패키지 제외
+    exclude: ['@my-org/shared-ui'],
+    // 3. Vite 8 Rolldown 옵티마이저 옵션 (기존 esbuildOptions 대체)
+    rolldownOptions: {
+      transform: {
+        target: 'es2022',
+        define: { global: 'globalThis' },
+      },
+    },
+    holdUntilCrawlEnd: true,
+  },
+});
+```
 
-## 8. 마치며
+| 상황 / 증상 | 권장 옵션 | 효과 및 트레이드오프 |
+| :--- | :--- | :--- |
+| 동적 라우트 진입 시 full-reload 반복 | `include: ['pkg']` | 기동 시 미리 번들링해 런타임 리로드 제거 |
+| ESM 래퍼 내부 CJS 의존성 오류 | `include: ['esm > cjs']` | 중첩 CJS를 명시적으로 ESM 변환 |
+| 모노레포 로컬 패키지 HMR 미반영 | `exclude: ['@org/pkg']` | 사전 번들링 생략 후 소스로 HMR 적용 (ESM 필요) |
+| `Mixed ESM and CJS` 경고 반복 | `needsInterop: ['pkg']` | 초기 스캔부터 Interop 강제 |
+| Vite 8 옵티마이저 타깃·`define` | `rolldownOptions` | Rolldown 네이티브 옵션 전달 (`esbuildOptions` 대체) |
+| 고정 의존성 목록 스캔 생략 | `noDiscovery: true` + `include` | 스캔 비용 제거, 누락된 CJS는 즉시 오류 |
 
-Vite의 의존성 사전 번들링은 순수 Native ESM 아키텍처의 한계를 현실적인 웹 생태계에 맞추어 보완한 영리한 하이브리드 솔루션입니다. Vite 7까지의 esbuild 고속 연산과 디스크/브라우저 이중 캐시 체계를 이해하는 것은, Vite 8 Rolldown 단일 번들러 시대로의 전환을 준비하는 데 있어서도 핵심적인 밑거름이 됩니다.
+**언제 사전 번들링을 쓰지 말아야 하는가**도 명확합니다. [pnpm 워크스페이스 모노레포 구성](/posts/vite-pnpm-workspaces-monorepo-setup/)에서 자주 수정하는 순수 ESM 내부 패키지, `import.meta.glob`·가상 모듈(`virtual:*`)·커스텀 Vite 플러그인에 의존하는 라이브러리, 미컴파일 `.vue`/`.svelte` SFC와 raw CSS 전처리기를 export하는 컴포넌트 패키지는 `exclude`로 빼서 메인 개발 파이프라인이 처리하게 두어야 합니다.
+
+## 7. 운영 함정과 실무 점검 체크리스트
+
+> **주의: `exclude`로 인한 이중 인스턴스(Dual Instance) 버그**
+> `react`나 상태 관리 스토어를 `exclude`에 넣었는데 사전 번들링된 다른 패키지가 이를 다시 import하면 브라우저에 두 인스턴스가 공존합니다. `optimizeDeps.ignoreOutdatedRequests: true`도 구·신 청크 공존을 유발하므로 기본값(`false`)을 유지합니다.
+{: .prompt-warning }
+
+초기 크롤링 뒤 조건부 import가 시간차를 두고 로드되면 100ms 디바운스 간격으로 full-reload가 반복될 수 있으므로, 콘솔의 `optimizeDeps.include` 팁을 반영해 루프를 끊습니다. Vite 8은 Rolldown으로 번들러를 통일했지만 개발·프로덕션의 트리쉐이킹과 청크 생명주기는 다르므로, `rolldownOptions`나 의존성 설정 변경 후에는 `vite build`와 `vite preview`로 검증해야 합니다.
+
+- [ ] **캐시 무효화 확인**: `pnpm vite --debug deps`로 `lockfileHash`·`configHash` 변경 여부를 확인했는가?
+- [ ] **`?v=` 해시 대조**: Network 탭의 `?v=<browserHash>`와 `_metadata.json`을 비교했는가?
+- [ ] **콜드 스타트 경고 정리**: `optimizeDeps.include` 팁과 `Mixed ESM and CJS` 경고를 반영했는가?
+- [ ] **모노레포·SFC 분리**: 편집이 잦은 ESM·SFC 패키지는 `exclude`하고 내부 CJS만 `include`했는가?
+- [ ] **Vite 8 옵션·빌드 검증**: `esbuildOptions`를 `rolldownOptions`로 교체하고 `vite build`를 확인했는가?
+
+### 참고 자료
 
 {% linkpreview "https://vite.dev/guide/dep-pre-bundling.html" %}
+
+{% linkpreview "https://vite.dev/config/dep-optimization-options.html" %}
