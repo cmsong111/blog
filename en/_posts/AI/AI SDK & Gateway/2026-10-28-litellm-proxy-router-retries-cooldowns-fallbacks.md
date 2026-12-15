@@ -8,6 +8,8 @@ mermaid: true
 image:
   path: /assets/images/2026-10-28/litellm-router-cooldown-fallback.webp
   alt: "Terminal output from LiteLLM Proxy v1.112.0 showing same-group retry, 15-second cooldown isolation and recovery, and backup fallback header counts vs upstream 503 logs"
+redirect_from:
+  - /posts/litellm-model-fallback/
 ---
 
 > When an upstream LLM deployment returns HTTP 503, LiteLLM Proxy handles recovery across three separate layers: `num_retries`, `allowed_fails` with `cooldown_time`, and `fallbacks`. Testing `ghcr.io/berriai/litellm:v1.112.0` against a stateful local OpenAI-compatible mock server showed that `order` priority changes how response headers count fallbacks, and that `x-litellm-attempted-retries` on a fallback response reports `0` even after four upstream 503 calls.

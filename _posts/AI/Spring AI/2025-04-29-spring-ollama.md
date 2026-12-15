@@ -1,6 +1,6 @@
 ---
-title: 스프링 부트에서 Ollama 모델 사용하기
-description: 스프링 부트와 Spring AI를 활용하여 Ollama 모델을 통합하고 사용하는 방법을 알아봅니다.
+title: "Spring Boot와 Spring AI로 로컬 Ollama 모델 연동하기"
+description: "Spring Boot와 Spring AI로 로컬 Ollama 모델(Llama 3.2)을 연동해 텍스트 생성, 비전 이미지 분석, JSON Schema 구조화 응답을 구현하고 Spring AI 2.0.x ChatClient 전환 기준까지 정리합니다."
 date: 2025-04-29 12:00:00 +0000
 tags: [spring-boot, spring-ai, ollama, llm, kotlin]
 alt_url: /en/posts/spring-ollama/
@@ -8,15 +8,34 @@ image:
   path: /assets/images/2025-04-29/spring-ai-integration-diagram-3.svg
 ---
 
-스프링 부트에서 Spring AI를 활용해 Ollama 모델을 통합하는 방법을 소개합니다.
+> 로컬 Ollama와 Spring AI를 연동하면 토큰 과금이나 외부 데이터 전송 없이 Spring Boot에서 채팅, 이미지 분석, JSON Schema 구조화 응답을 빠르게 검증할 수 있습니다. 이 글에서는 Kotlin 기준으로 텍스트 생성, 멀티모달 비전, `BeanOutputConverter` 구조화 응답 예제와 Spring AI 2.0.x 전환 시 바뀐 핵심 API를 정리합니다.
 
-> 본 문서는 Spring AI 1.0.0-M7 버전을 기준으로 작성되었습니다. Spring AI 1.0 GA 및 2.0.x 출시 이후의 최신 구성과 활용 예제는 [Spring AI 2.0.1 시리즈](/categories/spring-ai/)를 함께 참고해 주세요.
+> 본 문서의 실행 예제는 **Spring AI `1.0.0-M7`** 버전을 기준으로 작성되었습니다. Spring AI 1.0 GA 및 **2.0.1** 기준의 `ChatClient` Fluent API와 최신 구성은 글 하단의 전환 가이드 및 [Spring AI 시리즈](/categories/spring-ai/)를 함께 참고하세요.
 {: .prompt-info }
 
+## 로컬 Ollama와 Spring AI를 함께 쓰는 이유
+
+Spring Boot 백엔드에서 AI 기능을 개발할 때 모든 통합 테스트와 로컬 실험을 유료 호스팅 API로 보내면 비용과 보안 부담이 커집니다. Ollama는 Llama 3.2 같은 오픈 웨이트 모델을 로컬 머신이나 홈랩 GPU에서 직접 실행하고 `http://localhost:11434` HTTP API로 노출하므로, 오프라인 프로토타이핑과 사내 비공개 데이터 실험에 적합합니다.
+
+| 항목 | 로컬 Ollama | 호스팅 LLM API (Gemini / OpenAI) |
+| :--- | :--- | :--- |
+| **비용** | 로컬 하드웨어 외 추가 토큰 과금 없음 | 입력·출력 토큰당 과금 |
+| **데이터 프라이버시** | 프롬프트가 로컬 머신 외부로 나가지 않음 | 외부 공급자 서버로 전송 |
+| **지연 시간·동시성** | 로컬 GPU/VRAM 성능에 종속 | 높은 동시 처리와 관리형 스케일링 |
+| **모델 품질** | 3B~11B 경량 로컬 작업에 적합 | 복잡한 추론과 긴 컨텍스트에 유리 |
+
+전용 GPU 인프라와 요청 큐잉 없이 단일 로컬 Ollama 인스턴스에 높은 동시 트래픽이나 복잡한 다단계 추론을 맡기는 구성은 피하는 편이 안전합니다.
 
 ## 프로젝트 설정
 
-Spring AI와 Ollama 모델을 사용하려면 다음과 같이 프로젝트를 설정합니다.
+애플리케이션을 실행하기 전에 로컬 Ollama에 사용할 모델을 먼저 받아 둡니다.
+
+```bash
+ollama pull llama3.2
+ollama pull llama3.2-vision
+```
+
+Spring AI와 Ollama 모델을 사용하려면 다음과 같이 프로젝트를 설정합니다. 기본 엔드포인트는 `http://localhost:11434`이며 다른 호스트에서 Ollama를 띄운다면 `spring.ai.ollama.base-url`로 변경합니다.
 
 ### Gradle 의존성 추가
 
@@ -75,6 +94,9 @@ class AiController(
     )
 }
 ```
+
+> 실제 서비스에서는 역할 지시문(페르소나)에 `AssistantMessage` 대신 `SystemMessage`를 사용해야 모델이 이전 대화 발화가 아닌 시스템 지침으로 인식합니다.
+{: .prompt-tip }
 
 ### 테스트 요청 및 응답
 
@@ -305,3 +327,20 @@ class AiService(
 ```bash
 response: Person(name=John Doe, age=30, height=72.0, weight=190.5, hobbies=[Reading, Hiking], address=123 Main St, phone=+1-555-1234, email=john.doe@example.com)
 ```
+
+## Spring AI 2.0.x 전환 가이드 및 실무 주의사항
+
+위 예제는 `1.0.0-M7` 기준 동작을 그대로 보존한 코드입니다. 최신 **Spring AI 2.0.1 (Spring Boot 4.x)** 환경에서 새로 프로젝트를 구성하거나 프로덕션에 적용할 때는 다음 네 가지를 반영해야 합니다.
+
+1. **`ChatClient` Fluent API 전환**: `OllamaChatModel.call(Prompt(...))`을 직접 조립하는 대신 `ChatClient.Builder`로 주입받아 `.prompt().system(...).user(...).call().entity(Person::class.java)` 체이닝으로 간결하게 호출합니다.
+2. **BOM 버전과 `OllamaOptions`**: `spring-ai-bom`을 `2.0.1` 등 최신 안정 버전으로 올리고, 모델 이름은 `OllamaModel` 열거형 대신 문자열(`"llama3.2"` 등)이나 `application.yml`의 `spring.ai.ollama.chat.options.model`로 외부화하면 신규 모델 교체 시 코드 수정이 필요 없습니다.
+3. **`init` 블록 호출 금지**: `@Service`의 `init` 블록에서 동기 모델 호출을 실행하면 Ollama가 모델을 메모리에 올리는 동안 Spring 애플리케이션 기동 자체가 블로킹됩니다. 컨트롤러, `ApplicationRunner`, 또는 테스트 코드에서 호출합니다.
+4. **콜드 스타트와 HTTP 타임아웃**: `llama3.2-vision` 같은 11B 이상 모델은 첫 요청 시 VRAM 적재로 응답이 지연될 수 있으므로 클라이언트 읽기 타임아웃을 여유 있게 설정합니다.
+
+Spring AI 2.0.1 기준의 `ChatClient`, 구조화 출력, 멀티모달 활용법은 아래 후속 글에서 이어서 확인할 수 있습니다.
+
+- [Spring AI Google GenAI ChatClient Fluent API 기본 구성과 동기 호출](/posts/spring-ai-google-genai-chat-client/)
+- [Spring AI Gemini 구조화된 응답(JSON Schema) 실전 적용](/posts/spring-ai-gemini-structured-output-json-schema/)
+- [Spring AI Gemini 멀티모달 비전·오디오 파이프라인](/posts/spring-ai-gemini-multimodal-vision-audio/)
+
+{% linkpreview "https://docs.spring.io/spring-ai/reference/api/chat/ollama-chat.html" %}

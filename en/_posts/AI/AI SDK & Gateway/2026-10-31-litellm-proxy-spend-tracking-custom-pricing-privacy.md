@@ -8,6 +8,8 @@ mermaid: true
 image:
   path: /assets/images/2026-10-31/litellm-spend-custom-pricing-privacy.webp
   alt: Terminal output showing LiteLLM Proxy v1.112.0 custom pricing headers, /spend/logs/v2 ID lookup, and empty PostgreSQL message columns
+redirect_from:
+  - /posts/litellm-request-usage-and-cost/
 ---
 
 > Self-hosted Ollama models and internal inference endpoints often return token counts in `usage` while omitting `x-litellm-response-cost` and logging `0` spend. In LiteLLM Proxy `v1.112.0`, pairing `model_info` custom token pricing with `turn_off_message_logging: true` tracks per-request cost accurately while keeping prompts and responses out of PostgreSQL.

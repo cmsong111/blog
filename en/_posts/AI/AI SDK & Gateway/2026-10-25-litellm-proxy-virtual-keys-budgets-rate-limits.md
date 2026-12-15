@@ -8,6 +8,8 @@ mermaid: true
 image:
   path: /assets/images/2026-10-25/litellm-virtual-key-limits.webp
   alt: Terminal output verifying LiteLLM Proxy v1.112.0 virtual key model allowlists (403), RPM limits (429), and budget enforcement (422)
+redirect_from:
+  - /posts/litellm-virtual-keys-model-access/
 ---
 
 > When multiple backend services share one LiteLLM Proxy, pairing teams (`/team/new`) with service-scoped virtual keys (`/key/generate`) blocks unauthorized models (`403`), excess request rates (`429`), and exhausted budgets (`422`) before traffic reaches upstream models. On `ghcr.io/berriai/litellm:v1.112.0` with `postgres:17-alpine`, in-memory budget blocking fired in `0.009s` while PostgreSQL-backed `/key/info` reflected the updated spend after `13.2s`.

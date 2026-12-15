@@ -4,6 +4,8 @@ description: "Run zero-cost local prompt evaluations with Promptfoo 0.126.0 and 
 date: 2026-11-25 09:00:00 +0900
 tags: [ai, ollama, prompt-engineering, structured-output, testing]
 alt_url: /posts/promptfoo-ollama-local-prompt-eval/
+redirect_from:
+  - /posts/promptfoo-release-summary-eval/
 ---
 
 > Pasting sample inputs into a chat window after every prompt edit hides regressions on older cases. Wiring Promptfoo to a local Ollama server lets you compare prompt versions and `format: json` vs. JSON Schema outputs against the same dataset with zero API cost.

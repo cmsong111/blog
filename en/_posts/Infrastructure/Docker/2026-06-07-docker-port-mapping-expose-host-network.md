@@ -1,6 +1,6 @@
 ---
-title: "Docker port mapping, EXPOSE, and host networking explained"
-description: "Why Dockerfile EXPOSE does not open ports, how -p creates iptables DNAT rules, why 0.0.0.0 bypasses UFW, and when to avoid host networking."
+title: "Docker EXPOSE vs -p port mapping and host networking"
+description: "Fix Docker EXPOSE connection refused errors, see how -p maps ports via iptables DNAT, prevent 0.0.0.0 UFW bypasses, and know when to skip --network host."
 date: 2026-06-07 12:00:00 +0900
 tags: [docker, networking, linux]
 alt_url: /posts/docker-port-mapping-expose-host-network/

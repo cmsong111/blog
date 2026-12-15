@@ -1,12 +1,12 @@
 ---
-title: "Google AI Studio 무료 Gemini API와 월 $10 크레딧 사용법"
-description: "Google AI Studio에서 결제 없이 Gemini API 키를 발급받고 Flash-Lite를 호출합니다. Google AI Pro 구독자는 AI Studio에서 월 $10 개발자 크레딧을 신청하고 선불 잔액을 확인할 수 있습니다."
+title: "Google AI Studio API 키 발급과 무료 Gemini API·월 $10 크레딧 사용법"
+description: "Google AI Studio에서 결제 없이 무료 Gemini API 키를 발급받아 호출하는 방법과 Google AI Pro 월 $10 Cloud 크레딧 신청, Prepay 선불 잔액·429/402 오류 확인 기준을 정리합니다."
 date: 2026-03-05 12:00:00 +0900
 tags: [gemini, ai, configuration, rest-api]
 alt_url: /en/posts/google-ai-studio-api-key-developer-credits/
 ---
 
-> 코드에서 Gemini를 호출해 보고 싶다면 결제를 연결하지 않은 Free Tier 프로젝트에서 시작할 수 있습니다. Google AI Pro 구독자는 AI Studio 안에서 월 $10 Cloud 크레딧을 신청하고, 결제를 연결한 프로젝트의 적격 Gemini API 비용에 사용할 수 있습니다.
+> 결제 카드를 등록하지 않고도 Google AI Studio에서 무료 Gemini API 키를 발급받아 코드에서 바로 호출할 수 있습니다. Google AI Pro 구독자라면 AI Studio 안에서 월 $10 Cloud 크레딧을 신청해 결제가 연결된 프로젝트의 적격 Gemini API 비용에 적용할 수 있습니다.
 
 > 2026년 12월 5일 기준입니다. Google은 11월 13일부터 AI Studio에서 개발자 크레딧 신청과 Cloud Billing 연결을 한 화면에서 지원한다고 안내했습니다. [Google의 기능 발표](https://blog.google/innovation-and-ai/technology/developers-tools/google-cloud-credits-gdp-ai-studio/)
 {: .prompt-info }
@@ -86,3 +86,21 @@ _그림 2. 실제 AI Studio에서 왼쪽 **결제** 메뉴를 열고 상단의 *
 | API는 응답하지만 비용이 보이지 않음 | **사용량**에서 호출을 확인하고, **결제** 또는 **지출**에서 비용을 확인합니다. Cloud Billing의 비용 반영에는 24시간 이상 걸릴 수 있습니다. |
 
 대시보드에서 보고 있는 프로젝트와 API 키가 발급된 프로젝트가 같은지 먼저 확인합니다. Spring 백엔드에 연결할 때는 키를 환경 변수로 전달하는 방식을 이어서 적용할 수 있습니다. [Gemini API 오류 문서](https://aistudio.google.com/docs/api-errors) · [청구 반영 지연](https://aistudio.google.com/docs/billing#delayed-billing) · [Spring AI에서 Google GenAI ChatClient 사용하기](/posts/spring-ai-google-genai-chat-client/)
+
+## 자주 묻는 질문 (FAQ)
+
+### API 키를 여러 개 발급하면 무료 한도가 늘어나나요?
+
+아니요. 분당 요청 수(RPM), 분당 토큰 수(TPM), 일일 요청 수(RPD)는 **모델과 프로젝트 단위**로 적용됩니다. 같은 프로젝트 안에서 API 키를 추가로 발급해도 한도를 공유합니다. 일일 요청 수(RPD)는 미국 태평양 시간(PT) 자정에 초기화됩니다. [Gemini API 사용량 한도](https://aistudio.google.com/docs/rate-limits)
+
+### Google Cloud 신규 가입 $300 Welcome 크레딧으로 Gemini API를 결제할 수 있나요?
+
+아니요. 일반 Google Cloud 신규 가입 시 제공되는 Welcome 무료 평가판 크레딧은 Gemini API 과금 결제에 적용되지 않습니다. Google AI Pro 구독자에게 Google Developer Program을 통해 지급되는 월 $10 Cloud 크레딧과는 별개 혜택이며, 가족 그룹 구성원과는 공유할 수 없습니다. [결제 FAQ](https://aistudio.google.com/docs/billing#cloud-credits)
+
+### 무료 API 키로 보낸 프롬프트는 모델 학습에 사용되나요?
+
+무료 서비스(Free Tier) 약관에서는 입력과 응답이 제품 개선에 활용될 수 있으므로 실습 시 개인정보나 사내 기밀 대신 공개 문장이나 더미 데이터를 사용합니다(EEA·스위스·영국 거주자는 지역 약관 예외가 적용됩니다). 유료 등급(Paid Tier)에서는 입력과 응답을 제품 개선에 사용하지 않으며, 정책 위반 탐지 등을 위해 제한적으로 로깅합니다. [무료 약관](https://aistudio.google.com/docs/terms#data-use-unpaid) · [유료 약관](https://aistudio.google.com/docs/terms#data-use-paid)
+
+### 응답에 `serviceTier: standard`가 나오면 유료로 과금된 것인가요?
+
+아닙니다. `serviceTier: standard`는 기본 요청 처리 방식을 뜻하며 무료 등급과 유료 등급 가격표가 모두 Standard 항목을 사용합니다. 실제 유료 청구 여부나 크레딧 차감은 응답 필드가 아니라 AI Studio의 **결제** 화면 또는 Cloud Billing Reports에서 확인해야 합니다.

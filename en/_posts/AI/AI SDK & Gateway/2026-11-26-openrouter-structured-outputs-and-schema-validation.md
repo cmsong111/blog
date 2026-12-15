@@ -8,6 +8,8 @@ mermaid: true
 image:
   path: /assets/images/2026-11-26/openrouter-structured-pipeline-test.webp
   alt: OpenRouter live structured_outputs endpoint matrix and local 4-stage invoice validation pipeline test output
+redirect_from:
+  - /posts/openrouter-json-schema-structured-output/
 ---
 
 > Sending `response_format` with `json_schema` and `strict: true` to OpenRouter doesn't guarantee safe database writes—unsupported endpoints, token truncation, syntax errors, and arithmetic mismatches still slip through. Here's how to combine `provider.require_parameters`, `response-healing`, and a 4-stage Python validation pipeline with clear boundaries.

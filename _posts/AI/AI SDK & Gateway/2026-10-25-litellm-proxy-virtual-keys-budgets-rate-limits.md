@@ -8,6 +8,8 @@ mermaid: true
 image:
   path: /assets/images/2026-10-25/litellm-virtual-key-limits.webp
   alt: LiteLLM Proxy v1.112.0 가상 키 모델 허용 목록(403), RPM 제한(429), 예산 초과(422) 검증 터미널 출력
+redirect_from:
+  - /posts/litellm-virtual-keys-model-access/
 ---
 
 > 여러 백엔드 서비스가 하나의 LiteLLM Proxy를 공유할 때 팀(`/team/new`)과 가상 키(`/key/generate`)를 분리하면 모델 접근(`403`), 분당 요청 수(`429`), 예산 상한(`422`)을 상위 모델 호출 전에 각각 차단할 수 있습니다. `ghcr.io/berriai/litellm:v1.112.0`과 `postgres:17-alpine` 환경에서 세 가지 경계가 동작하는 순서와 메모리 차단 대비 DB 반영 지연(`0.009초` vs `13.2초`)을 직접 확인했습니다.

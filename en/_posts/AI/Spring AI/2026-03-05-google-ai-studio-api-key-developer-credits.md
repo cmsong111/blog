@@ -1,12 +1,12 @@
 ---
-title: "Google AI Studio free Gemini API and monthly developer credits"
-description: "Try the Gemini API on a Free Tier project and claim the monthly $10 Google AI Pro Cloud credit inside Google AI Studio. Check how Prepay uses the credit."
+title: "Google AI Studio API key setup, free Gemini tier, and $10 credits"
+description: "Create a Google AI Studio API key on the Free Tier, test Gemini Flash-Lite, claim monthly $10 Google AI Pro credits, and fix 402/429 errors."
 date: 2026-03-05 12:00:00 +0900
 tags: [gemini, ai, configuration, rest-api]
 alt_url: /posts/google-ai-studio-api-key-developer-credits/
 ---
 
-> Start with a Free Tier project to make a Gemini API call without setting up billing. If you already subscribe to Google AI Pro, claim the monthly $10 Cloud credit in AI Studio and apply it to eligible Gemini API usage on a billed project.
+> You can generate a free Gemini API key in Google AI Studio and send your first request without attaching a billing card. If you subscribe to Google AI Pro, claim the monthly $10 Cloud credit inside AI Studio and apply it to eligible Gemini API usage on a billed project.
 
 > This guide reflects the December 5, 2026 documentation. Google announced in-product credit redemption and Cloud Billing setup on November 13. [Google's announcement](https://blog.google/innovation-and-ai/technology/developers-tools/google-cloud-credits-gdp-ai-studio/)
 {: .prompt-info }
@@ -86,3 +86,21 @@ On **Prepay**, first buy at least **US$5 or the local currency equivalent** in p
 | The API replies, but no charges appear | Check the call in **Usage** and the cost in **Billing** or **Spend**. Cloud Billing costs can take more than 24 hours to appear. |
 
 Check that the dashboard project matches the project that issued your key. That connects the response, usage, and billing details to the same request path. Use the same environment variable pattern when adding the key to a Spring service. [Gemini API errors](https://aistudio.google.com/docs/api-errors) · [Billing data delay](https://aistudio.google.com/docs/billing#delayed-billing) · [Using Google GenAI with Spring AI ChatClient](/en/posts/spring-ai-google-genai-chat-client/)
+
+## Frequently asked questions
+
+### Does creating multiple API keys increase the Free Tier quota?
+
+No. Requests per minute (RPM), tokens per minute (TPM), and requests per day (RPD) are enforced per **model and project**. Additional API keys created inside the same project share the exact same quota pool. Daily request limits (RPD) reset at midnight Pacific Time. [Rate limits](https://aistudio.google.com/docs/rate-limits)
+
+### Can I pay for Gemini API usage with the $300 Google Cloud Welcome credit?
+
+No. The general Google Cloud Welcome free-trial credit does not cover Gemini API billing. It is separate from the monthly $10 Google Developer Program Cloud credit included with an individual Google AI Pro subscription, and that monthly benefit cannot be shared across a family group. [Billing FAQ](https://aistudio.google.com/docs/billing#cloud-credits)
+
+### Does Google train on prompts sent with a Free Tier API key?
+
+Under the unpaid terms, Google may use Free Tier inputs and outputs to improve its products, so keep personal or proprietary data out of free-tier tests (residents in the EEA, Switzerland, and the UK have regional exceptions). Under the paid terms, Google does not use inputs or outputs to improve products, though limited logging still applies for abuse detection. [Unpaid terms](https://aistudio.google.com/docs/terms#data-use-unpaid) · [Paid terms](https://aistudio.google.com/docs/terms#data-use-paid)
+
+### Does `serviceTier: standard` in the response mean I was billed?
+
+No. `serviceTier: standard` only indicates the default request-processing tier, and both Free Tier and Paid Tier pricing tables list Standard rows. Confirm actual charges and credit consumption in AI Studio **Billing** or Cloud Billing Reports instead of inspecting response metadata.

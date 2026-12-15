@@ -1,16 +1,23 @@
 ---
-title: "Vite 네이티브 테스트 러너 Vitest 아키텍처와 모킹·커버리지 실무 설정"
-description: "Vitest가 Vite의 ModuleRunner와 플러그인 파이프라인을 재사용하는 내부 구조를 분석하고, 실행 환경·워커 풀 격리·vi.mock 호이스팅·v8 커버리지·CI 튜닝 기준을 정리합니다."
+title: "Vitest 실무 설정과 모킹·워커 풀·커버리지 베스트 프랙티스"
+description: "Vitest가 Vite의 ModuleRunner를 재사용하는 구조와 실행 환경, 워커 풀 격리, vi.mock 호이스팅, V8 커버리지, CI 튜닝 실무 베스트 프랙티스를 정리합니다."
 date: 2026-10-09 12:00:00 +0900
 tags: [vite, testing, frontend, typescript, ci-cd]
 alt_url: /en/posts/vitest-vite-native-unit-testing/
 mermaid: true
 ---
 
-> Vite 프로젝트에 Jest를 붙이면 빌드 파이프라인과 테스트 변환기가 둘로 갈라지면서 경로 별칭, ESM 해석, 플러그인 동작이 어긋나기 쉽습니다. 이 글에서는 `vitest-dev/vitest` 소스를 기준으로 Vitest가 Vite의 `createServer()`와 `ModuleRunner`를 재사용하는 내부 구조를 살펴보고, DOM 환경·워커 풀·`vi.mock` 호이스팅·커버리지·CI 튜닝 기준을 정리합니다.
+> Vite 프로젝트에 Jest를 붙이면 빌드 파이프라인과 테스트 변환기가 둘로 갈라지면서 경로 별칭, ESM 해석, 플러그인 동작이 어긋나기 쉽습니다. 이 글에서는 `vitest-dev/vitest` 소스를 기준으로 Vitest가 Vite의 `createServer()`와 `ModuleRunner`를 재사용하는 내부 구조와 실무에서 바로 적용할 환경·워커 풀·모킹·커버리지·CI 베스트 프랙티스를 정리합니다.
 
 > 내부 구조와 기본 옵션 분석은 `vitest-dev/vitest` v4/v5 생태계(`peerDependencies.vite: "^6.4.0 || ^7.0.0 || ^8.0.0"`)와 Vite `v8.4.3` 소스를 기준으로 작성했습니다.
 {: .prompt-info }
+
+| 영역 | 실무 권장 기준 | 피해야 할 안티패턴 |
+| :--- | :--- | :--- |
+| **설정 구조** | `vite.config.ts`에서 `vitest/config`의 `defineConfig` 사용, 단위/UI는 `test.projects`로 분리 | 레거시 `test.workspace` / `test.poolOptions` 복사, `@vitest/*` 부속 패키지 버전 불일치 |
+| **실행 환경** | 순수 로직은 `node`, 일반 컴포넌트는 `happy-dom`, 실제 레이아웃·브라우저 API는 Browser Mode | 모든 단위 테스트에 전역 `jsdom`을 적용해 스위트 기동 지연 유발 |
+| **모킹 정리** | `clearMocks: true`와 함께 `restoreMocks: true` 활성화, 모듈 경계 모킹은 `vi.hoisted()` 활용 | `vi.spyOn(globalThis, 'fetch')` 후 복원 누락으로 테스트 간 상태 오염 |
+| **커버리지·CI** | `provider: 'v8'` + 임계치(`thresholds`) 적용, CI는 `vitest run`과 워커 수 제한으로 OOM 방지 | 워치 모드를 그대로 두거나 무제한 병렬 워커로 CI 컨테이너 메모리 초과 |
 
 ---
 

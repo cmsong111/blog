@@ -8,6 +8,8 @@ mermaid: true
 image:
   path: /assets/images/2026-11-26/openrouter-structured-pipeline-test.webp
   alt: OpenRouter 공개 API 구조화 출력 지원 매트릭스와 로컬 4단계 인보이스 검증 파이프라인 9회 실행 결과
+redirect_from:
+  - /posts/openrouter-json-schema-structured-output/
 ---
 
 > OpenRouter 요청에 `response_format`(`json_schema`, `strict: true`)을 지정해도 미지원 엔드포인트 라우팅, 토큰 절단, 구문 결함, 도메인 산술 불일치로 적재 파이프라인은 여전히 실패할 수 있습니다. 공개 API 실측과 Python 4단계 검증 파이프라인을 통해 `provider.require_parameters`, `response-healing`, 애플리케이션 검증의 역할 경계를 정리합니다.

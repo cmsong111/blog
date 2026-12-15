@@ -1,16 +1,23 @@
 ---
-title: "Vitest architecture, worker pools, mocking, and coverage"
-description: "How Vitest reuses Vite's ModuleRunner and plugin pipeline, with decision guides for test environments, worker pools, vi.mock hoisting, coverage, and CI tuning."
+title: "Vitest best practices for mocking, worker pools, and coverage"
+description: "Practical Vitest best practices covering Vite ModuleRunner internals, test environments, worker pool isolation, vi.mock hoisting, V8 coverage, and CI tuning."
 date: 2026-10-09 12:00:00 +0900
 tags: [vite, testing, frontend, typescript, ci-cd]
 alt_url: /posts/vitest-vite-native-unit-testing/
 mermaid: true
 ---
 
-> Running Jest inside a Vite project splits your codebase across two module pipelines, so path aliases, ESM resolution, and plugin transforms drift out of sync. This post traces how `vitest-dev/vitest` reuses Vite's `createServer()` and `ModuleRunner`, then lays out practical rules for test environments, worker pools, `vi.mock` hoisting, coverage gates, and CI tuning.
+> Running Jest inside a Vite project splits your codebase across two module pipelines, so path aliases, ESM resolution, and plugin transforms drift out of sync. This post traces how `vitest-dev/vitest` reuses Vite's `createServer()` and `ModuleRunner`, then lays out practical Vitest best practices for test environments, worker pools, `vi.mock` hoisting, V8 coverage gates, and CI tuning.
 
 > The internals and default options below reflect the `vitest-dev/vitest` v4/v5 source tree (`peerDependencies.vite: "^6.4.0 || ^7.0.0 || ^8.0.0"`) alongside Vite `v8.4.3`.
 {: .prompt-info }
+
+| Area | Recommended default | Anti-pattern to avoid |
+| :--- | :--- | :--- |
+| **Config layout** | Import `defineConfig` from `vitest/config`; split `node` and DOM suites with `test.projects` | Copying removed `test.workspace` / `test.poolOptions` keys or mismatching `@vitest/*` versions |
+| **Test environment** | Default to `node` for logic, `happy-dom` for components, Browser Mode for real layout/APIs | Applying `jsdom` globally to pure utility tests and paying DOM startup cost everywhere |
+| **Mock cleanup** | Enable both `clearMocks: true` and `restoreMocks: true`; use `vi.hoisted()` with `vi.mock()` | Spying on `globalThis.fetch` without restoring originals, leaking state across files |
+| **Coverage & CI** | Use `provider: 'v8'` with explicit `thresholds`; run `vitest run` with bounded workers in CI | Leaving watch mode enabled or spawning unbounded workers that trigger container OOMs |
 
 ---
 

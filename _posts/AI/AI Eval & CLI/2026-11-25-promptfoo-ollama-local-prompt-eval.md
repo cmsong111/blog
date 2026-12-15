@@ -4,6 +4,8 @@ description: "외부 API 비용 없이 Promptfoo 0.126.0과 로컬 Ollama qwen2.
 date: 2026-11-25 09:00:00 +0900
 tags: [ai, ollama, prompt-engineering, structured-output, testing]
 alt_url: /en/posts/promptfoo-ollama-local-prompt-eval/
+redirect_from:
+  - /posts/promptfoo-release-summary-eval/
 ---
 
 > 프롬프트 문구를 바꿀 때마다 채팅창에 예시를 붙여 넣어 눈으로 확인하면, 이전 케이스에서 깨진 규칙을 놓치기 쉽습니다. Promptfoo와 로컬 Ollama를 연결하면 외부 API 비용 없이 프롬프트 버전과 `format: json`·JSON Schema 옵션의 차이를 같은 입력으로 정량 비교할 수 있습니다.

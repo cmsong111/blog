@@ -8,6 +8,8 @@ mermaid: true
 image:
   path: /assets/images/2026-10-28/litellm-router-cooldown-fallback.webp
   alt: "LiteLLM Proxy v1.112.0 라우터의 같은 그룹 재시도, 15초 쿨다운 격리 및 복귀, 전체 장애 시 백업 그룹 폴백과 응답 헤더 대조 터미널 출력"
+redirect_from:
+  - /posts/litellm-model-fallback/
 ---
 
 > 상류 LLM 엔드포인트가 HTTP 503을 반환할 때 LiteLLM Proxy 라우터의 `num_retries`, `allowed_fails`, `cooldown_time`, `fallbacks`는 각기 다른 경계에서 작동합니다. `ghcr.io/berriai/litellm:v1.112.0`과 상태 주입 가능한 로컬 OpenAI 호환 서버로 실측한 결과, `order` 우선순위 사용 여부에 따라 응답 헤더 카운터가 달라졌고 백업 그룹으로 폴백된 최종 응답의 `x-litellm-attempted-retries`는 앞선 503 재시도 4회를 반영하지 않았습니다.

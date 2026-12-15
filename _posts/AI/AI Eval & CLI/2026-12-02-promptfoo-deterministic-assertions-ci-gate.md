@@ -5,6 +5,8 @@ date: 2026-12-02 09:00:00 +0900
 tags: [ai, structured-output, json-schema, testing, ci-cd]
 alt_url: /en/posts/promptfoo-deterministic-assertions-ci-gate/
 mermaid: true
+redirect_from:
+  - /posts/promptfoo-json-summary-checks/
 ---
 
 > LLM이 유효한 JSON 스키마를 반환해도 거절된 주문에 환불 금액을 채우거나 원결제 금액을 초과하는 도메인 오류가 남을 수 있습니다. Promptfoo `0.126.0`의 `is-json`·외부 JavaScript assertion과 CLI 종료 코드(`0`/`100`/`1`), 통과율 임계치 환경 변수를 조합해 CI 파이프라인에서 스키마 오류와 비즈니스 규칙 위반을 분리 차단하는 방법을 정리합니다.

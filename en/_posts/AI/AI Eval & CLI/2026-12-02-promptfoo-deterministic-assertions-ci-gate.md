@@ -5,6 +5,8 @@ date: 2026-12-02 09:00:00 +0900
 tags: [ai, structured-output, json-schema, testing, ci-cd]
 alt_url: /posts/promptfoo-deterministic-assertions-ci-gate/
 mermaid: true
+redirect_from:
+  - /posts/promptfoo-json-summary-checks/
 ---
 
 > An LLM can return valid JSON that still breaks business rules, such as assigning a non-zero refund to a denied order or exceeding the original payment amount. Using Promptfoo `0.126.0`, you can separate `is-json` schema validation from cross-field JavaScript assertions and wire CLI exit codes (`0`, `100`, `1`) and pass-rate thresholds into a deterministic CI regression gate.

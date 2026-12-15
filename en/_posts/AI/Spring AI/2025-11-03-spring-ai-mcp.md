@@ -218,6 +218,7 @@ Before turning a local STDIO prototype into a daily tool, run through this quick
 - **Provide default values on Kotlin DTOs**: Give every `@Tool` input field a default value (or verify `jackson-module-kotlin` is active on the MCP `ObjectMapper`) to prevent deserialization errors.
 - **Guard destructive tools**: `deleteArticle` executes immediately once approved; add confirmation prompts or soft-delete logic if the database holds real data.
 - **Use absolute JAR paths in client configs**: Relative paths like `./spring-mcp-example-0.0.1-SNAPSHOT.jar` break when the host launches from a different working directory.
+- **Upgrading to Spring AI 2.0.1**: Newer releases split transports into `spring-ai-starter-mcp-server` (STDIO) and `spring-ai-starter-mcp-server-webmvc` (Streamable HTTP) and introduce `@McpTool` and `@McpResource`. See [Building a Spring Boot MCP server with STDIO and Streamable HTTP](/en/posts/spring-ai-mcp-server-stdio-webmvc/) and [Spring AI MCP client architecture](/en/posts/spring-ai-mcp-client-architecture/).
 
 Official docs and the full sample repository:
 

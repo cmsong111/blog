@@ -1,20 +1,19 @@
 ---
-title: "Docker 포트 바인딩(-p)과 EXPOSE 차이 및 호스트 네트워크 모드 분석"
-description: "Dockerfile의 EXPOSE 지시어가 포트를 실제로 열지 않는 이유부터 iptables DNAT를 통한 -p 포트 포워딩 원리, --network host의 성능과 보안 트레이드오프, 그리고 0.0.0.0 바인딩 보안 함정까지 깊이 있게 파헤칩니다."
+title: "Docker EXPOSE와 -p 포트 매핑 차이 및 호스트 네트워크 설정"
+description: "Dockerfile EXPOSE로 포트가 열리지 않는 이유와 -p 옵션의 iptables DNAT 전달 원리, 0.0.0.0 바인딩의 UFW 우회 방지, --network host 선택 기준을 정리합니다."
 date: 2026-06-07 12:00:00 +0900
 tags: [docker, networking, linux]
 alt_url: /en/posts/docker-port-mapping-expose-host-network/
 mermaid: true
 ---
 
-> Dockerfile에 분명 `EXPOSE 8080`을 명시했음에도 왜 호스트 외부에서는 컨테이너로 접속할 수 없을까요? Docker의 네트워크 패킷 전달 원리와 iptables 커널 레벨 바인딩, 그리고 `--network host` 모드의 위험천만한 함정을 실무 관점에서 완벽하게 정리합니다.
-{: .prompt-info }
+> Dockerfile에 `EXPOSE 8080`을 선언해도 호스트 포트는 열리지 않으며, `-p 8080:80`으로 기본 바인딩(`0.0.0.0`)하면 `iptables` DNAT 규칙이 UFW 방화벽을 우회합니다. 이 글에서는 `EXPOSE`와 `-p`의 동작 차이, 리눅스 커널 패킷 전달 경로, `127.0.0.1` 바인딩 보안 기준, `--network host` 선택 기준을 정리합니다.
 
-Docker를 처음 접하거나 로컬 개발 환경에서 컨테이너를 배포할 때 가장 흔히 겪는 트러블슈팅 중 하나가 바로 **"포트를 열었는데 왜 접속이 안 되는가?"**입니다.
+Docker를 처음 접하거나 로컬 개발 환경에서 컨테이너를 배포할 때 가장 흔히 겪는 트러블슈팅 중 하나가 **"포트를 열었는데 왜 접속이 안 되는가?"**입니다.
 
-분명 Dockerfile 빌드 스크립트에 `EXPOSE 8080`을 기재했고 컨테이너 내부 애플리케이션 로그에도 `Tomcat started on port 8080`이 정상 출력되는데, 호스트 머신 브라우저에서 `http://localhost:8080`을 호출하면 허무하게 `Connection refused` 에러를 마주하게 됩니다.
+분명 Dockerfile 빌드 스크립트에 `EXPOSE 8080`을 기재했고 컨테이너 내부 애플리케이션 로그에도 `Tomcat started on port 8080`이 정상 출력되는데, 호스트 머신 브라우저에서 `http://localhost:8080`을 호출하면 `Connection refused` 에러를 마주하게 됩니다.
 
-이 문제는 Docker의 네트워크 모델이 호스트 운영체제의 리눅스 네트워크 스택 및 방화벽 서브시스템(`iptables`)과 어떻게 상호작용하는지 이해하면 명쾌하게 풀립니다. 이번 글에서는 **EXPOSE의 진짜 정체부터 `-p` 옵션이 리눅스 커널에 생성하는 DNAT 룰, 초고성능을 내지만 보안을 파괴하는 `--network host` 모드의 실체, 그리고 방화벽을 우회하는 `0.0.0.0` 바인딩의 치명적 위험**까지 깊이 있게 살펴보겠습니다.
+이 문제는 Docker의 네트워크 모델이 호스트 운영체제의 리눅스 네트워크 스택 및 방화벽 서브시스템(`iptables`)과 어떻게 상호작용하는지 이해하면 풀립니다. 이번 글에서는 **`EXPOSE`의 실제 역할, `-p` 옵션이 리눅스 커널에 생성하는 DNAT 규칙과 `docker-proxy`, 격리를 포기하는 대신 지연 시간을 줄이는 `--network host` 모드의 트레이드오프, 방화벽을 우회하는 `0.0.0.0` 바인딩의 보안 위험**을 순서대로 살펴봅니다.
 
 ---
 

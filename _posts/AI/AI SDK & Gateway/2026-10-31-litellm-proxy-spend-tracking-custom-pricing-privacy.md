@@ -8,6 +8,8 @@ mermaid: true
 image:
   path: /assets/images/2026-10-31/litellm-spend-custom-pricing-privacy.webp
   alt: LiteLLM Proxy v1.112.0에서 로컬 Ollama와 커스텀 단가 모델의 비용 헤더, /spend/logs/v2 ID 조회, PostgreSQL 원문 비저장 결과를 검증한 터미널 출력
+redirect_from:
+  - /posts/litellm-request-usage-and-cost/
 ---
 
 > 자체 호스팅 Ollama 모델이나 내부 추론 서버를 LiteLLM Proxy에 연결하면 응답 `usage`에 토큰 수가 찍혀도 비용 헤더가 빠지거나 지출 로그가 `0`으로 기록됩니다. `model_info` 커스텀 단가와 `turn_off_message_logging: true`를 적용해 프롬프트·응답 원문은 PostgreSQL에 남기지 않으면서 요청별 토큰과 비용을 정확히 추적하는 구성을 `v1.112.0` 환경에서 직접 검증했습니다.

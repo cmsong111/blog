@@ -305,6 +305,8 @@ Running Ollama through Spring AI gives you a fast, zero-cost loop for testing ch
 
 - **Avoid calling models inside `init` blocks in real services**: Calling `ollamaChatModel.call(...)` inside a `@Service` `init` block blocks Spring application startup until the model finishes loading into memory. Use a controller, `ApplicationRunner`, or test instead.
 - **Account for cold starts and VRAM**: Loading `llama3.2-vision` (11B) takes noticeable memory and startup time on the first request. Configure HTTP read timeouts accordingly if Ollama loads models on demand.
-- **Prefer `ChatClient` on newer Spring AI releases**: While `OllamaChatModel.call(...)` works directly, newer Spring AI GA and 2.0.x versions favor the fluent `ChatClient` API for chaining advisors, structured outputs, and tool calling.
+- **Prefer `ChatClient` on newer Spring AI releases**: While `OllamaChatModel.call(...)` works directly, Spring AI 1.0 GA and **2.0.1** favor the fluent `ChatClient` API (`.prompt().system(...).user(...).call().entity(...)`) for chaining advisors, structured outputs, and tool calling, and externalizing model names via `spring.ai.ollama.chat.options.model`.
+
+For Spring AI 2.0.1 `ChatClient` and structured output patterns, see [Using Google GenAI with Spring AI ChatClient](/en/posts/spring-ai-google-genai-chat-client/) and [Structured JSON Schema outputs with Spring AI](/en/posts/spring-ai-gemini-structured-output-json-schema/).
 
 {% linkpreview "https://docs.spring.io/spring-ai/reference/api/chat/ollama-chat.html" %}
