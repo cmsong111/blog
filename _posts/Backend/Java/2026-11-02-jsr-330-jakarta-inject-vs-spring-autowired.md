@@ -1,69 +1,62 @@
 ---
-title: "JSR-330 (Jakarta Dependency Injection): @Inject와 Spring @Autowired 비교"
-description: "자바 의존성 주입 표준 스펙인 JSR-330의 @Inject, @Named, @Qualifier, Provider<T>를 살펴보고 Spring @Autowired와의 동작 차이와 선택 기준을 비교합니다."
+title: "JSR-330 jakarta.inject와 Spring @Autowired 동작 비교"
+description: "JSR-330(jakarta.inject)과 Spring @Autowired의 내부 처리 순서, required 부재, 스코프·프록시 차이, 멀티 프레임워크 공통 모듈 선택 기준을 정리합니다."
 date: 2026-11-02 09:00:00 +0900
 tags: [java, jsr, jakarta-ee, spring]
 alt_url: /en/posts/jsr-330-jakarta-inject-vs-spring-autowired/
 mermaid: true
 ---
 
-> Spring 환경에서는 의존성 주입(DI)을 위해 `@Autowired`를 주로 사용하지만, 자바 생태계에는 프레임워크에 종속되지 않는 표준 DI 스펙인 **JSR-330(Jakarta Dependency Injection)**이 존재합니다. 이 글에서는 JSR-330을 구성하는 6가지 핵심 요소를 살펴보고, Spring에서 이를 연동하는 방법과 `@Autowired`와의 동작 차이, 실무 선택 기준을 정리합니다.
+> Spring에서는 `@Autowired`나 단일 생성자 생략 패턴으로 의존성을 주입하지만, 자바 표준 DI 스펙인 JSR-330(`jakarta.inject`)도 지원합니다. 이 글에서는 Spring Framework 6.x의 `AutowiredAnnotationBeanPostProcessor` 처리 순서, `required=false` 부재, 스코프·프록시 차이, 멀티 프레임워크 공통 모듈의 선택 기준과 함정을 정리합니다.
 
-> 본 글은 `jakarta.inject:jakarta.inject-api:2.0.1`과 Spring Framework 6.x(Spring Boot 3.4) 환경을 기준으로 작성되었습니다.
+> 본 글은 `jakarta.inject:jakarta.inject-api:2.0.1`과 Spring Framework 6.x(Spring Boot 3.4) 기준입니다.
 {: .prompt-info }
 
 ---
 
-## JSR-330 (Jakarta Dependency Injection)이란
+## 1. JSR-330 표준이 해결하려는 문제와 설계 경계
 
-**JSR-330**은 2009년 Google Guice의 창시자 Bob Lee와 Spring Framework의 창시자 Rod Johnson이 공동으로 주도해 제정한 **자바 의존성 주입 표준 어노테이션 스펙**입니다. 현재는 Eclipse Foundation의 **Jakarta Dependency Injection**으로 계승되어 `jakarta.inject` 패키지에서 제공됩니다.
+JSR-330은 2009년 Google Guice의 Bob Lee와 Spring의 Rod Johnson이 공동 주도해 제정한 자바 의존성 주입 표준 스펙입니다. Java EE가 Eclipse Foundation으로 이관되면서 **Jakarta Dependency Injection 2.0**으로 계승되었고, 패키지도 `javax.inject`에서 `jakarta.inject`로 바뀌었습니다. 패키지 전환과 JSR 체계 전반은 [JCP, JSR, JEP와 Jakarta EE 표준화 체계](/posts/jcp-jsr-jep-jakarta-ee-overview/)에서 다루었습니다.
 
-JSR-330의 설계 목표는 매우 간결합니다. 클래스가 어떤 의존성을 필요로 하는지 선언하는 **표준 어노테이션 세트**만 정의하고, 실제로 빈을 어떻게 스캔하고 생성하며 생명주기를 관리할지는 각 DI 컨테이너(Spring, Guice, CDI/Quarkus, Dagger 등)에 위임합니다.
+JSR-330은 의도적으로 좁은 경계를 갖습니다. 주입 지점(`@Inject`), 후보 구분(`@Qualifier`, `@Named`), 수명 표기(`@Scope`, `@Singleton`), 지연 조회(`Provider<T>`)만 표준화하며, 빈 스캔·순환 참조·AOP 프록시·`@PostConstruct` 같은 생명주기 콜백은 각 컨테이너(Spring, Quarkus ArC/CDI, Micronaut, Guice, Dagger)에 맡깁니다. 생명주기 콜백은 [JSR-250(Jakarta Annotations)](/posts/jsr-250-jakarta-annotations-lifecycle/) 영역입니다.
+
+`@Inject`를 `@Autowired`의 단순 동의어로 쓰다 장애를 만나는 이유가 이 경계 때문입니다. 단일 Spring 앱에서는 같은 파이프라인을 타므로 거의 같게 동작하지만, 공통 모듈을 Quarkus나 Micronaut으로 옮기거나 선택적 의존성·프로토타입 스코프·외부 JAR 스캔이 섞이면 컨테이너별 정책 차이가 그대로 드러납니다. 따라서 도입 전에 컨테이너별 빈 정의와 스코프 해석 차이를 함께 비교해야 합니다.
 
 ```mermaid
-flowchart LR
-    APP["애플리케이션 / 공통 라이브러리 코드<br/>(@Inject, @Named, Provider)"] -->|"표준 API 의존"| API["jakarta.inject-api<br/>(JSR-330 표준 스펙)"]
-    API -.->|"구현 및 처리"| SPRING["Spring Framework<br/>(AutowiredAnnotationBeanPostProcessor)"]
-    API -.->|"구현 및 처리"| GUICE["Google Guice"]
-    API -.->|"구현 및 처리"| CDI["Jakarta CDI / Quarkus"]
-    API -.->|"구현 및 처리"| DAGGER["Dagger (컴파일 타임 DI)"]
+flowchart TD
+    APP["공통 도메인 / SDK 모듈<br/>(@Inject, @Named, @Singleton, Provider)"] -->|"컴파일 타임 표준 API 의존"| API["jakarta.inject-api 2.0.1<br/>(선언 규약만 정의)"]
+    API -.->|"런타임 리플렉션 / AOT"| SPRING["Spring Framework 6.x<br/>(AutowiredAnnotationBeanPostProcessor)"]
+    API -.->|"빌드 타임 ArC / Jandex"| QUARKUS["Quarkus (Jakarta CDI)"]
+    API -.->|"컴파일 타임 APT"| MICRONAUT["Micronaut DI"]
+    API -.->|"모듈 바인딩 / 코드 생성"| GUICE["Guice / Dagger"]
 ```
 
 ---
 
-## JSR-330의 6개 핵심 요소
+## 2. jakarta.inject 6개 구성 요소와 Spring 대응 구조
 
-`jakarta.inject` 패키지는 놀라울 정도로 작습니다. 단 5개의 어노테이션과 1개의 인터페이스가 스펙의 전부입니다.
+`jakarta.inject`는 어노테이션 5개와 인터페이스 1개, 총 6개 타입이 전부이며 JAR 크기도 몇 KB 수준입니다.
 
-| 구성 요소 | 유형 | 역할 설명 | Spring 대응 요소 |
+| 구성 요소 | 유형 | JSR-330 역할 | Spring 대응 |
 | :--- | :---: | :--- | :--- |
-| `@Inject` | Annotation | 생성자, 메서드, 필드에 의존성 주입 지점을 선언 | `@Autowired` |
-| `@Named` | Annotation | 문자열 이름 기반의 한정자(Qualifier)이자 빈 이름 지정 | `@Qualifier` / `@Component` |
-| `@Qualifier` | Annotation | 타입 안전한 커스텀 한정자 어노테이션을 정의하는 메타 어노테이션 | `@Qualifier` |
-| `@Scope` | Annotation | 커스텀 스코프 어노테이션을 정의하는 메타 어노테이션 | `@Scope` |
-| `@Singleton` | Annotation | 컨테이너 내에서 인스턴스를 하나만 유지하도록 지정 | `@Scope("singleton")` (기본값) |
-| `Provider<T>` | Interface | 의존성 인스턴스를 지연 조회하거나 매번 새로 생성해 반환 | `ObjectProvider<T>` |
+| `@Inject` | Annotation | 생성자·메서드·필드 주입 지점 | `@Autowired` |
+| `@Named` | Annotation | 문자열 한정자 및 빈 이름 표기 | `@Qualifier` / `@Component` |
+| `@Qualifier` | Annotation | 커스텀 한정자 메타 어노테이션 | Spring `@Qualifier` |
+| `@Scope` | Annotation | 커스텀 스코프 메타 어노테이션 | `@Scope` |
+| `@Singleton` | Annotation | 컨테이너당 단일 인스턴스 지정 | 기본 `singleton` |
+| `Provider<T>` | Interface | `get()` 시점에 대상 조회·생성 | `ObjectProvider<T>` |
 
----
+Spring의 `ClassPathScanningCandidateComponentProvider.registerDefaultFilters()`는 `jakarta.inject.Named`를 스캔 대상으로 등록합니다. 클래스에 `@Named("cardPaymentGateway")`를 붙이면 빈으로, 파라미터에 붙이면 한정자로 동작합니다. 문자열 오타는 기동 시점에만 드러나므로 구현체가 나뉘는 곳은 `@Qualifier` 커스텀 어노테이션이 안전합니다.
 
-## Spring Boot에서 JSR-330 연동 및 코드 예제
-
-Spring Framework는 클래스패스에 `jakarta.inject.Inject`가 존재하면 별도 설정 없이도 자동으로 JSR-330 어노테이션을 인식합니다. 단, `spring-boot-starter`에는 `jakarta.inject-api`가 기본 포함되어 있지 않으므로 Gradle에 의존성을 추가해야 합니다.
-
-### 1. Gradle 의존성 추가
+`spring-boot-starter`에는 `jakarta.inject-api`가 없으므로 Gradle에 추가합니다.
 
 ```kotlin
 // build.gradle.kts
 dependencies {
     implementation("org.springframework.boot:spring-boot-starter")
-    // JSR-330 (Jakarta Dependency Injection 2.0) 표준 API
     implementation("jakarta.inject:jakarta.inject-api:2.0.1")
 }
 ```
-
-### 2. `@Inject`, `@Named`, 커스텀 `@Qualifier` 활용
-
-동일한 타입의 빈이 여러 개 존재할 때 `@Named("이름")`을 사용하거나, `@Qualifier` 메타 어노테이션으로 타입 안전한 커스텀 어노테이션을 정의해 주입 대상을 명확히 지정할 수 있습니다.
 
 ```java
 // src/main/java/com/example/di/PaymentGateway.java
@@ -97,7 +90,7 @@ package com.example.di;
 import jakarta.inject.Named;
 import jakarta.inject.Singleton;
 
-@Named("cardPaymentGateway") // Spring에서 @Component("cardPaymentGateway")처럼 빈 등록
+@Named("cardPaymentGateway")
 @CardPayment
 @Singleton
 public class CardPaymentGateway implements PaymentGateway {
@@ -115,8 +108,10 @@ package com.example.di;
 import jakarta.inject.Inject;
 import jakarta.inject.Named;
 import jakarta.inject.Provider;
+import jakarta.inject.Singleton;
 
 @Named
+@Singleton
 public class OrderService {
 
     private final PaymentGateway paymentGateway;
@@ -132,52 +127,60 @@ public class OrderService {
     }
 
     public String processOrder(long amount) {
-        // Provider.get() 호출 시점에 프로토타입 빈을 새로 조회
         RequestTraceContext trace = traceContextProvider.get();
         return "[" + trace.getTraceId() + "] " + paymentGateway.pay(amount);
     }
 }
 ```
 
-`Provider<T>`는 싱글톤 빈이 프로토타입(Prototype) 빈을 참조해야 하는 **스코프 불일치(Scope Mismatch)** 문제를 해결하거나, 비용이 큰 빈을 실제 필요한 시점에 **지연 조회(Lazy Lookup)**할 때 유용합니다.
-
 ---
 
-## Spring 내부 처리 구조와 `@Autowired` vs `@Inject` 비교
+## 3. AutowiredAnnotationBeanPostProcessor 내부 처리 순서
 
-Spring 내부에서 `@Inject`는 별도의 독자적인 엔진으로 동작하지 않습니다. Spring의 `AutowiredAnnotationBeanPostProcessor`가 빈 초기화 시점에 `@Autowired`, `@Value`, 그리고 클래스패스에 존재할 경우 `@Inject`까지 하나의 파이프라인으로 처리합니다.
+Spring은 `AutowiredAnnotationBeanPostProcessor` 하나로 `@Autowired`, `@Value`, `@Inject`를 처리합니다. 생성자에서 `autowiredAnnotationTypes`에 `Autowired.class`·`Value.class`를 넣고, `ClassUtils.forName("jakarta.inject.Inject", ...)`에 성공하면 `@Inject`를 추가합니다. Spring 6.0부터 레거시 `javax.inject.Inject` 탐지가 제거되어, 전이 의존성의 `javax.inject.Inject`를 잘못 import하면 컴파일은 통과해도 주입이 무시됩니다.
 
 ```mermaid
 flowchart TD
-    SCAN["컴포넌트 스캔 및 빈 정의 등록"] --> BPP["AutowiredAnnotationBeanPostProcessor"]
-    BPP -->|"메타데이터 탐색"| CHECK{"어노테이션 확인"}
-    CHECK -->|"@Autowired / @Value"| AUTOWIRED["Spring DI 메타데이터<br/>(required 속성 지원)"]
-    CHECK -->|"@Inject (jakarta.inject 감지 시)"| INJECT["JSR-330 DI 메타데이터<br/>(항상 필수 주입)"]
-    AUTOWIRED --> RESOLVE["DefaultListableBeanFactory<br/>resolveDependency() 실행"]
-    INJECT --> RESOLVE
-    RESOLVE --> INJECTED["타입 우선 매칭 후 의존성 주입 완료"]
+    SCAN["ClassPathBeanDefinitionScanner<br/>(@Component / @Named 탐지)"] --> CTOR["determineCandidateConstructors()<br/>(@Autowired / @Inject 생성자 선별)"]
+    CTOR --> MERGE["postProcessMergedBeanDefinition()<br/>(InjectionMetadata 수집·캐싱)"]
+    MERGE --> PROPS["postProcessProperties()<br/>(InjectionMetadata.inject() 실행)"]
+    PROPS --> RESOLVE["DefaultListableBeanFactory<br/>doResolveDependency()"]
+    RESOLVE --> QUAL["QualifierAnnotationAutowireCandidateResolver<br/>(@Qualifier / @Named / @Primary 매칭)"]
 ```
 
-내부 파이프라인은 같지만, API 설계 측면에서 몇 가지 중요한 차이가 존재합니다.
+1. **스캔·이름**: `ClassPathScanningCandidateComponentProvider`가 `@Component`·`@Named`를 등록하고, `AnnotationBeanNameGenerator`가 `@Named`의 `value`로 이름을 정합니다.
+2. **생성자 선별 (`determineCandidateConstructors`)**: `@Autowired`·`@Inject` 생성자를 찾고 단일 생성자는 Spring 4.3+ 규칙으로 자동 선택합니다. `@Inject` 생성자가 둘 이상이면 `BeanCreationException`이 발생합니다.
+3. **메타데이터 캐싱 (`postProcessMergedBeanDefinition`)**: 필드·메서드 정보를 `InjectionMetadata`로 캐싱합니다. `determineRequiredStatus()`는 `@Autowired`의 `required`를 읽지만 `@Inject`는 항상 `required = true`로 기록합니다.
+4. **주입·래퍼 (`postProcessProperties` → `doResolveDependency`)**: `Optional<T>`는 `createOptionalDependency()`로, `ObjectProvider<T>`·`Provider<T>`는 지연 래퍼(`Jsr330Provider` 등)로 감싸 주입합니다.
+5. **후보 필터링**: `QualifierAnnotationAutowireCandidateResolver`가 Spring/Jakarta `@Qualifier`·`@Named`를 검사한 뒤 `@Primary` → `jakarta.annotation.Priority` → 이름 순으로 좁힙니다.
 
-| 비교 항목 | Spring `@Autowired` | JSR-330 `@Inject` |
+런타임 성능과 매칭 알고리즘은 같고, 차이는 메타데이터 범위와 Spring 확장 타입 활용 여부입니다.
+
+---
+
+## 4. required=false 부재와 Provider vs ObjectProvider 차이
+
+`@Autowired`에서 `@Inject`로 전환할 때 가장 먼저 마주치는 차이는 선택적 의존성과 지연 조회 API입니다.
+
+| 비교 항목 | `@Autowired` | `@Inject` |
 | :--- | :--- | :--- |
-| **패키지** | `org.springframework.beans.factory.annotation` | `jakarta.inject` |
-| **추가 의존성** | 불필요 (Spring Core 기본 포함) | `jakarta.inject:jakarta.inject-api` 필요 |
-| **선택적 주입 (`required`)** | `@Autowired(required = false)` 지원 | 속성 없음 (`Optional<T>` 또는 `@Nullable` 사용) |
-| **지연/다건 조회** | `ObjectProvider<T>` (`getIfAvailable`, `stream` 등 풍부) | `Provider<T>` (`get()` 메서드 1개만 제공) |
-| **빈 등록 기본 스코프** | `@Component` 기본값이 싱글톤 | `@Named`만 붙이면 Spring 기본값(싱글톤), 타 컨테이너에서는 프로토타입일 수 있음 |
-| **프레임워크 이식성** | Spring 전용 | Spring, Guice, Quarkus(CDI), Micronaut, Dagger 호환 |
+| **패키지** | `org.springframework.beans...` | `jakarta.inject` |
+| **의존성** | Spring Core 내장 | `jakarta.inject-api` 필요 |
+| **선택 주입** | `required=false`, `Optional`, `@Nullable` | `Optional`, `@Nullable` |
+| **단일 생성자** | Spring 4.3+ 생략 가능 | 타 컨테이너는 명시 필요 |
+| **지연 조회** | `ObjectProvider<T>` | `Provider<T>` (`get()` 단독) |
+| **값·우선순위** | `@Value`, `@Primary`, `@Order` | 표준 대안 없음 |
 
-### 선택적 의존성 주입과 `ObjectProvider<T>` 비교
+`@Inject`에는 `required = false`가 없지만 Spring의 `DependencyDescriptor.isRequired()`는 `Optional<T>`, `@Nullable`(Spring/JSpecify/JSR-305), Kotlin nullable(`AuditLogger?`)을 함께 확인해 파라미터별 선택 주입을 지원합니다.
 
-`@Inject`에는 `required = false` 속성이 없기 때문에, 빈이 없을 수도 있는 선택적 의존성을 표현할 때는 `Optional<T>`이나 `@Nullable`을 조합해야 합니다. 또한 지연 조회가 필요할 때 Spring의 `ObjectProvider<T>`는 `Provider<T>`보다 훨씬 풍부한 편의 메서드를 제공합니다.
+반면 `Provider<T>`는 `get()` 하나뿐이라 빈이 없으면 `NoSuchBeanDefinitionException`, 후보가 여럿이면 `NoUniqueBeanDefinitionException`이 발생합니다. Spring의 `ObjectProvider<T>`는 `getIfAvailable()`, `ifAvailable()`, `getIfUnique()`, `orderedStream()`으로 빈 부재와 정렬을 예외 없이 처리합니다.
 
 ```java
 // src/main/java/com/example/di/NotificationService.java
 package com.example.di;
 
 import jakarta.inject.Inject;
+import jakarta.inject.Provider;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
@@ -188,47 +191,122 @@ import java.util.Optional;
 public class NotificationService {
 
     private final Optional<AuditLogger> auditLogger;
-    private final ObjectProvider<MetricsClient> metricsProvider;
+    private final MetricsClient fallbackMetrics;
+    private final ObjectProvider<MetricsClient> metricsObjectProvider;
+    private final Provider<RequestTraceContext> traceProvider;
 
-    // @Inject 환경에서 선택적 의존성은 Optional<T> 또는 @Nullable로 표현
     @Inject
     public NotificationService(
             Optional<AuditLogger> auditLogger,
-            @Nullable ObjectProvider<MetricsClient> metricsProvider
+            @Nullable MetricsClient fallbackMetrics,
+            ObjectProvider<MetricsClient> metricsObjectProvider,
+            Provider<RequestTraceContext> traceProvider
     ) {
         this.auditLogger = auditLogger;
-        this.metricsProvider = metricsProvider;
+        this.fallbackMetrics = fallbackMetrics;
+        this.metricsObjectProvider = metricsObjectProvider;
+        this.traceProvider = traceProvider;
     }
 
     public void notifyEvent(String message) {
         auditLogger.ifPresent(logger -> logger.record(message));
+        metricsObjectProvider.ifAvailable(client -> client.increment("notify.count"));
 
-        // ObjectProvider는 빈이 없을 때 예외 없이 안전하게 무시 가능
-        // 반면 JSR-330 Provider.get()은 빈이 없으면 NoSuchBeanDefinitionException 발생
-        if (metricsProvider != null) {
-            metricsProvider.ifAvailable(client -> client.increment("notify.count"));
+        // 대상 빈이 없으면 NoSuchBeanDefinitionException 발생
+        RequestTraceContext trace = traceProvider.get();
+        if (fallbackMetrics != null) {
+            fallbackMetrics.tag("traceId", trace.getTraceId());
         }
     }
 }
 ```
 
-> 주의: JSR-330의 `@Singleton`은 Spring에서 기본적으로 싱글톤 스코프로 동작하지만, CDI나 Guice에서는 `@Named`만 선언하면 기본 스코프가 매번 새 인스턴스를 생성하는 프로토타입(Dependent)으로 동작합니다. 여러 컨테이너에서 공통으로 동작해야 하는 모듈이라면 `@Singleton`을 명시적으로 선언하는 것이 안전합니다.
+메서드 주입에서도 `@Autowired(required = false)` setter는 빈이 없을 때 호출을 생략하지만, `@Inject` + `@Nullable` setter는 `null`을 넘겨 호출하므로 내부 null 처리가 빠지면 `NullPointerException`이 발생합니다.
+
+---
+
+## 5. 스코프 기본값과 프로토타입·프록시 동작 차이
+
+JSR-330에서 가장 치명적인 버그는 **기본 스코프 불일치**와 **스코프 경계 프록시**입니다.
+
+Spring 기본 `AnnotationScopeMetadataResolver`는 `@Named`를 `singleton`으로 등록하지만, Guice는 `@Singleton`이 없으면 매번 새 인스턴스를 만들고 Jakarta CDI(Quarkus ArC 포함)는 `@Dependent`로 동작합니다. Spring에서 JSR-330 기본 규칙을 따르려면 `@ComponentScan`에 `Jsr330ScopeMetadataResolver`를 지정하며, 이때 `@Named` 단독 빈은 `prototype`, `@Singleton` 빈만 `singleton`이 됩니다.
+
+```java
+// src/main/java/com/example/di/Jsr330Config.java
+package com.example.di;
+
+import org.springframework.context.annotation.ComponentScan;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Jsr330ScopeMetadataResolver;
+
+@Configuration
+@ComponentScan(
+        basePackages = "com.example.shared",
+        scopeResolver = Jsr330ScopeMetadataResolver.class
+)
+public class Jsr330Config {
+}
+```
+
+`@Singleton` 없는 상태 보관 빈을 Spring에서 Quarkus로 옮기면 상태가 공유되지 않고, CDI `@Dependent` 객체를 Spring으로 옮기면 싱글톤으로 승격돼 동시성 오염이 발생합니다.
+
+싱글톤이 프로토타입·요청 스코프를 참조하는 **스코프 불일치**에서는 직접 주입 시 최초 인스턴스가 고정되므로 세 가지 중 하나를 선택합니다.
+
+1. **`Provider<T>`**: `get()`마다 새 인스턴스를 반환하며 CGLIB 프록시나 `final` 제약이 없습니다.
+2. **`ObjectProvider<T>`**: 프록시 없이 지연 조회하며 `getObject(Object... args)`와 부재 분기를 지원합니다.
+3. **스코프 프록시**: Spring은 `proxyMode = ScopedProxyMode.TARGET_CLASS`를 명시해야 CGLIB 프록시가 생성되지만, CDI·Quarkus의 `@RequestScoped` 등 Normal Scope는 자동 프록시를 생성합니다. 단, Spring 프로토타입 프록시는 메서드 호출마다 새 인스턴스를 만들므로 한 메서드 안에서 두 번 호출 시 서로 다른 객체에 접근합니다.
+
+```java
+// 한 작업 흐름 안에서 같은 프로토타입 인스턴스를 유지하려면 Provider<T>로 1회 조회
+RequestTraceContext trace = traceProvider.get();
+trace.start();
+String id = trace.getTraceId();
+```
+
+요청 단위 상태는 `RequestScoped` 프록시가 편하지만, 순수 프로토타입을 한 흐름 안에서 일관되게 쓰려면 `Provider<T>`나 `ObjectProvider<T>`로 1회 조회하는 편이 안전합니다.
+
+---
+
+## 6. 멀티 프레임워크 공통 도메인 모듈에서의 선택 기준과 함정
+
+`@Inject`와 `@Autowired` 선택은 취향이 아니라 모듈의 배포 경계와 대상 런타임으로 결정합니다.
+
+| 모듈 유형 | 권장 DI 방식 | 이유 |
+| :--- | :--- | :--- |
+| **단독 Spring Boot** | Spring 네이티브 (생성자 생략 + `ObjectProvider`) | 추가 의존성 없음, 생태계 기능 활용 |
+| **멀티 프레임워크 SDK** | `jakarta.inject-api` (`@Inject`, `@Singleton`) | Spring 컴파일 의존성 제거 |
+| **순수 도메인 코어** | **DI 어노테이션 배제** (순수 생성자) | DI 스펙 비결합, 단순한 테스트 |
+| **Guice / Dagger** | `jakarta.inject-api` (구버전 `javax.inject`) | 컨테이너가 JSR-330 직접 소비 |
+
+**언제 JSR-330을 쓰지 말아야 하는가**도 분명합니다. Spring Boot 단독 서비스에서 향후 프레임워크 교체를 대비해 `@Inject`를 쓰는 것은 실익이 없습니다. 서비스는 이미 `@Transactional`, Spring Data, Spring MVC에 결합되어 있어 DI 어노테이션만 바꿔서는 이식할 수 없으며 `ObjectProvider<T>`와 컨벤션 일관성만 잃습니다. 프레임워크 독립성이 필요한 도메인 코어라면 어노테이션 없는 순수 클래스로 두고 각 런타임 어댑터(`@Bean`, `@Produces`, `@Factory`)에서 조립하는 편이 낫습니다.
+
+공용 SDK에 `jakarta.inject-api`를 택했다면 세 가지 함정을 검증해야 합니다.
+
+1. **외부 JAR 탐색**: Spring은 `@ComponentScan`·`AutoConfiguration.imports`가 필요하고, Quarkus ArC는 `META-INF/beans.xml`·Jandex 인덱스(`META-INF/jandex.idx`)나 `quarkus.index-dependency.*`가 없으면 빈을 무시합니다. Micronaut은 컴파일 타임 APT(`micronaut-inject-java`)로 메타데이터를 생성하므로 해당 프로세서 없이 빌드된 JAR의 `@Singleton`은 `@Factory` 래핑이 필요합니다.
+2. **생성자·프록시**: Spring 4.3+는 단일 생성자 `@Inject`를 생략할 수 있지만 Guice·CDI는 명시해야 합니다. 표준 CDI Normal Scope는 프록시용 기본 생성자를 요구하는 경우도 있어(Quarkus ArC는 빌드 타임 완화) 각 런타임에서 검증해야 합니다.
+3. **조건부 등록 부재**: JSR-330에는 `@Primary`, `@ConditionalOnProperty`, `@Profile`, `@Value`가 없어 구현체 교체가 필요하면 코어 인터페이스와 프레임워크별 스타터를 분리합니다.
+
+> 주의: 공용 JAR에 `@Named`·`@Singleton`을 붙여도 Spring(`@ComponentScan`/Auto-Configuration), Quarkus(`beans.xml`/Jandex), Micronaut(APT/`@Factory`) 조건이 빠지면 기동 시 빈을 찾지 못합니다. 대상 런타임별 최소 통합 테스트로 빈 등록을 검증해야 합니다.
 {: .prompt-warning }
 
 ---
 
-## 실무 선택 기준
+## 7. 실무 적용 전 점검 체크리스트 및 정리
 
-실제 프로젝트에서 `@Inject`와 `@Autowired` 중 무엇을 선택해야 할지 고민된다면 다음 기준으로 판단하는 것이 명확합니다.
+`jakarta.inject` 도입 또는 Spring Framework 6.x 마이그레이션 시 아래 다섯 가지를 먼저 확인합니다.
 
-1. **일반적인 Spring Boot 백엔드 서비스**: **Spring 표준 방식**을 권장합니다.
-   - Spring 4.3 이후 단일 생성자에서는 `@Autowired` 자체를 생략할 수 있어 코드가 훨씬 깔끔합니다.
-   - `ObjectProvider<T>`, `@Qualifier`, `@Primary` 등 Spring 생태계의 풍부한 기능을 추가 의존성 없이 바로 활용할 수 있습니다.
-2. **프레임워크에 독립적인 공용 SDK / 도메인 코어 라이브러리**: **JSR-330(`jakarta.inject-api`)**을 권장합니다.
-   - 사내 공통 모듈이 Spring Boot 서비스뿐만 아니라 Quarkus나 Micronaut, 혹은 순수 Guice 기반 배치 잡에서도 사용된다면 `org.springframework.*` 의존성을 제거하고 `jakarta.inject`만 의존하는 편이 아키텍처적으로 깔끔합니다.
+- **네임스페이스 통일**: Spring 6.x 이상에서 `javax.inject.*` import를 제거하고 `jakarta.inject:jakarta.inject-api:2.0.1` 이상으로 통일합니다.
+- **공용 모듈 `@Singleton` 명시**: 공유 빈에는 `@Named`와 `@Singleton`을 함께 선언해 컨테이너별 기본 스코프 반전을 막습니다.
+- **선택·지연 조회 분리**: `@Inject`의 선택 의존성은 `Optional<T>`·`@Nullable`로, Spring 전용 조회는 `ObjectProvider<T>.ifAvailable()`로 처리합니다.
+- **프로토타입 주입 점검**: 싱글톤 필드에 프로토타입이 고정되지 않았는지, `TARGET_CLASS` 프록시로 한 메서드에서 인스턴스가 중복 생성되지 않는지 확인합니다.
+- **컨벤션 단일화**: Spring 단독 앱은 단일 생성자 생략 + `ObjectProvider<T>`로 통일하고 `@Inject`와 `@Autowired`를 혼용하지 않습니다.
 
----
+JSR-330(`jakarta.inject`)은 6개 타입으로 DI 계약을 정의하며 Spring은 `AutowiredAnnotationBeanPostProcessor`로 이를 지원합니다. `required=false` 부재, `Provider<T>`와 `ObjectProvider<T>` 격차, 기본 스코프 반전, 외부 JAR 탐색 차이를 기준으로 Spring 앱은 네이티브로, 공용 모듈과 도메인 코어는 `jakarta.inject` 또는 순수 생성자 조립으로 경계를 나누는 전략이 실용적입니다.
 
-## 정리
+### 참고 자료
 
-JSR-330은 단 6개의 구성 요소만으로 자바 생태계 전반의 의존성 주입 표준을 정의합니다. Spring은 `AutowiredAnnotationBeanPostProcessor`를 통해 `@Inject`를 네이티브하게 지원하므로, 이식성이 중요한 공용 모듈에서는 `jakarta.inject`를, Spring 중심 애플리케이션에서는 생성자 주입 생략과 `ObjectProvider<T>`를 선택하는 전략이 실용적입니다.
+{% linkpreview "https://jakarta.ee/specifications/dependency-injection/2.0/" %}
+
+{% linkpreview "https://docs.spring.io/spring-framework/reference/core/beans/standard-annotations.html" %}
+
+{% linkpreview "https://quarkus.io/guides/cdi-reference" %}
