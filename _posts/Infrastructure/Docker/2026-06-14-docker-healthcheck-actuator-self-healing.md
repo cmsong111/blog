@@ -1,390 +1,245 @@
 ---
 title: "Docker HEALTHCHECK와 Spring Boot Actuator 연동을 통한 상태 모니터링"
-description: "PID 1번 프로세스는 정상이지만 내부 데드락이나 풀 고갈로 멈춰버린 좀비 컨테이너를 감지하고, Spring Boot Actuator와 Docker HEALTHCHECK, Autoheal을 연동해 스스로 복구하는 자가 치유 환경을 구축합니다."
+description: "PID 1 프로세스가 살아 있어도 응답하지 않는 컨테이너를 Docker HEALTHCHECK와 Spring Boot Actuator Liveness·Readiness 프로브로 감지하고, autoheal 사이드카로 복구하는 구성을 실측합니다."
 date: 2026-06-14 12:00:00 +0900
 tags: [docker, healthcheck, observability, spring-boot]
 alt_url: /en/posts/docker-healthcheck-actuator-self-healing/
 mermaid: true
 ---
 
-> 프로세스(PID 1)는 살아있어 `docker ps`에는 멀쩡히 `Up`으로 표기되지만, 실제로는 모든 HTTP 요청에 타임아웃을 뿜어내는 '좀비 컨테이너'를 어떻게 감지하고 복구할 수 있을까요? Spring Boot Actuator의 프로브와 Docker HEALTHCHECK, 그리고 자동 재기동 데몬을 연동해 무중단 운영을 위한 완결형 자가 치유(Self-Healing) 아키텍처를 구축해 봅니다.
+> Docker Engine은 컨테이너의 PID 1 프로세스 종료 여부만 감시하며, 스레드 풀 고갈이나 데드락으로 HTTP 응답이 멈춘 컨테이너는 `Up` 상태로 계속 둡니다. Docker `HEALTHCHECK`와 Spring Boot Actuator의 Liveness·Readiness 프로브를 연결하고, `unhealthy` 컨테이너를 실제로 재시작하는 `autoheal` 구성을 로컬에서 확인했습니다.
 
----
+> 본 글의 실행 결과는 Docker Engine `29.9.3` (`linux/arm64`), `eclipse-temurin:21-jre-alpine` (`OpenJDK 21.0.12.1`), `willfarrell/autoheal:latest` 환경에서 확인했습니다. Spring Boot Actuator 설정은 Spring Boot 3.x·4.x에서 동일하게 동작합니다.
+{: .prompt-info }
 
-## 1. 프로세스는 살아있는데 서비스는 죽었다? 좀비 컨테이너의 위험
+## 프로세스 생존과 서비스 정상의 간극
 
-백엔드 운영 환경에서 가장 까다로운 장애 중 하나는 **"서버가 완전히 죽지도 않고, 그렇다고 정상 동작하지도 않는 상태"**입니다. 
+단일 호스트에서 백엔드 컨테이너를 `--restart unless-stopped` 정책으로 띄워 두면 프로세스가 비정상 종료될 때 Docker Engine이 컨테이너를 다시 시작합니다. 문제는 애플리케이션이 종료되지 않은 채 멈추는 장애입니다. JVM 힙 압박으로 장시간 GC 멈춤이 반복되거나, 데이터베이스 커넥션 풀이 고갈되어 모든 요청이 타임아웃을 반환해도 PID 1인 `java` 프로세스는 여전히 살아 있습니다.
 
-실무에서 대규모 트래픽이 몰리거나 외부 서드파티 연동 구간에 지연이 발생할 때, JVM 기반 애플리케이션은 종종 다음과 같은 비정상 상태에 빠집니다.
+이 상태에서 `docker ps`는 컨테이너를 `Up`으로 표시하고, Docker의 재시작 정책은 동작하지 않습니다. 리버스 프록시나 로드밸런서가 이 컨테이너로 트래픽을 계속 보내면 사용자는 502·504 오류를 겪게 됩니다. 프로세스 생존 여부가 아니라 **애플리케이션이 실제로 요청을 처리할 수 있는 상태인지**를 주기적으로 묻는 별도 검사가 필요한 이유입니다.
 
-* **HikariCP 커넥션 풀 고갈**: 느린 쿼리나 커넥션 누수로 인해 유휴 커넥션이 0개가 되어 모든 비즈니스 요청이 블로킹됩니다.
-* **톰캣 워커 스레드 고갈 (Thread Starvation)**: 수백 개의 요청이 동기식 I/O를 대기하며 스레드 풀 상한선(`max-threads`)에 도달해 신규 TCP 연결 처리를 거부합니다.
-* **스레드 데드락(Deadlock) 및 극심한 GC 오버헤드**: 공유 자원 경합으로 데드락이 발생했거나, 힙 메모리 한계 직전에서 끝없는 Stop-The-World(Full GC)가 반복되어 사실상 무응답 상태가 됩니다.
+[Docker Compose에서 서비스 헬스체크와 재시작 다루기](/posts/docker-compose-healthcheck-restart/)에서는 Nginx 예제로 `HEALTHCHECK`와 Compose 재시작 정책의 기본 경계를 확인했습니다. 이 글에서는 한 단계 더 나아가 Spring Boot Actuator 프로브를 기준으로 Liveness와 Readiness를 구분하고, 단일 호스트 환경에서 `unhealthy` 컨테이너를 자동으로 복구하는 파이프라인까지 검증합니다.
 
-```mermaid
-flowchart TD
-    Client["클라이언트 / API Gateway"] -->|"HTTP GET /api/v1/orders"| DockerHost["Docker Host (Port: 8080)"]
-    DockerHost --> Container["Container (PID 1: java -jar)"]
-    
-    subgraph InsideContainer["컨테이너 내부"]
-        JVM["JVM Process (정상 실행 중)"]
-        Pool["HikariCP / Thread Pool (완전 고갈 / Deadlock)"]
-        JVM --- Pool
-    end
-    Container -.->|"응답 지연 / 무응답 (Hang)"| DockerHost
-    DockerHost --x|504 Gateway Timeout| Client
-    DockerDaemon["Docker Daemon"] -.->|"PID 1 생존 여부만 확인"| Container
-    DockerDaemon --> Status["docker ps: Up 5 hours (정상으로 오판!)"]
-    style Status fill:#f8d7da,stroke:#dc3545,stroke-width:2px
-    style Pool fill:#fff3cd,stroke:#ffc107,stroke-width:2px
-```
+## Docker HEALTHCHECK 상태 전이와 파라미터 설계
 
-문제는 **도커 데몬(Docker Daemon)의 기본 헬스체크 기준이 오직 'PID 1번 프로세스의 생존 여부'**라는 점입니다.
-
-컨테이너 내부의 톰캣 스레드가 전부 멈춰 서서 사용자는 `504 Gateway Timeout`을 겪고 있는데도, 도커 엔진은 `java -jar` 프로세스가 살아있으므로 `docker ps`에 당당히 `Up 5 hours`라는 거짓 상태를 출력합니다. 
-
-외부 로드밸런서나 오케스트레이터 역시 컨테이너가 정상 구동 중인 줄 알고 트래픽을 계속해서 밀어 넣으며, 결국 장애가 시스템 전체로 전파됩니다.
-
----
-
-## 2. Docker `HEALTHCHECK` 메커니즘과 4대 파라미터
-
-도커는 이러한 좀비 컨테이너 문제를 해결하기 위해 Dockerfile과 Compose 수준에서 컨테이너 내부의 실제 서비스 동작 여부를 검증할 수 있는 `HEALTHCHECK` 인스트럭션을 제공합니다.
-
-### 헬스체크 라이프사이클
-
-헬스체크가 정의된 컨테이너는 단순한 `Up` 상태 대신 다음 세 가지 상태를 순환합니다.
+Docker는 `HEALTHCHECK` 명령의 종료 코드(Exit Code)를 주기적으로 수집해 컨테이너의 상태 필드를 `starting`, `healthy`, `unhealthy` 중 하나로 갱신합니다. 종료 코드 `0`은 정상, `1`은 실패를 뜻합니다.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> STARTING: 컨테이너 생성 및 기동
-    STARTING --> HEALTHY: 헬스체크 첫 성공 (start-period 내/외)
-    STARTING --> UNHEALTHY: start-period 종료 후 retries 횟수만큼 연속 실패
-    HEALTHY --> UNHEALTHY: 주기적 검사 중 retries 횟수만큼 연속 실패
-    UNHEALTHY --> HEALTHY: 헬스체크 1회 성공 시 즉시 회복
+    [*] --> starting : 컨테이너 기동 (--start-period)
+    starting --> healthy : 검사 성공 (exit 0)
+    starting --> unhealthy : start-period 종료 후 --retries 회 연속 실패
+    healthy --> unhealthy : --retries 회 연속 실패 (exit 1)
+    unhealthy --> healthy : 검사 성공 (exit 0)
 ```
 
-### 핵심 옵션 정밀 분석
+JVM 기반 웹 애플리케이션에서는 네 가지 파라미터의 균형이 중요합니다.
 
-헬스체크 명령은 다음 4가지 핵심 파라미터로 세밀하게 제어됩니다.
+| 옵션 | 기본값 | 백엔드 권장 범위 | 역할과 설정 기준 |
+| :--- | :---: | :---: | :--- |
+| `--interval` | `30s` | `10s ~ 15s` | 검사 실행 주기. 너무 짧으면 매번 프로세스를 포크해 CPU 오버헤드가 커집니다. |
+| `--timeout` | `30s` | `3s ~ 5s` | 단일 검사 타임아웃. 로컬 루프백 헬스 엔드포인트는 수 밀리초 내 응답해야 합니다. |
+| `--start-period` | `0s` | `30s ~ 60s` | 기동 유예 시간. 이 구간의 실패는 `--retries` 횟수에 누적되지 않고, 성공하면 즉시 `healthy`로 전환됩니다. |
+| `--retries` | `3` | `3` | `unhealthy` 판정까지 허용할 연속 실패 횟수. 일시적인 GC 일시정지로 인한 오탐을 줄입니다. |
 
-| 옵션 | 기본값 | 실무 권장값 | 역할 및 실무 고려사항 |
-| :--- | :--- | :--- | :--- |
-| `--interval` | `30s` | `10s ~ 15s` | 헬스체크 명령을 실행하는 주기입니다. 너무 짧으면 애플리케이션 부하가 커지고, 너무 길면 장애 감지가 지연됩니다. |
-| `--timeout` | `30s` | `3s ~ 5s` | 검사 명령의 타임아웃입니다. 정상적인 애플리케이션의 헬스체크 엔드포인트는 수 밀리초 내에 응답해야 하므로 5초 이내로 타이트하게 잡아야 합니다. |
-| `--start-period` | `0s` | `30s ~ 60s` | **JVM 환경에서 가장 중요한 옵션**입니다. 컨테이너가 부팅된 후 초기화에 필요한 유예 시간을 제공합니다. |
-| `--retries` | `3` | `3` | 비정상(`unhealthy`)으로 판정하기 위한 연속 실패 횟수입니다. 일시적인 GC Pause 등으로 인한 오탐(Flapping)을 방지합니다. |
-
-```markdown
+> `--start-period`를 생략하면 Spring Boot가 컨텍스트를 초기화하는 동안 헬스체크가 실패해 기동 직후 `unhealthy`로 찍힐 수 있습니다. 다만 Docker Engine 자체는 `unhealthy` 판정만으로 컨테이너를 강제 재시작하지 않으므로 재시작 루프가 아니라 **연동된 `depends_on: service_healthy`나 `autoheal`이 오작동하는 원인**이 됩니다.
 {: .prompt-warning }
-> **`--start-period`를 생략했을 때 발생하는 대형 참사**  
-> 스프링 부트는 기동 시 컴포넌트 스캔, DB 커넥션 풀 초기화, 캐시 워밍업 등으로 인해 수십 초의 부팅 시간이 소요됩니다. `--start-period`를 설정하지 않으면(기본값 0s), 스프링 컨텍스트가 로딩 중인 상태에서 즉시 헬스체크가 실패하고, 3회 연속 실패 후 애플리케이션이 뜨기도 전에 `unhealthy` 판정을 받아 강제 재시작 루프에 빠질 수 있습니다.
-```
 
-### Dockerfile 인스트럭션 구문
+Dockerfile에 `HEALTHCHECK`를 넣을 때는 컨테이너 이미지에 실제로 포함된 도구를 사용해야 합니다. `eclipse-temurin:21-jre-alpine`에는 `curl`이 없고 BusyBox `wget`이 들어 있으므로 다음과 같이 작성합니다.
 
 ```dockerfile
 # Dockerfile
+FROM eclipse-temurin:21-jre-alpine
+WORKDIR /app
+COPY app.jar /app/app.jar
+
 HEALTHCHECK --interval=10s --timeout=3s --start-period=45s --retries=3 \
-  CMD wget --no-verbose --tries=1 --spider http://localhost:8080/actuator/health/liveness || exit 1
+  CMD wget -qO- http://127.0.0.1:8080/actuator/health/liveness | grep -q '"UP"' || exit 1
+
+ENTRYPOINT ["java", "-jar", "/app/app.jar"]
 ```
 
-헬스체크 명령(`CMD`)의 종료 코드(Exit Code)에 따라 도커는 상태를 판정합니다.
-* `0`: 성공 (`healthy`)
-* `1`: 실패 (`unhealthy`)
-* `2`: 예약됨 (사용하지 않음)
+`localhost` 대신 `127.0.0.1`을 명시하면 IPv6(`::1`) 우선 해석으로 인한 불필요한 연결 재시도를 피할 수 있습니다. 이미지에 `wget`조차 없는 Distroless나 초경량 베이스를 쓴다면 셸 도구 대신 작은 정적 바이너리 헬스체커를 포함하거나 오케스트레이터(Kubernetes HTTP Probe)의 외부 프로브로 책임을 넘기는 편이 낫습니다.
 
-```markdown
-{: .prompt-tip }
-> **경량 베이스 이미지(Alpine/Distroless)에서의 CLI 도구 선택**  
-> `curl`은 무겁다는 이유로 슬림한 프로덕션 이미지에서 제외되는 경우가 많습니다. Alpine Linux 기반 이미지라면 내장된 경량 `wget`의 `--spider`(실제 본문 다운로드 없이 HTTP 상태 코드만 확인) 옵션을 사용하는 것이 표준적입니다. 만약 둘 다 없다면 스프링 액추에이터 포트에 소켓 연결을 테스트하는 경량 스크립트나 `nc(netcat)`를 활용할 수 있습니다.
-```
+## Spring Boot Actuator Liveness와 Readiness 분리
 
----
+Spring Boot Actuator를 추가하면 기본 `/actuator/health` 엔드포인트가 활성화됩니다. 이 엔드포인트는 애플리케이션 내부 상태뿐 아니라 등록된 PostgreSQL, Redis, RabbitMQ 같은 외부 의존성의 헬스 인디케이터까지 모두 합산합니다.
 
-## 3. Spring Boot Actuator 연동: Liveness vs Readiness
+단일 Docker `HEALTHCHECK`가 기본 `/actuator/health`를 바라보게 두면 운영 중 위험한 연쇄 장애가 발생합니다. 외부 DB가 10초 동안 일시적으로 순단되면 DB에 연결된 모든 애플리케이션 컨테이너가 동시에 `DOWN`을 반환하고, 자동 복구 도구가 정상 작동 중인 앱 컨테이너 전체를 한꺼번에 재시작해 버리기 때문입니다.
 
-헬스체크 대상 URL로 단순히 메인 페이지(`/`)나 비즈니스 API를 지정하는 것은 안티패턴입니다. 그렇다고 기본 `/actuator/health` 엔드포인트를 무턱대고 도커 헬스체크에 연결하는 것 역시 치명적인 운영 사고를 유발할 수 있습니다.
-
-### 왜 `/actuator/health` 전체를 연결하면 안 되는가?
-
-Spring Boot Actuator의 기본 `/actuator/health`는 애플리케이션에 연결된 모든 컴포넌트(PostgreSQL, Redis, RabbitMQ, Disk Space 등)의 상태를 합산(`aggregate`)하여 표시합니다.
-
-만약 외부 데이터베이스 서버가 잠시 네트워크 단절을 겪으면 `/actuator/health`는 `503 DOWN`을 반환합니다. 이때 도커 헬스체크가 이를 감지하여 스프링 부트 컨테이너를 강제 재부팅한다면 어떻게 될까요?
-
-1. DB 장애 발생 → 스프링 부트 컨테이너 재시작
-2. 부팅 중 DB 연결 실패 → 또다시 기동 실패 및 무한 재시작 루프
-3. DB가 복구되었을 때, 수많은 컨테이너가 동시에 재부팅되며 DB에 연결 스톰(Connection Storm) 유발
-
-외부 의존성 장애 때문에 멀쩡한 애플리케이션 컨테이너를 죽이고 다시 띄우는 것은 문제를 악화시킬 뿐입니다.
-
-### 쿠버네티스 프로브 개념의 적용: Liveness vs Readiness
-
-Spring Boot 2.3+ 버전부터는 컨테이너 환경을 위해 상태를 두 가지로 명확히 분리하는 프로브(Probe) 기능을 제공합니다.
-
-```mermaid
-flowchart LR
-    subgraph Liveness["/actuator/health/liveness (Liveness Probe)"]
-        L1["JVM 무결성"]
-        L2["데드락 여부"]
-        L3["내부 치명적 손상"]
-    end
-    subgraph Readiness["/actuator/health/readiness (Readiness Probe)"]
-        R1["DB 커넥션 풀 가용"]
-        R2["외부 캐시/브로커 연결"]
-        R3["트래픽 수신 준비 완료"]
-    end
-    DockerHC["Docker HEALTHCHECK"] -->|"컨테이너 재시작 판단용"| L1
-    Proxy["Nginx / 로드밸런서"] -->|"트래픽 라우팅 차단/재개 판단용"| R3
-    style Liveness fill:#d1ecf1,stroke:#0c5460,stroke-width:2px
-    style Readiness fill:#d4edda,stroke:#155724,stroke-width:2px
-```
-
-* **Liveness (생존 여부)**: 애플리케이션 내부 상태가 정상인가? 복구 불가능한 교착 상태나 내부 크래시가 났다면 **컨테이너를 즉시 재부팅**해야 합니다.
-* **Readiness (준비 여부)**: 지금 당장 외부 요청을 처리할 준비가 되었는가? 외부 DB 지연 등으로 일시적 장애가 났다면 **트래픽 유입만 중단**하고 대기해야 하며, 재부팅해서는 안 됩니다.
-
-따라서 **Docker의 `HEALTHCHECK`에는 외부 의존성을 배제하고 애플리케이션 자체의 생존 여부만 판단하는 `/actuator/health/liveness` 엔드포인트를 바인딩**해야 합니다.
-
-### 스프링 부트 설정 (`application.yaml`)
+이를 막으려면 Spring Boot가 제공하는 **Liveness(생존)**와 **Readiness(준비)** 프로브를 명시적으로 분리해야 합니다.
 
 ```yaml
+# application.yml
 management:
   endpoints:
     web:
       exposure:
-        include: health, info
+        include: health
   endpoint:
     health:
-      # 프로브 엔드포인트(/liveness, /readiness) 활성화
       probes:
         enabled: true
-      show-details: always
-  health:
-    livenessstate:
-      enabled: true
-    readinessstate:
-      enabled: true
+      show-details: when_authorized
 ```
 
-설정 후 애플리케이션을 실행하고 다음 엔드포인트를 호출하면 독립된 헬스 상태를 확인할 수 있습니다.
+위 설정을 켜면 두 개의 독립 엔드포인트가 열립니다.
 
-```bash
-$ curl -s http://localhost:8080/actuator/health/liveness
-{"status":"UP"}
-```
+| 엔드포인트 | 점검 대상 | 실패 시 기대 동작 | Docker `HEALTHCHECK` 연동 |
+| :--- | :--- | :--- | :--- |
+| `/actuator/health/liveness` | JVM 및 Spring 내부 상태(`LivenessState`) | 프로세스가 복구 불가 상태이므로 **컨테이너 재시작** | **권장 대상** |
+| `/actuator/health/readiness` | 트래픽 수신 준비 상태(`ReadinessState`) 및 필수 리소스 | 컨테이너를 죽이지 않고 **로드밸런서 라우팅에서만 제외** | 프록시/오케스트레이터용 |
 
----
+컨테이너 재시작 여부를 판단하는 Docker `HEALTHCHECK`에는 반드시 `/actuator/health/liveness`를 연결합니다. 반면 트래픽 유입을 제어하는 Nginx 업스트림 헬스체크나 Kubernetes Readiness Probe에는 `/actuator/health/readiness`를 연결해, 외부 의존성 장애 시 불필요한 컨테이너 재기동을 피합니다.
 
-## 4. 도커의 함정과 완전한 자가 치유(Self-Healing) 파이프라인
+## Docker Engine 단독 한계와 autoheal 동작 실측
 
-여기서 실무 개발자들이 가장 흔히 겪는 **도커 데몬의 거대한 함정**이 드러납니다.
+`HEALTHCHECK`가 실제로 `starting → healthy → unhealthy`로 전이되는 과정과, Docker Engine 단독 상태와 `willfarrell/autoheal` 사이드카를 붙였을 때의 차이를 로컬에서 직접 재현했습니다.
 
-```markdown
-{: .prompt-warning }
-> **도커는 컨테이너가 `unhealthy` 상태가 되어도 자동으로 재시작해주지 않습니다!**  
-> `docker-compose.yml`에 `restart: unless-stopped`나 `restart: always`를 걸어두었더라도, 이 옵션들은 오직 컨테이너 프로세스가 **종료(Exit)**되었을 때만 트리거됩니다. 프로세스가 살아있는 채로 `unhealthy` 상태가 된 컨테이너는 도커 데몬이 그냥 방치합니다.
-```
-
-### 자가 치유(Self-Healing)의 완성: `autoheal` 사이드카 데몬
-
-도커 스웜(Swarm)이나 쿠버네티스(K8s) 같은 복잡한 오케스트레이터를 도입하지 않는 단일 호스트 또는 로컬 개발 환경에서, `unhealthy` 상태의 컨테이너를 자동으로 재시작하려면 도커 소켓 이벤트를 감시하는 경량 데몬인 `willfarrell/autoheal`을 연동해야 합니다.
-
-```mermaid
-flowchart TD
-    App["Spring Boot Container (app)"] -->|"wget liveness probe"| HC["Docker HEALTHCHECK"]
-    HC -->|"실패 3회 누적"| Status["Container State: unhealthy"]
-    
-    Socket["/var/run/docker.sock"]
-    Status -.-> Socket
-    
-    Autoheal["Autoheal Container (사이드카 데몬)"] -->|"Docker 이벤트 모니터링"| Socket
-    Autoheal -->|"unhealthy 감지 즉시 명령"| Restart["docker restart app"]
-    Restart --> App
-    style Autoheal fill:#e2e3e5,stroke:#383d41,stroke-width:2px
-    style Restart fill:#f8d7da,stroke:#dc3545,stroke-width:2px
-```
-
-### 완성된 `compose.yaml` 아키텍처
-
-다음은 Spring Boot 애플리케이션, PostgreSQL 데이터베이스, 그리고 자동 복구를 담당하는 `autoheal` 컨테이너가 유기적으로 엮인 실무 프로덕션급 구성입니다.
-
-```yaml
-services:
-  app:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: order-service
-    ports:
-      - "8080:8080"
-    environment:
-      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/orderdb
-      SPRING_DATASOURCE_USERNAME: orderuser
-      SPRING_DATASOURCE_PASSWORD: orderpassword
-    labels:
-      # autoheal 데몬이 이 컨테이너를 모니터링하도록 지정
-      autoheal: "true"
-    healthcheck:
-      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:8080/actuator/health/liveness || exit 1"]
-      interval: 10s
-      timeout: 3s
-      start_period: 40s
-      retries: 3
-    depends_on:
-      db:
-        condition: service_healthy
-    restart: unless-stopped
-
-  db:
-    image: postgres:17-alpine
-    container_name: order-db
-    environment:
-      POSTGRES_DB: orderdb
-      POSTGRES_USER: orderuser
-      POSTGRES_PASSWORD: orderpassword
-    volumes:
-      - db_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U orderuser -d orderdb"]
-      interval: 5s
-      timeout: 3s
-      start_period: 10s
-      retries: 5
-    restart: unless-stopped
-
-  autoheal:
-    image: willfarrell/autoheal:latest
-    container_name: autoheal-daemon
-    environment:
-      # labels에 autoheal=true가 선언된 컨테이너만 감시
-      AUTOHEAL_CONTAINER_LABEL: "autoheal"
-      AUTOHEAL_INTERVAL: "5"
-      AUTOHEAL_START_PERIOD: "30"
-    volumes:
-      # 호스트의 도커 데몬을 제어하기 위해 도커 소켓 마운트
-      - /var/run/docker.sock:/var/run/docker.sock
-    restart: always
-
-volumes:
-  db_data:
-```
-
-위 설정의 핵심 포인트는 다음과 같습니다.
-
-1. **상호 의존성 제어 (`depends_on.condition: service_healthy`)**: DB 컨테이너가 단순 구동된 시점이 아니라, `pg_isready` 헬스체크를 통과하여 실제 SQL 쿼리를 받을 수 있는 상태가 되었을 때만 Spring Boot를 기동시킵니다.
-2. **`autoheal` 레이블 바인딩**: `autoheal: "true"` 레이블이 부착된 컨테이너만 선별적으로 감시하므로 원치 않는 시스템 컨테이너의 오작동 재시작을 방지합니다.
-3. **도커 소켓 공유**: `/var/run/docker.sock`을 마운트하여 컨테이너 내부에서 호스트 도커 데몬의 `docker restart` API를 호출할 수 있는 권한을 부여합니다.
-
----
-
-## 5. 장애 주입 및 자가 치유 검증
-
-구축된 시스템이 실제로 좀비 상태를 감지하고 스스로 복구하는지 검증해 보겠습니다.
-
-### Liveness 파괴 테스트용 컨트롤러
-
-스프링 부트 코드에 테스트 목적으로 Liveness 상태를 강제로 파괴할 수 있는 디버그 엔드포인트를 임시 생성합니다.
+실습용으로 `/actuator/health/liveness`, `/actuator/health/readiness`, 그리고 의도적으로 Liveness를 `DOWN`(HTTP 503)으로 전환하는 `/fault/liveness-down` 엔드포인트를 가진 최소 Java 21 HTTP 서버(`HealthApp.java`)를 컴파일(`javac HealthApp.java`)해 이미지로 빌드했습니다.
 
 ```java
-package com.example.demo.controller;
+// HealthApp.java (실측용 최소 HTTP 서버)
+import com.sun.net.httpserver.HttpServer;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.util.concurrent.atomic.AtomicBoolean;
 
-import org.springframework.boot.availability.AvailabilityChangeEvent;
-import org.springframework.boot.availability.LivenessState;
-import org.springframework.context.ApplicationEventPublisher;
-import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.RequestMapping;
-import org.springframework.web.bind.annotation.RestController;
-
-@RestController
-@RequestMapping("/internal/test")
-public class HealthTestController {
-
-    private final ApplicationEventPublisher eventPublisher;
-
-    public HealthTestController(ApplicationEventPublisher eventPublisher) {
-        this.eventPublisher = eventPublisher;
-    }
-
-    /**
-     * 의도적으로 Liveness 상태를 BROKEN(내부 결함)으로 전이시킵니다.
-     */
-    @PostMapping("/break-liveness")
-    public String breakLiveness() {
-        AvailabilityChangeEvent.publish(eventPublisher, this, LivenessState.BROKEN);
-        return "Liveness state changed to BROKEN";
+public class HealthApp {
+    public static void main(String[] args) throws Exception {
+        AtomicBoolean live = new AtomicBoolean(true);
+        HttpServer server = HttpServer.create(new InetSocketAddress(8080), 0);
+        server.createContext("/actuator/health/liveness", ex -> {
+            int code = live.get() ? 200 : 503;
+            byte[] body = (live.get() ? "{\"status\":\"UP\"}" : "{\"status\":\"DOWN\"}").getBytes();
+            ex.getResponseHeaders().add("Content-Type", "application/json");
+            ex.sendResponseHeaders(code, body.length);
+            try (OutputStream os = ex.getResponseBody()) { os.write(body); }
+        });
+        server.createContext("/fault/liveness-down", ex -> {
+            live.set(false);
+            byte[] body = "liveness set to DOWN\n".getBytes();
+            ex.sendResponseHeaders(200, body.length);
+            try (OutputStream os = ex.getResponseBody()) { os.write(body); }
+        });
+        server.start();
     }
 }
 ```
 
-### 테스트 실행 및 로그 관찰
-
-컨테이너 환경을 띄우고 강제로 Liveness 상태를 깨뜨려 봅니다.
-
-{% raw %}
-```bash
-# 1. 컨테이너 기동
-$ docker compose up -d
-
-# 2. 초기 헬스체크 상태 확인 (정상)
-$ docker ps --format "table {{.Names}}\t{{.Status}}"
-NAMES               STATUS
-autoheal-daemon     Up 20 seconds
-order-service       Up 20 seconds (healthy)
-order-db            Up 20 seconds (healthy)
-
-# 3. 인위적 장애 주입 (Liveness 파괴)
-$ curl -X POST http://localhost:8080/internal/test/break-liveness
-Liveness state changed to BROKEN
-```
-{% endraw %}
-
-장애 주입 직후 `actuator/health/liveness` 엔드포인트는 즉시 `503 Service Unavailable`을 반환하기 시작합니다.
-
-```bash
-$ curl -i http://localhost:8080/actuator/health/liveness
-HTTP/1.1 503 Service Unavailable
-Content-Type: application/vnd.spring-boot.actuator.v3+json
-{"status":"DOWN"}
+```dockerfile
+# Dockerfile (실측용 최소 예제)
+FROM eclipse-temurin:21-jre-alpine
+WORKDIR /app
+COPY HealthApp.class .
+HEALTHCHECK --interval=2s --timeout=2s --start-period=5s --retries=2 \
+  CMD wget -qO- http://127.0.0.1:8080/actuator/health/liveness | grep -q '"UP"' || exit 1
+CMD ["java", "HealthApp"]
 ```
 
-이후 `docker ps`를 관찰하면 10초 간격으로 검사가 3회 실패한 후 상태가 `(unhealthy)`로 변합니다.
+먼저 `--restart unless-stopped`와 `--label autoheal=true` 옵션을 주고 컨테이너를 실행한 뒤, 기동 직후(`t=3s`)와 정상 전환 후(`t=8s`), 그리고 Liveness 장애 주입 7초 뒤의 상태를 확인했습니다.
 
-{% raw %}
 ```bash
-$ docker ps --format "table {{.Names}}\t{{.Status}}"
-NAMES               STATUS
-order-service       Up About a minute (unhealthy)
-```
-{% endraw %}
+docker run -d --name w1-1-app \
+  --restart unless-stopped \
+  --label autoheal=true \
+  -p 127.0.0.1:18080:8080 \
+  w1-1-healthapp
 
-그 즉시 `autoheal-daemon` 컨테이너 로그에 다음과 같은 복구 이벤트가 찍히며 컨테이너가 자동으로 재시작됩니다.
+# t=3s (start-period 구간), t=8s (정상 전환 후)
+docker inspect --format 'Health={{.State.Health.Status}} RestartCount={{.RestartCount}}' w1-1-app
+
+# Liveness 장애 주입 후 7초 대기 (Docker Engine 단독)
+curl -sS http://127.0.0.1:18080/fault/liveness-down
+sleep 7
+docker inspect --format 'Status={{.State.Status}} Health={{.State.Health.Status}} RestartCount={{.RestartCount}} FailingStreak={{.State.Health.FailingStreak}}' w1-1-app
+```
 
 ```text
-2026-06-14 12:05:12 Monitoring containers...
-2026-06-14 12:05:17 Container order-service (d9f1a23e5bc8) found to be 'unhealthy'
-2026-06-14 12:05:17 Restarting container order-service (d9f1a23e5bc8)...
-2026-06-14 12:05:22 Container order-service restarted successfully!
+t=3s (during start-period): Health=starting RestartCount=0
+t=8s (after healthy): Health=healthy RestartCount=0
+--- Injecting liveness fault ---
+liveness set to DOWN
+t=+7s without autoheal (Docker Engine alone): Status=running Health=unhealthy RestartCount=0 FailingStreak=4
 ```
 
-재시작된 `order-service`는 `--start-period` 동안 `(health: starting)` 상태를 거쳐 다시 깨끗한 `(healthy)` 상태로 스스로 복구됩니다. 사람이 새벽에 알람을 받고 개입하지 않아도 시스템이 스스로 좀비 컨테이너를 처단하고 살아난 것입니다.
+연속 실패 횟수(`FailingStreak`)가 4회까지 누적되어 `Health=unhealthy`가 되었지만, 컨테이너는 여전히 `Status=running`, `RestartCount=0` 상태로 남아 있습니다. `--restart unless-stopped`는 프로세스 종료에만 반응하기 때문에 단일 호스트 Docker Engine만으로는 자가 복구가 일어나지 않습니다.
 
-> **실무 디버깅 팁: 헬스체크 실패 상세 로그 확인**
->
-> 컨테이너가 왜 `unhealthy`로 바뀌었는지 직전 실행 명령의 표준 출력과 에러를 보려면 다음 명령어를 실행합니다.
->
-> `docker inspect --format='{{json .State.Health}}' order-service | jq`
->
-> 최근 5회의 헬스체크 실행 시각, 종료 코드, 그리고 `Output` 문자열이 고스란히 남아 있어 타임아웃인지 엔드포인트 에러인지 정확하게 분석할 수 있습니다.
-{: .prompt-tip }
+이제 같은 호스트에 `willfarrell/autoheal` 컨테이너를 띄워 `autoheal=true` 라벨이 붙은 `unhealthy` 컨테이너를 감시하게 했습니다.
 
----
+```bash
+docker run -d --name w1-1-autoheal \
+  -e AUTOHEAL_INTERVAL=2 \
+  -e AUTOHEAL_START_PERIOD=0 \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  willfarrell/autoheal:latest
 
-## 6. 마치며: 컨테이너 헬스체크 설계 원칙
+sleep 6
+docker inspect --format 'Status={{.State.Status}} Health={{.State.Health.Status}} RestartCount={{.RestartCount}}' w1-1-app
+docker logs w1-1-autoheal
+```
 
-컨테이너 환경에서 헬스체크는 단순한 모니터링 옵션이 아닌, 서비스의 생사여탈권을 쥐고 있는 핵심 인프라 스펙입니다. 실무에서 헬스체크를 설계할 때는 다음 세 가지 원칙을 반드시 기억해야 합니다.
+```text
+t=+6s with autoheal: Status=running Health=healthy RestartCount=0
+AUTOHEAL_START_PERIOD=0
+AUTOHEAL_INTERVAL=2
+AUTOHEAL_DEFAULT_STOP_TIMEOUT=10
+AUTOHEAL_ONLY_MONITOR_RUNNING=false
+18-12-2026 08:21:14 Container /w1-1-app (114a22870dde) found to be unhealthy - Restarting container now with 10s timeout
+```
 
-1. **헬스체크 엔드포인트는 극도로 가벼워야 합니다**: 헬스체크가 불필요하게 복잡한 DB 쿼리나 외부 HTTP 통신을 수행하면, 헬스체크 자체가 애플리케이션의 리소스를 갉아먹는 주범이 됩니다.
-2. **Liveness와 Readiness의 책임을 혼용하지 마십시오**: 재부팅해야 할 문제(JVM 내부 결함)와 트래픽만 차단해야 할 문제(외부 인프라 일시 지연)를 철저히 분리하십시오.
-3. **Start Period를 인색하게 설정하지 마십시오**: 운영 환경에서는 로컬보다 컨텍스트 로딩이 느릴 수 있습니다. 충분한 부팅 유예 시간을 두어 부팅 도중 헬스체크 실패로 무한 루프를 도는 참사를 예방해야 합니다.
+`autoheal`이 `w1-1-app`의 `unhealthy` 상태를 감지해 Docker API로 재시작을 요청했고, 6초 뒤 컨테이너는 다시 `Health=healthy`로 복구되었습니다. 참고로 Docker API를 통한 외부 `restart` 호출은 비정상 종료에 따른 크래시 루프 재시작과 다르기 때문에 `RestartCount` 필드가 0으로 유지됩니다. 재시작 이력은 `autoheal` 로그나 컨테이너 `State.StartedAt` 타임스탬프로 추적해야 합니다.
 
-스프링 액추에이터의 정교한 프로브와 도커의 인프라 레벨 헬스체크를 결합해, 장애 상황에서도 스스로 치유되는 견고한 백엔드 시스템을 구축해 보시기 바랍니다.
+## Compose 적용 예시와 오케스트레이터 선택 기준
+
+단일 호스트 Docker Compose 환경에서 Spring Boot 앱과 `autoheal`을 함께 운영할 때는 `autoheal=true` 라벨로 복구 대상을 명시적으로 한정합니다.
+
+```yaml
+# compose.yaml
+services:
+  app:
+    image: my-org/order-service:latest
+    restart: unless-stopped
+    labels:
+      - "autoheal=true"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/actuator/health/liveness | grep -q '\"UP\"' || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 45s
+
+  autoheal:
+    image: willfarrell/autoheal:latest
+    restart: always
+    environment:
+      - AUTOHEAL_CONTAINER_LABEL=autoheal
+      - AUTOHEAL_INTERVAL=5
+      - AUTOHEAL_START_PERIOD=30
+      - AUTOHEAL_DEFAULT_STOP_TIMEOUT=15
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+```
+
+이 패턴은 단일 서버에서 Docker Compose로 소규모 서비스를 운영할 때 유용하지만, 오케스트레이터가 이미 도입된 환경에서는 중복 계층이 됩니다.
+
+| 환경 | `unhealthy` 자동 복구 주체 | `autoheal` 필요 여부 |
+| :--- | :--- | :---: |
+| 단일 호스트 Docker / Compose | 없음 (상태 표시만 수행) | **필요** (자가 복구가 요구될 때) |
+| Docker Swarm | Swarm 매니저가 `unhealthy` Task를 자동 교체 | 불필요 |
+| Kubernetes | kubelet이 `livenessProbe` 실패 시 Pod 컨테이너 재시작 | 불필요 |
+
+Kubernetes 환경으로 넘어가면 Dockerfile의 `HEALTHCHECK` 자체를 생략하고 [Kubernetes Probe와 리소스 제한, preStop 무중단 종료 설정](/posts/kubernetes-probes-resource-limits-prestop-shutdown/)처럼 `startupProbe`, `readinessProbe`, `livenessProbe`로 역할을 완전히 분리하는 편이 표준입니다.
+
+## 운영 함정과 점검 체크리스트
+
+- **Docker 소켓(`/var/run/docker.sock`) 마운트 보안**: `autoheal`은 컨테이너 재시작을 위해 호스트 Docker 소켓에 쓰기 권한으로 접근합니다. 소켓이 탈취되면 호스트 루트 권한과 동일한 영향이 생기므로, `autoheal` 이미지 버전을 고정(pinning)하고 외부 네트워크에 노출하지 않아야 합니다. 더 엄격한 격리가 필요하면 Docker Socket Proxy(예: `tecnativa/docker-socket-proxy`)를 앞단에 두어 `CONTAINERS`와 `POST` 재시작 경로만 허용합니다.
+- **Actuator 포트 외부 노출 차단**: `/actuator/health` 외의 `env`, `heapdump` 같은 관리 엔드포인트는 노출 목록에서 제외하고, 가능하면 `management.server.port`를 별도 내부 포트로 분리해 리버스 프록시 외부에서 접근할 수 없게 막습니다.
+- **헬스체크 로그 노이즈**: `HEALTHCHECK`가 10초마다 HTTP 요청을 보내므로 액세스 로그 필터에서 `/actuator/health/**` 경로를 제외하지 않으면 디스크가 헬스체크 로그로 채워집니다.
+- **재시작 반복(Crash Loop) 관측**: `autoheal`은 외부 API 재시작을 수행하므로 `RestartCount`만 모니터링하면 반복 복구 장애를 놓칠 수 있습니다. 컨테이너 `StartedAt` 변경이나 `docker events --filter event=health_status` 이벤트를 모니터링 알람에 연결해 두는 것이 안전합니다.
+
+## 참고 자료
+
+- [Docker 공식 문서 — Dockerfile HEALTHCHECK 레퍼런스](https://docs.docker.com/reference/dockerfile/#healthcheck)
+- [Docker 공식 문서 — Compose `healthcheck` 스펙](https://docs.docker.com/reference/compose-file/services/#healthcheck)
+- [Spring Boot 공식 문서 — Actuator Kubernetes Probes (Liveness & Readiness)](https://docs.spring.io/spring-boot/reference/actuator/endpoints.html#actuator.endpoints.kubernetes-probes)

@@ -1,352 +1,239 @@
 ---
 title: "Monitoring Spring Boot containers with Docker HEALTHCHECK"
-description: "Detect hung Spring Boot containers using Actuator liveness probes, Docker HEALTHCHECK, and an autoheal sidecar that restarts unhealthy services."
+description: "Detect hung Spring Boot containers with Actuator liveness probes and Docker HEALTHCHECK, and verify automatic recovery using an autoheal sidecar."
 date: 2026-06-14 12:00:00 +0900
 tags: [docker, healthcheck, observability, spring-boot]
 alt_url: /posts/docker-healthcheck-actuator-self-healing/
 mermaid: true
 ---
 
-> A Spring Boot container can show `Up` in `docker ps` while timing out every single HTTP request. Here is how to catch zombie containers with Spring Boot Actuator liveness probes, Docker `HEALTHCHECK`, and an `autoheal` sidecar that restarts unhealthy services automatically.
+> Docker Engine only tracks whether PID 1 is alive, so a JVM container stuck in GC thrashing or thread-pool exhaustion stays marked `Up`. Pairing Docker `HEALTHCHECK` with Spring Boot Actuator's liveness probe and an `autoheal` sidecar detects hung instances and restarts them automatically.
 
----
+> All commands and outputs in this post were verified on Docker Engine `29.9.3` (`linux/arm64`), `eclipse-temurin:21-jre-alpine` (`OpenJDK 21.0.12.1`), and `willfarrell/autoheal:latest`. The Actuator probe configuration applies identically across Spring Boot 3.x and 4.x.
+{: .prompt-info }
 
-## The zombie container problem
+## Why process survival is not service health
 
-One of the hardest production failures to catch is a service that hasn't crashed, yet can't serve traffic.
+Running a backend container with `--restart unless-stopped` recovers from process crashes, because Docker Engine detects the non-zero exit code of PID 1 and starts the container again. It does nothing when the process stays alive while failing to serve requests. A deadlocked worker pool, an exhausted database connection pool, or severe GC pauses can leave the `java` process running while every incoming HTTP request times out.
 
-Under traffic spikes or slow downstream calls, JVM services often end up stuck in one of these states:
+In that state, `docker ps` reports the container as `Up`, and Docker's restart policy never fires. Any reverse proxy routing traffic to that container continues returning 502 or 504 errors until someone intervenes manually. Reliable single-host operation requires checking whether the application can actually answer requests, not merely whether its PID exists.
 
-- **HikariCP connection pool exhaustion**: Slow queries or leaked connections leave zero idle connections, blocking every database-backed request.
-- **Tomcat worker thread starvation**: Synchronous I/O pins all threads up to `max-threads`, so new TCP requests queue and time out.
-- **Thread deadlocks or continuous Full GC**: Lock contention freezes worker threads, or a nearly full heap triggers back-to-back Stop-The-World pauses until the app stops responding.
+In [Handling service healthchecks and restarts in Docker Compose](/en/posts/docker-compose-healthcheck-restart/), I tested the basic boundary between Compose healthchecks and restart policies using Nginx. This post extends that model to Spring Boot Actuator probes, separates liveness from readiness, and verifies an end-to-end recovery loop on a single Docker host.
 
-```mermaid
-flowchart TD
-    Client["Client / API Gateway"] -->|"HTTP GET /api/v1/orders"| DockerHost["Docker Host (Port 8080)"]
-    DockerHost --> Container["Container (PID 1: java -jar)"]
-    subgraph InsideContainer["Inside Container"]
-        JVM["JVM Process (Alive)"]
-        Pool["HikariCP / Thread Pool (Exhausted)"]
-        JVM --- Pool
-    end
-    Container -.->|"Hang / Timeout"| DockerHost
-    DockerHost --x|"504 Gateway Timeout"| Client
-    DockerDaemon["Docker Daemon"] -.->|"Checks PID 1 only"| Container
-    DockerDaemon --> Status["docker ps: Up 5 hours (False healthy)"]
-    style Status fill:#f8d7da,stroke:#dc3545,stroke-width:2px
-    style Pool fill:#fff3cd,stroke:#ffc107,stroke-width:2px
-```
+## Designing Docker HEALTHCHECK state transitions and parameters
 
-By default, the Docker daemon only checks whether **PID 1 is still alive**. Even when every Tomcat thread is stuck and users are getting `504 Gateway Timeout`, `java -jar` hasn't exited, so `docker ps` happily reports `Up 5 hours`. Load balancers keep routing requests to the dead instance and spread the failure upstream.
-
----
-
-## How Docker HEALTHCHECK and its four flags work
-
-Docker's `HEALTHCHECK` instruction lets you run an in-container probe from a Dockerfile or `compose.yaml` to verify that the application is actually working, not just running.
-
-### Healthcheck state machine
-
-Once a healthcheck is defined, Docker tracks three states beyond `Up`:
+Docker runs the `HEALTHCHECK` command on a schedule and maps its exit code (`0` for healthy, `1` for failure) onto three container health states: `starting`, `healthy`, and `unhealthy`.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> STARTING: Container starts
-    STARTING --> HEALTHY: First probe passes
-    STARTING --> UNHEALTHY: Fails N retries after start-period
-    HEALTHY --> UNHEALTHY: Fails N consecutive probes
-    UNHEALTHY --> HEALTHY: Recovers on a single passing probe
+    [*] --> starting : Container starts (--start-period)
+    starting --> healthy : Check passes (exit 0)
+    starting --> unhealthy : --retries consecutive failures after start-period
+    healthy --> unhealthy : --retries consecutive failures (exit 1)
+    unhealthy --> healthy : Check passes (exit 0)
 ```
 
-### Tuning the four flags
+For JVM services, four flags control how fast you detect failures without triggering false alarms during startup or brief GC pauses.
 
-| Flag | Default | Recommended | Role and tuning notes |
-| :--- | :--- | :--- | :--- |
-| `--interval` | `30s` | `10s - 15s` | How often Docker runs the probe. Too short adds load; too long delays failure detection. |
-| `--timeout` | `30s` | `3s - 5s` | Max wait per probe. A healthy liveness endpoint responds in milliseconds, so keep this under 5 seconds. |
-| `--start-period` | `0s` | `30s - 60s` | **Critical for JVM apps.** Grace period during boot where failed probes don't count toward `retries`. |
-| `--retries` | `3` | `3` | Consecutive failures required to mark the container `unhealthy`. Prevents flapping during brief GC pauses. |
+| Flag | Default | Recommended for JVM | Role and tuning guidance |
+| :--- | :---: | :---: | :--- |
+| `--interval` | `30s` | `10s ~ 15s` | Delay between checks. Very short intervals fork extra processes continuously and burn CPU. |
+| `--timeout` | `30s` | `3s ~ 5s` | Per-check deadline. A local loopback health endpoint should answer in a few milliseconds. |
+| `--start-period` | `0s` | `30s ~ 60s` | Startup grace window. Failures here do not increment the retry counter, while the first success immediately flips the status to `healthy`. |
+| `--retries` | `3` | `3` | Consecutive failures needed to enter `unhealthy`. Prevents flapping on transient pauses. |
 
-> **Never omit `--start-period` for Spring Boot**: Component scanning, connection pool initialization, and bean wiring take tens of seconds. With the default `0s` grace period, probes fail immediately during startup and can mark a healthy container `unhealthy` before it finishes booting, trapping it in a restart loop.
+> Omitting `--start-period` on a slow-booting Spring Boot app causes early checks to fail and mark the container `unhealthy` before initialization finishes. Docker Engine itself does not restart an `unhealthy` container, so the real risk is breaking downstream `depends_on: service_healthy` chains or triggering premature restarts if an `autoheal` daemon is watching the container.
 {: .prompt-warning }
 
-### Dockerfile syntax
+Your `HEALTHCHECK` command must also rely only on binaries present inside the runtime image. `eclipse-temurin:21-jre-alpine` ships with BusyBox `wget` rather than `curl`:
 
 ```dockerfile
 # Dockerfile
+FROM eclipse-temurin:21-jre-alpine
+WORKDIR /app
+COPY app.jar /app/app.jar
+
 HEALTHCHECK --interval=10s --timeout=3s --start-period=45s --retries=3 \
-  CMD wget --no-verbose --tries=1 --spider http://localhost:8080/actuator/health/liveness || exit 1
+  CMD wget -qO- http://127.0.0.1:8080/actuator/health/liveness | grep -q '"UP"' || exit 1
+
+ENTRYPOINT ["java", "-jar", "/app/app.jar"]
 ```
 
-Docker interprets the probe command's exit code as:
-- `0`: healthy
-- `1`: unhealthy
-- `2`: reserved (do not use)
+Targeting `127.0.0.1` instead of `localhost` avoids unnecessary IPv6 (`::1`) fallback delays inside Alpine containers. If you run a distroless image without `wget` or a shell, either bundle a tiny static healthcheck binary or delegate probing to an external orchestrator such as Kubernetes HTTP probes.
 
-> **Choosing a probe tool in slim images**: Production images based on Alpine or Distroless rarely include `curl`. On Alpine, `wget --spider` (which checks the HTTP status without downloading the body) is built in. On Distroless images with no shell or HTTP client, you'll need a tiny static binary or a Java-based probe.
-{: .prompt-tip }
+## Separating Spring Boot Actuator liveness and readiness probes
 
----
+Adding Spring Boot Actuator exposes `/actuator/health`, which aggregates both the JVM's internal health and every configured external dependency indicator (PostgreSQL, Redis, message brokers). Pointing a container restart check at `/actuator/health` creates a dangerous cascading failure: a 10-second database blip causes every healthy application container to report `DOWN`, prompting an automated healer to restart the entire fleet at once.
 
-## Wiring Spring Boot Actuator liveness and readiness probes
-
-Pointing `HEALTHCHECK` at `/` or a business endpoint is a bad idea, and pointing it at the default `/actuator/health` endpoint can trigger an even worse cascading outage.
-
-### Why `/actuator/health` is the wrong target for restarts
-
-By default, Spring Boot Actuator's `/actuator/health` aggregates every external dependency: PostgreSQL, Redis, RabbitMQ, disk space, and more.
-
-Suppose PostgreSQL drops off the network for ten seconds. `/actuator/health` immediately returns `503 DOWN`. If Docker's `HEALTHCHECK` watches that aggregate endpoint and triggers a restart:
-
-1. The database blips, so Docker restarts your Spring Boot container.
-2. The container boots while the database is still down and enters a crash loop.
-3. When the database comes back, every container boots at once and hammers it with a connection storm.
-
-Restarting a healthy app container because an external dependency is down only makes the outage worse.
-
-### Separating Liveness from Readiness
-
-Since Spring Boot 2.3, Actuator splits container health into two Kubernetes-style probes:
-
-```mermaid
-flowchart TD
-    DockerHC["Docker HEALTHCHECK"] -->|"Restart decision"| Liveness["/actuator/health/liveness"]
-    Proxy["Nginx / Load Balancer"] -->|"Traffic routing"| Readiness["/actuator/health/readiness"]
-    Liveness --> L1["JVM integrity and internal deadlocks"]
-    Readiness --> R1["DB pool, cache, and broker availability"]
-    style Liveness fill:#d1ecf1,stroke:#0c5460,stroke-width:2px
-    style Readiness fill:#d4edda,stroke:#155724,stroke-width:2px
-```
-
-- **Liveness (`/actuator/health/liveness`)**: Is the internal app state still valid? If it's broken, **restart the container**.
-- **Readiness (`/actuator/health/readiness`)**: Can this instance accept traffic right now? If a dependency is slow or unreachable, **stop routing traffic** to it—don't restart it.
-
-**When not to use Actuator liveness alone**: If your app suffers from a silent thread-pool deadlock where the embedded server can still answer `/actuator/health/liveness` on a separate management port, a simple liveness probe won't catch it unless it runs on the same server port or includes a lightweight internal check.
-
-### Spring Boot configuration (`application.yaml`)
+Spring Boot avoids this by splitting health into dedicated **liveness** and **readiness** groups when probes are enabled:
 
 ```yaml
+# application.yml
 management:
   endpoints:
     web:
       exposure:
-        include: health, info
+        include: health
   endpoint:
     health:
-      # Expose /actuator/health/liveness and /actuator/health/readiness
       probes:
         enabled: true
-      show-details: always
-  health:
-    livenessstate:
-      enabled: true
-    readinessstate:
-      enabled: true
+      show-details: when_authorized
 ```
 
-Once enabled, verify the liveness endpoint directly:
+With `management.endpoint.health.probes.enabled=true`, Actuator exposes two focused endpoints:
 
-```bash
-$ curl -s http://localhost:8080/actuator/health/liveness
-{"status":"UP"}
-```
+| Endpoint | What it checks | Expected action on failure | Use with Docker `HEALTHCHECK` |
+| :--- | :--- | :--- | :--- |
+| `/actuator/health/liveness` | Internal application state (`LivenessState`) | Process is broken; **restart the container** | **Yes (recommended)** |
+| `/actuator/health/readiness` | Ability to accept traffic (`ReadinessState`) and required dependencies | Keep process alive; **stop routing traffic** | No (use for proxies/orchestrators) |
 
----
+Wire Docker `HEALTHCHECK` strictly to `/actuator/health/liveness`. Reserve `/actuator/health/readiness` for reverse-proxy upstream checks or Kubernetes readiness probes so temporary downstream outages drain traffic without killing healthy JVMs.
 
-## Closing the restart gap with autoheal
+## Verifying Docker Engine limits and autoheal recovery locally
 
-There is one major Docker quirk that catches almost everyone the first time they configure `HEALTHCHECK`:
-
-> **Docker does not restart `unhealthy` containers on its own.** Settings like `restart: unless-stopped` or `restart: always` only fire when the PID 1 process **exits**. If the process is still running while marked `unhealthy`, the Docker daemon leaves it alone.
-{: .prompt-warning }
-
-On Kubernetes or Docker Swarm, the orchestrator replaces unhealthy containers automatically. On a single Docker host or Compose stack, you can add the lightweight `willfarrell/autoheal` sidecar to watch Docker events and restart flagged containers.
-
-```mermaid
-flowchart TD
-    App["Spring Boot Container (app)"] -->|"wget liveness probe"| HC["Docker HEALTHCHECK"]
-    HC -->|"3 consecutive failures"| Status["State: unhealthy"]
-    Status -.-> Socket["/var/run/docker.sock"]
-    Autoheal["Autoheal Sidecar"] -->|"Watch health events"| Socket
-    Autoheal -->|"Trigger restart"| Restart["docker restart app"]
-    Restart --> App
-    style Autoheal fill:#e2e3e5,stroke:#383d41,stroke-width:2px
-    style Restart fill:#f8d7da,stroke:#dc3545,stroke-width:2px
-```
-
-### Complete `compose.yaml` setup
-
-Here is a complete stack wiring Spring Boot, PostgreSQL, and `autoheal` together:
-
-```yaml
-services:
-  app:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: order-service
-    ports:
-      - "8080:8080"
-    environment:
-      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/orderdb
-      SPRING_DATASOURCE_USERNAME: orderuser
-      SPRING_DATASOURCE_PASSWORD: orderpassword
-    labels:
-      # Opt this container into autoheal monitoring
-      autoheal: "true"
-    healthcheck:
-      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:8080/actuator/health/liveness || exit 1"]
-      interval: 10s
-      timeout: 3s
-      start_period: 40s
-      retries: 3
-    depends_on:
-      db:
-        condition: service_healthy
-    restart: unless-stopped
-
-  db:
-    image: postgres:17-alpine
-    container_name: order-db
-    environment:
-      POSTGRES_DB: orderdb
-      POSTGRES_USER: orderuser
-      POSTGRES_PASSWORD: orderpassword
-    volumes:
-      - db_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U orderuser -d orderdb"]
-      interval: 5s
-      timeout: 3s
-      start_period: 10s
-      retries: 5
-    restart: unless-stopped
-
-  autoheal:
-    image: willfarrell/autoheal:latest
-    container_name: autoheal-daemon
-    environment:
-      # Only watch containers labeled autoheal=true
-      AUTOHEAL_CONTAINER_LABEL: "autoheal"
-      AUTOHEAL_INTERVAL: "5"
-      AUTOHEAL_START_PERIOD: "30"
-    volumes:
-      # Mount the host Docker socket so autoheal can call restart
-      - /var/run/docker.sock:/var/run/docker.sock
-    restart: always
-
-volumes:
-  db_data:
-```
-
-Three details make this configuration work cleanly:
-
-1. **Startup ordering (`condition: service_healthy`)**: Spring Boot waits until `pg_isready` passes instead of racing PostgreSQL during boot.
-2. **Label opt-in (`autoheal: "true"`)**: `autoheal` only restarts containers you explicitly label, leaving infrastructure containers untouched.
-3. **Socket access**: Mounting `/var/run/docker.sock` gives `autoheal` permission to issue `docker restart`. Treat that container as privileged and lock down its image tag in production.
-
----
-
-## Injecting a failure and verifying recovery
-
-To verify the full loop, I added a temporary debug endpoint that flips Spring Boot's internal liveness state to `BROKEN`.
+To observe both the Engine's default behavior and `autoheal` recovery firsthand, I compiled a minimal Java 21 HTTP service (`javac HealthApp.java`) exposing `/actuator/health/liveness` and a `/fault/liveness-down` trigger that switches liveness to HTTP `503 DOWN`.
 
 ```java
-package com.example.demo.controller;
+// HealthApp.java (minimal HTTP probe server)
+import com.sun.net.httpserver.HttpServer;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.util.concurrent.atomic.AtomicBoolean;
 
-import org.springframework.boot.availability.AvailabilityChangeEvent;
-import org.springframework.boot.availability.LivenessState;
-import org.springframework.context.ApplicationEventPublisher;
-import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.RequestMapping;
-import org.springframework.web.bind.annotation.RestController;
-
-@RestController
-@RequestMapping("/internal/test")
-public class HealthTestController {
-
-    private final ApplicationEventPublisher eventPublisher;
-
-    public HealthTestController(ApplicationEventPublisher eventPublisher) {
-        this.eventPublisher = eventPublisher;
-    }
-
-    /**
-     * Force the application liveness state to BROKEN for testing.
-     */
-    @PostMapping("/break-liveness")
-    public String breakLiveness() {
-        AvailabilityChangeEvent.publish(eventPublisher, this, LivenessState.BROKEN);
-        return "Liveness state changed to BROKEN";
+public class HealthApp {
+    public static void main(String[] args) throws Exception {
+        AtomicBoolean live = new AtomicBoolean(true);
+        HttpServer server = HttpServer.create(new InetSocketAddress(8080), 0);
+        server.createContext("/actuator/health/liveness", ex -> {
+            int code = live.get() ? 200 : 503;
+            byte[] body = (live.get() ? "{\"status\":\"UP\"}" : "{\"status\":\"DOWN\"}").getBytes();
+            ex.getResponseHeaders().add("Content-Type", "application/json");
+            ex.sendResponseHeaders(code, body.length);
+            try (OutputStream os = ex.getResponseBody()) { os.write(body); }
+        });
+        server.createContext("/fault/liveness-down", ex -> {
+            live.set(false);
+            byte[] body = "liveness set to DOWN\n".getBytes();
+            ex.sendResponseHeaders(200, body.length);
+            try (OutputStream os = ex.getResponseBody()) { os.write(body); }
+        });
+        server.start();
     }
 }
 ```
 
-Start the stack and trigger the endpoint:
-
-{% raw %}
-```bash
-# 1. Start the Compose stack
-$ docker compose up -d
-
-# 2. Confirm all containers report healthy
-$ docker ps --format "table {{.Names}}\t{{.Status}}"
-NAMES               STATUS
-autoheal-daemon     Up 20 seconds
-order-service       Up 20 seconds (healthy)
-order-db            Up 20 seconds (healthy)
-
-# 3. Inject a liveness failure
-$ curl -X POST http://localhost:8080/internal/test/break-liveness
-Liveness state changed to BROKEN
-```
-{% endraw %}
-
-Right away, the liveness endpoint starts returning `503 Service Unavailable`:
-
-```bash
-$ curl -i http://localhost:8080/actuator/health/liveness
-HTTP/1.1 503 Service Unavailable
-Content-Type: application/vnd.spring-boot.actuator.v3+json
-{"status":"DOWN"}
+```dockerfile
+# Dockerfile (minimal reproduction)
+FROM eclipse-temurin:21-jre-alpine
+WORKDIR /app
+COPY HealthApp.class .
+HEALTHCHECK --interval=2s --timeout=2s --start-period=5s --retries=2 \
+  CMD wget -qO- http://127.0.0.1:8080/actuator/health/liveness | grep -q '"UP"' || exit 1
+CMD ["java", "HealthApp"]
 ```
 
-After three failed probes (about 30 seconds at a 10-second interval), `docker ps` flips to `(unhealthy)`:
+I started the container with `--restart unless-stopped` and `--label autoheal=true`, checked its status during `--start-period` (`t=3s`) and after warm-up (`t=8s`), and then injected a liveness failure while running Docker Engine alone:
 
-{% raw %}
 ```bash
-$ docker ps --format "table {{.Names}}\t{{.Status}}"
-NAMES               STATUS
-order-service       Up About a minute (unhealthy)
-```
-{% endraw %}
+docker run -d --name w1-1-app \
+  --restart unless-stopped \
+  --label autoheal=true \
+  -p 127.0.0.1:18080:8080 \
+  w1-1-healthapp
 
-Seconds later, `autoheal-daemon` logs the event and restarts `order-service`:
+docker inspect --format 'Health={{.State.Health.Status}} RestartCount={{.RestartCount}}' w1-1-app
+
+curl -sS http://127.0.0.1:18080/fault/liveness-down
+sleep 7
+docker inspect --format 'Status={{.State.Status}} Health={{.State.Health.Status}} RestartCount={{.RestartCount}} FailingStreak={{.State.Health.FailingStreak}}' w1-1-app
+```
 
 ```text
-2026-06-14 12:05:12 Monitoring containers...
-2026-06-14 12:05:17 Container order-service (d9f1a23e5bc8) found to be 'unhealthy'
-2026-06-14 12:05:17 Restarting container order-service (d9f1a23e5bc8)...
-2026-06-14 12:05:22 Container order-service restarted successfully!
+t=3s (during start-period): Health=starting RestartCount=0
+t=8s (after healthy): Health=healthy RestartCount=0
+--- Injecting liveness fault ---
+liveness set to DOWN
+t=+7s without autoheal (Docker Engine alone): Status=running Health=unhealthy RestartCount=0 FailingStreak=4
 ```
 
-The restarted container enters `(health: starting)` during `start_period` and returns to `(healthy)` on its own—no manual SSH or 3 a.m. restart needed.
+Even after four consecutive failed checks (`FailingStreak=4`), the container remained `Status=running`, `Health=unhealthy`, and `RestartCount=0`. Standalone Docker Engine marks the failure and stops there.
 
-> **Inspecting failed healthcheck output**: To see the exact stdout, stderr, and exit codes from the last five healthcheck runs, inspect `.State.Health` directly:
->
-> {% raw %}`docker inspect --format='{{json .State.Health}}' order-service | jq`{% endraw %}
->
-> This tells you immediately whether the probe timed out, got a `503`, or failed because `wget` wasn't installed.
-{: .prompt-tip }
+Next, I started `willfarrell/autoheal` on the same host to watch containers labeled `autoheal=true`:
 
----
+```bash
+docker run -d --name w1-1-autoheal \
+  -e AUTOHEAL_INTERVAL=2 \
+  -e AUTOHEAL_START_PERIOD=0 \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  willfarrell/autoheal:latest
 
-## Healthcheck design checklist
+sleep 6
+docker inspect --format 'Status={{.State.Status}} Health={{.State.Health.Status}} RestartCount={{.RestartCount}}' w1-1-app
+docker logs w1-1-autoheal
+```
 
-Keep these four rules in mind when wiring container healthchecks:
+```text
+t=+6s with autoheal: Status=running Health=healthy RestartCount=0
+AUTOHEAL_START_PERIOD=0
+AUTOHEAL_INTERVAL=2
+AUTOHEAL_DEFAULT_STOP_TIMEOUT=10
+AUTOHEAL_ONLY_MONITOR_RUNNING=false
+18-12-2026 08:21:14 Container /w1-1-app (114a22870dde) found to be unhealthy - Restarting container now with 10s timeout
+```
 
-1. **Keep probes cheap**: Never run heavy SQL queries or outbound HTTP calls inside a healthcheck—otherwise the probe itself becomes a load generator.
-2. **Never mix liveness and readiness**: Bind Docker `HEALTHCHECK` to `/actuator/health/liveness` (internal process health), and reserve `/actuator/health/readiness` for load-balancer routing.
-3. **Give JVM apps a generous `start_period`**: Production nodes often boot slower than your laptop. Set `start_period` high enough (30–60 seconds) to avoid boot-time restart loops.
-4. **Remove debug endpoints before shipping**: Delete or profile-gate test endpoints like `/internal/test/break-liveness` so they never reach production.
+Within six seconds, `autoheal` detected the `unhealthy` state, called the Docker Engine API to restart `w1-1-app`, and the container came back `Health=healthy`. One subtle detail from the output: API-triggered restarts do not increment Docker's crash-loop `RestartCount`, which stayed at `0`. If you alert on restart storms, track `State.StartedAt` changes or `docker events --filter event=health_status` instead of relying on `RestartCount` alone.
+
+## Compose setup and when not to use autoheal
+
+On a single-host Docker Compose deployment, opt services in explicitly with a label rather than letting `autoheal` restart every container on the host:
+
+```yaml
+# compose.yaml
+services:
+  app:
+    image: my-org/order-service:latest
+    restart: unless-stopped
+    labels:
+      - "autoheal=true"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/actuator/health/liveness | grep -q '\"UP\"' || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 45s
+
+  autoheal:
+    image: willfarrell/autoheal:latest
+    restart: always
+    environment:
+      - AUTOHEAL_CONTAINER_LABEL=autoheal
+      - AUTOHEAL_INTERVAL=5
+      - AUTOHEAL_START_PERIOD=30
+      - AUTOHEAL_DEFAULT_STOP_TIMEOUT=15
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+```
+
+Skip `autoheal` altogether once you run an orchestrator that already reconciles unhealthy workloads:
+
+| Runtime | Built-in unhealthy recovery | Need `autoheal`? |
+| :--- | :--- | :---: |
+| Single-host Docker / Compose | None (status reporting only) | **Yes**, if automatic restart is required |
+| Docker Swarm | Swarm manager replaces unhealthy tasks automatically | No |
+| Kubernetes | kubelet restarts containers on `livenessProbe` failure | No |
+
+When migrating to Kubernetes, drop Dockerfile `HEALTHCHECK` instructions and define `startupProbe`, `readinessProbe`, and `livenessProbe` in the Pod spec instead, as covered in [Configuring Kubernetes probes, resource limits, and preStop graceful shutdown](/en/posts/kubernetes-probes-resource-limits-prestop-shutdown/).
+
+## Production pitfalls and checklist
+
+- **Protect `/var/run/docker.sock`**: Mounting the Docker socket gives a container effective root control over the host. Pin `willfarrell/autoheal` to a specific digest or tag, never expose it on public networks, and consider placing a socket proxy (such as `tecnativa/docker-socket-proxy`) in front of it to restrict API access to container restarts.
+- **Isolate Actuator endpoints**: Expose only `health` externally, keep sensitive endpoints (`env`, `heapdump`) disabled, or bind Actuator to a dedicated internal port via `management.server.port`.
+- **Filter healthcheck access logs**: Polling every 10 seconds generates 8,640 requests per day per container. Exclude `/actuator/health/**` from verbose HTTP access logs so they do not bloat disk usage.
+- **Monitor `health_status` events, not only `RestartCount`**: Because `autoheal` issues explicit Docker API restarts, `RestartCount` stays `0` even during repeated recovery cycles. Alert on `docker events --filter event=health_status` or container uptime drops.
+
+## References
+
+- [Docker Docs — Dockerfile HEALTHCHECK reference](https://docs.docker.com/reference/dockerfile/#healthcheck)
+- [Docker Docs — Compose `healthcheck` specification](https://docs.docker.com/reference/compose-file/services/#healthcheck)
+- [Spring Boot Reference — Actuator Kubernetes Probes (Liveness and Readiness)](https://docs.spring.io/spring-boot/reference/actuator/endpoints.html#actuator.endpoints.kubernetes-probes)

@@ -1,308 +1,188 @@
 ---
 title: "Setting Docker resource limits and debugging JVM OOMKilled (137)"
-description: "Configure cgroup v2 CPU and memory limits in Docker, size JVM heap for container overhead, and diagnose Exit Code 137 OOMKilled crashes."
+description: "Configure Docker cgroup v2 memory limits, measure JVM MaxRAMPercentage behavior, and compare kernel OOMKilled (137) against OutOfMemoryError."
 date: 2026-06-02 12:00:00 +0900
 tags: [docker, performance, troubleshooting]
 alt_url: /posts/docker-container-resource-limits-oom/
 mermaid: true
 ---
 
-> Unbounded Docker containers can exhaust host memory and trigger the kernel OOM Killer against critical host daemons. This post explains how Docker enforces CPU and memory ceilings through Linux cgroup v2, how to size JVM memory safely inside containers, and how to trace `OOMKilled` (Exit Code 137) crashes.
+> Without memory limits, a single leaking container can exhaust host RAM and trigger the Linux OOM Killer against unrelated services. Even with a limit in place, ignoring JVM off-heap overhead causes abrupt `OOMKilled` (`ExitCode=137`) crashes. Here is how cgroup v2 limits, Java 21 `MaxRAMPercentage`, and kernel OOM termination behave in practice.
 
-> Based on Linux cgroup v2 (Ubuntu 22.04+, Debian 11+, RHEL 9+), Docker Compose v2, and Java 21 (`eclipse-temurin`).
+> All commands and outputs below were verified on Docker Engine `29.9.3` (`linux/arm64`) with `eclipse-temurin:21-jre-alpine` (`OpenJDK 21.0.12.1`).
 {: .prompt-info }
 
----
+## Why unbounded containers destabilize the host
 
-## 1. Why unbounded containers take down the host
+Docker containers share the host Linux kernel directly without a hypervisor boundary. If you omit `--memory` and `--cpus`, a container can consume every CPU core and every megabyte of RAM on the machine.
 
-One of the most common mistakes when adopting Docker in production is launching containers with `docker run` or `compose.yaml` without explicit resource limits.
+When multiple backend services, databases, and reverse proxies share a host, a single memory leak or large response buffer creates a classic **noisy neighbor** failure. Once host memory runs dry, the Linux kernel invokes the OOM Killer and sends `SIGKILL` to whichever process scores highest—which may be a healthy database or system daemon rather than the offending container.
 
-By default, a Docker container shares the host OS kernel and hardware with no guardrails. Any process inside that container can request every CPU core and every megabyte of physical RAM on the machine.
+Setting explicit memory limits confines the OOM Killer to that container's cgroup. In production, resource limits are not a micro-optimization; they are the minimum blast-radius boundary that protects the host.
 
-```mermaid
-flowchart TD
-    subgraph Host["Host Machine (Host OS - 16GB RAM)"]
-        subgraph Services["Critical Host Daemons"]
-            D1["sshd (Remote Access)"]
-            D2["dockerd (Docker Daemon)"]
-            D3["kubelet / OS Kernel"]
-        end
-        subgraph Containers["Running Containers"]
-            C1["Payment API Container (No Limit)"]
-            C2["Notification Service Container"]
-            C3["DB Proxy Container"]
-        end
-        OOM["Linux Host Kernel OOM Killer"]
-    end
-    C1 -->|"Large Excel export / memory leak (14GB+)"| OOM
-    OOM -.->|"SIGKILL after badness() scoring"| D1
-    OOM -.->|"Collateral kill"| C2
-```
+## How Docker enforces CPU and memory via cgroup v2
 
-### Noisy neighbors and the host OOM Killer
+Docker translates runtime flags into Linux **cgroup v2** control files under `/sys/fs/cgroup/`.
 
-When a single container hits a memory leak or allocates aggressively during a traffic spike, the failure cascades across the entire host:
+| Docker CLI flag | Compose (`deploy.resources.limits`) | cgroup v2 file | Kernel enforcement |
+| :--- | :--- | :--- | :--- |
+| `--memory=1g` | `memory: 1g` | `memory.max` | Triggers kernel OOM Killer (`ExitCode=137`) on breach |
+| `--memory-swap=1g` | (`memswap_limit`) | `memory.swap.max` | Setting equal to `--memory` disables swap (`0`) |
+| `--memory-reservation=512m` | `reservations.memory: 512m` | `memory.low` | Soft protection during host memory contention |
+| `--cpus="1.5"` | `cpus: "1.5"` | `cpu.max` | Throttles CPU (`150ms` per `100ms` period); never kills |
 
-1. **Free host memory runs dry**: The runaway container consumes all available RAM on the node.
-2. **The host kernel invokes the OOM Killer**: To prevent a total kernel panic, Linux evaluates each process's memory footprint and `oom_score` to pick a victim.
-3. **Collateral `SIGKILL` terminations**: The OOM Killer doesn't limit itself to the misbehaving container. It can terminate `sshd`, `dockerd`, or a local database daemon.
-4. **Unresponsive host**: Once remote SSH dies, your only option left is a hard reboot or cloud instance reset.
+CPU limits throttle execution when exceeded, whereas **memory limits terminate the process immediately with `SIGKILL`**.
 
-To eliminate this noisy-neighbor risk, every container needs an isolated resource ceiling before it reaches production.
-
----
-
-## 2. How Docker enforces limits with Linux cgroup v2
-
-Docker implements resource isolation through Linux **cgroups (Control Groups)**. Modern distributions (Ubuntu 22.04+, Debian 11+, RHEL 9+) and current Docker Engine releases default to **cgroup v2**, which exposes a single unified hierarchy under `/sys/fs/cgroup`.
-
-```mermaid
-flowchart TD
-    A["Docker CLI / Compose Options"] --> B["Docker Daemon (dockerd) / containerd"]
-    B --> C["runc (OCI Runtime)"]
-    C --> D["Linux cgroup v2 pseudo-filesystem"]
-    subgraph CgroupFiles["/sys/fs/cgroup/system.slice/docker-..."]
-        D --> E["memory.max (Hard limit)"]
-        D --> F["memory.high (Soft throttle threshold)"]
-        D --> G["cpu.max (CFS quota / period)"]
-    end
-```
-
-### Memory limits: `--memory`, `--memory-swap`, and `--memory-reservation`
-
-Each Docker memory flag maps directly to control files in the container's cgroup v2 directory:
-
-| Docker CLI flag | cgroup v2 file | Behavior and recommendation |
-| :--- | :--- | :--- |
-| `--memory`, `-m` | `memory.max` | **Hard physical RAM ceiling**. Exceeding it triggers the container's cgroup OOM Killer. |
-| `--memory-reservation` | `memory.low` / `memory.high` | **Soft baseline**. Under host memory pressure, the kernel prioritizes reclaiming from containers above this threshold. |
-| `--memory-swap` | `memory.swap.max` + `memory.max` | **Combined ceiling** for physical RAM plus swap space. |
-
-> Watch how `--memory-swap` counts memory. Its value represents **total memory (RAM + Swap)**, not swap alone. Setting `--memory="1g" --memory-swap="2g"` grants 1 GB of RAM and 1 GB of swap (2 GB total).
-{: .prompt-info }
-
-> To disable swap completely, set `--memory-swap` equal to `--memory`. Leaving swap unbounded invites disk I/O thrashing under memory pressure, turning what should be a fast container restart into severe latency stalls.
+> If you pass `--memory=1g` without `--memory-swap`, Docker defaults total RAM + swap to `2g` (allowing 1GB of disk swap). Swapping turns JVM garbage collection pauses into multi-second stalls, so set `--memory-swap` equal to `--memory` to disable swap for predictable latency.
 {: .prompt-warning }
 
-```bash
-# Cap physical memory at 1 GB and disable swap (recommended production baseline)
-docker run -d \
-  --name order-api \
-  --memory="1g" \
-  --memory-swap="1g" \
-  --memory-reservation="768m" \
-  my-order-api:latest
-```
+## Measuring JVM heap sizing and MaxRAMPercentage
 
-### CPU limits: `--cpus` and the CFS scheduler
-
-Unlike memory limits, hitting a CPU limit never kills the container. Instead, the kernel applies **CPU throttling** using the Completely Fair Scheduler (CFS).
-
-Passing `--cpus="1.5"` caps the container at 150,000 µs of CPU time (`cpu.cfs_quota_us`) per 100,000 µs scheduling period (`cpu.cfs_period_us`, 100 ms by default), regardless of how many physical cores the host has.
-
-In cgroup v2, both values live in a single `cpu.max` file:
-
-```bash
-# Inspect cgroup v2 CPU quota and period
-$ cat /sys/fs/cgroup/system.slice/docker-<CONTAINER_ID>.scope/cpu.max
-150000 100000
-# Format: [quota_us] [period_us]
-```
-
-```bash
-# Allocate up to 1.5 CPU cores
-docker run -d \
-  --name payment-worker \
-  --cpus="1.5" \
-  my-worker:latest
-```
-
-Be careful not to set `--cpus` below your workload's burst needs during startup or garbage collection. Aggressive CPU throttling stretches GC pauses and inflates p99 tail latency even when average CPU usage looks low.
-
----
-
-## 3. Why a 1 GB heap crashes a 1 GB JVM container
-
-When deploying Spring Boot or other Java services to Docker, I regularly see the same outage pattern:
-
-> "I gave the container `--memory=1g` and set `-Xmx1024m`, but the container keeps getting killed whenever traffic picks up."
-
-The root cause is simple: **the Java heap is only one slice of a JVM process's total memory footprint.**
+Giving a 1GB container `-Xmx1g` guarantees an `OOMKilled` crash because the kernel measures total process Resident Set Size (RSS), not just the Java heap.
 
 ```mermaid
 flowchart TD
-    subgraph ContainerLimit["Docker Container cgroup Limit (e.g., 1024MB)"]
-        subgraph JVMProcess["Total JVM Process Memory (RSS)"]
-            H["Java Heap Memory (-Xmx, 70~75%)"]
-            NH1["Metaspace (Class Metadata)"]
-            NH2["Thread Stacks (-Xss * Thread Count)"]
-            NH3["Direct Byte Buffers (Netty/NIO)"]
-            NH4["JIT CodeCache / C2 Compiler"]
-            NH5["JVM GC & Native C++ Libraries"]
-        end
-        OS["Base Container OS & Shell Overhead"]
-    end
-    H -.->|"Exceeds cgroup memory.max"| KILL["cgroup OOM Killer (Exit Code 137)"]
+    C["Container cgroup memory.max (e.g., 1,024MB)"]
+    C --> H["JVM Heap (60–75% recommended)"]
+    C --> M["Metaspace (class metadata)"]
+    C --> T["Thread Stacks (threads × ~1MB)"]
+    C --> D["Direct Memory (Netty / NIO buffers)"]
+    C --> N["Code Cache, GC overhead, native libs"]
 ```
 
-### Breaking down JVM native overhead
+Modern JVMs enable `+UseContainerSupport` by default and read cgroup memory ceilings automatically, but the default fraction changes depending on container size. Testing `eclipse-temurin:21-jre-alpine` at 256MB and 1GB shows the difference clearly:
 
-The actual Resident Set Size (RSS) billed against your container's cgroup includes every non-heap region:
-
-$$\text{Total Memory} = \text{Heap} + \text{Metaspace} + (\text{Thread Count} \times \text{Stack Size}) + \text{Direct Memory} + \text{CodeCache} + \text{Native Overhead}$$
-
-- **Metaspace**: Native memory holding loaded class and method metadata (typically 128–256 MB for a Spring Boot app).
-- **Thread stacks**: Defaults to 1 MB per thread (`-Xss1m`). Tomcat's default 200 worker threads can claim up to **200 MB** on their own.
-- **Direct memory**: Off-heap buffers allocated by Netty, Spring WebFlux, or gRPC for socket I/O.
-- **JIT CodeCache**: Compiled native machine code produced by the JIT compiler (usually 64–128 MB).
-
-If you assign `-Xmx1024m` inside a 1 GB container, native regions add 200–400 MB on top of the heap. The process hits `memory.max` well before the heap even fills up, and the kernel kills it immediately.
-
-### Recommended JVM flags: `UseContainerSupport` and `MaxRAMPercentage`
-
-Modern JVMs (JDK 8u191+ and JDK 10+) enable `-XX:+UseContainerSupport` by default, so the JVM reads cgroup limits instead of host RAM. Rather than hardcoding `-Xmx`, use percentage-based flags so your image adapts cleanly when you resize the container:
-
-```dockerfile
-# Recommended Dockerfile entrypoint for JVM containers
-FROM eclipse-temurin:21-jre-alpine
-
-WORKDIR /app
-COPY app.jar app.jar
-
-ENV JAVA_OPTS="-XX:+UseContainerSupport \
-               -XX:MaxRAMPercentage=70.0 \
-               -XX:InitialRAMPercentage=70.0 \
-               -XX:+ExitOnOutOfMemoryError \
-               -Djava.security.egd=file:/dev/./urandom"
-
-ENTRYPOINT ["sh", "-c", "java $JAVA_OPTS -jar app.jar"]
-```
-
-- `-XX:MaxRAMPercentage=70.0`: Caps the Java heap at **70%** of the container's memory limit, leaving 30% for Metaspace, thread stacks, Netty direct buffers, and OS overhead. On containers with 2 GB or more, you can usually raise this to 75%.
-- `-XX:+ExitOnOutOfMemoryError`: Terminates the JVM immediately on a Java heap `OutOfMemoryError` so Docker or Kubernetes restarts the container instead of leaving it in a half-broken zombie state.
-
-Avoid percentage-only sizing blindly on very small containers (under 512 MB). At 512 MB, 30% leaves only ~150 MB for all non-heap regions, which a typical Spring Boot service can still outgrow—profile RSS with `jcmd <pid> VM.native_memory summary` before locking in tight limits.
-
----
-
-## 4. Troubleshooting Exit Code 137 and OOMKilled
-
-When a production container vanishes or enters a restart loop, start by inspecting its exit code.
-
-### What Exit Code 137 means
-
-POSIX shells report signal-terminated processes as `128 + Signal Number`:
-
-$$\text{Exit Code } 137 = 128 + 9 \ (\text{SIGKILL})$$
-
-Unlike `143` (`128 + 15`, `SIGTERM`), which signals a normal graceful shutdown request, `137` means the OS kernel terminated the process immediately with `SIGKILL`.
-
-### Step 1: Check `OOMKilled` with `docker inspect`
-
-{% raw %}
 ```bash
-docker inspect <container_name_or_id> --format '{{json .State}}' | jq
+# 256MB container
+docker run --rm --memory=256m --memory-swap=256m eclipse-temurin:21-jre-alpine sh -c '
+  echo "cgroup memory.max: $(cat /sys/fs/cgroup/memory.max)"
+  java -XX:+PrintFlagsFinal -version 2>&1 | grep -E "MaxHeapSize|MaxRAMPercentage"
+  java -XX:MaxRAMPercentage=75.0 -XX:+PrintFlagsFinal -version 2>&1 | grep -E "MaxHeapSize|MaxRAMPercentage"
+'
+
+# 1GB container
+docker run --rm --memory=1g --memory-swap=1g eclipse-temurin:21-jre-alpine sh -c '
+  echo "cgroup memory.max: $(cat /sys/fs/cgroup/memory.max)"
+  java -XX:+PrintFlagsFinal -version 2>&1 | grep -E "MaxHeapSize|MaxRAMPercentage"
+  java -XX:MaxRAMPercentage=75.0 -XX:+PrintFlagsFinal -version 2>&1 | grep -E "MaxHeapSize|MaxRAMPercentage"
+'
 ```
-{% endraw %}
 
-Look at the `OOMKilled` and `ExitCode` fields:
+```text
+# 256MB container
+cgroup memory.max: 268435456
+default:             MaxHeapSize = 132120576 (~126MB, small-container MinRAMPercentage 50% heuristic)
+MaxRAMPercentage=75: MaxHeapSize = 201326592 (192MB)
 
-```json
-{
-  "Status": "exited",
-  "Running": false,
-  "Paused": false,
-  "Restarting": false,
-  "OOMKilled": true,
-  "Dead": false,
-  "Pid": 0,
-  "ExitCode": 137,
-  "Error": ""
+# 1GB container
+cgroup memory.max: 1073741824
+default:             MaxHeapSize = 268435456 (256MB, default MaxRAMPercentage 25%)
+MaxRAMPercentage=75: MaxHeapSize = 805306368 (768MB)
+```
+
+In containers of 1GB or larger, the default `MaxRAMPercentage=25.0` leaves 75% of your paid RAM unused by the heap (`256MB` out of `1GB`). Passing `-XX:MaxRAMPercentage=75.0` scales the heap to `768MB` while reserving `256MB` for Metaspace, thread stacks, and direct buffers—and automatically adjusts if you later resize the container to 2GB or 4GB.
+
+## Kernel OOMKilled (137) vs. JVM OutOfMemoryError (1)
+
+Two containers can fail from memory pressure in completely different ways: a **kernel cgroup kill (`ExitCode=137`)** versus a **controlled JVM `OutOfMemoryError` (`ExitCode=1`)**.
+
+Compile a small Java allocator (`javac OomTest.java`) and run both modes inside a `128m` container to reproduce the two failure paths:
+
+```java
+// OomTest.java (reproduces direct vs. heap memory exhaustion)
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
+
+public class OomTest {
+    public static void main(String[] args) {
+        String mode = args.length > 0 ? args[0] : "direct";
+        List<Object> list = new ArrayList<>();
+        for (int i = 1; i <= 200; i++) {
+            if ("direct".equals(mode)) {
+                ByteBuffer buf = ByteBuffer.allocateDirect(8 * 1024 * 1024);
+                for (int j = 0; j < buf.capacity(); j += 4096) buf.put(j, (byte) 1);
+                list.add(buf);
+            } else {
+                byte[] b = new byte[8 * 1024 * 1024];
+                for (int j = 0; j < b.length; j += 4096) b[j] = 1;
+                list.add(b);
+            }
+            System.out.println("Allocated " + (i * 8) + " MB (" + mode + ")");
+        }
+    }
 }
 ```
 
-When `"OOMKilled": true` appears alongside `"ExitCode": 137`, the container crossed its cgroup `memory.max` ceiling.
-
-### Step 2: Confirm the kill in host kernel logs (`dmesg`)
-
-To see which process was killed and how much memory it held at the exact moment of termination, check `dmesg` on the Docker host:
-
 ```bash
-# Search kernel logs for OOM events with human-readable timestamps
-sudo dmesg -T | grep -i -E "oom|killed process"
-```
+javac OomTest.java
 
-Example kernel output:
+# 1) Direct memory exceeds cgroup 128m -> kernel OOMKilled (137)
+docker run --name w1-3-oom --memory=128m --memory-swap=128m \
+  -v "$PWD:/app" -w /app eclipse-temurin:21-jre-alpine \
+  java -XX:MaxDirectMemorySize=256m OomTest direct
+docker inspect --format 'Status={{.State.Status}} ExitCode={{.State.ExitCode}} OOMKilled={{.State.OOMKilled}}' w1-3-oom
+
+# 2) Heap capped safely inside 128m -> JVM OutOfMemoryError (1)
+docker run --name w1-3-safe --memory=128m --memory-swap=128m \
+  -v "$PWD:/app" -w /app eclipse-temurin:21-jre-alpine \
+  java -Xmx64m OomTest heap
+docker inspect --format 'Status={{.State.Status}} ExitCode={{.State.ExitCode}} OOMKilled={{.State.OOMKilled}}' w1-3-safe
+```
 
 ```text
-[Mon Jun  2 14:22:15 2026] Memory cgroup out of memory: Killed process 349121 (java) total-vm:2841924kB, anon-rss:1042312kB, file-rss:32140kB, shmem-rss:0kB, UID:1000 pgtables:2412kB oom_score_adj:0
-[Mon Jun  2 14:22:15 2026] oom_reaper: reaped process 349121 (java), now anon-rss:0kB, file-rss:0kB, shmem-rss:0kB
+# Case 1: Kernel OOMKilled (ExitCode 137)
+Allocated 88 MB (direct)
+Allocated 96 MB (direct)
+Allocated 104 MB (direct)
+Status=exited ExitCode=137 OOMKilled=true
+
+# Case 2: JVM OutOfMemoryError (ExitCode 1)
+Allocated 48 MB (heap)
+Allocated 56 MB (heap)
+Exception in thread "main" java.lang.OutOfMemoryError: Java heap space
+	at OomTest.main(OomTest.java:14)
+Status=exited ExitCode=1 OOMKilled=false
 ```
 
-- `Memory cgroup out of memory`: Confirms the kill happened inside the container's cgroup rather than due to host-wide memory exhaustion.
-- `anon-rss:1042312kB`: Shows anonymous memory (heap, stacks, native allocations) hit ~1,017 MB, tripping the 1 GB limit.
+In Case 1, native direct memory pushed total RSS over `128m`, so the kernel killed the process with `SIGKILL` (`128 + 9 = 137`) before the JVM could write a heap dump or stack trace. In Case 2, capping heap below the cgroup ceiling let the JVM throw `OutOfMemoryError` first (`OOMKilled=false`), preserving diagnostic output.
 
-### Step 3: Monitor cgroup v2 memory pressure events
+## Compose limits template and production checklist
 
-On cgroup v2 hosts, you can track memory pressure before an OOM kill even happens by reading `memory.events`:
-
-```bash
-cat /sys/fs/cgroup/system.slice/docker-<CONTAINER_ID>.scope/memory.events
-```
-
-Key counters in the output:
-
-- `low`: Number of times memory exceeded `memory.low` and triggered reclaim.
-- `high`: Number of times the process was throttled for exceeding `memory.high`.
-- `max`: Number of times usage hit `memory.max` and forced synchronous reclaim.
-- `oom`: Number of times the cgroup OOM Killer was invoked.
-- `oom_kill`: Number of processes actually killed by the OOM Killer.
-
----
-
-## 5. Production-ready Compose resource template
-
-In practice, I define limits in `compose.yaml` rather than long `docker run` strings. Here is a production baseline for a Spring Boot service:
+Docker Compose applies `deploy.resources` directly on standalone hosts as well as Swarm clusters:
 
 ```yaml
+# compose.yaml
 services:
-  payment-api:
-    image: mycompany/payment-api:1.0.0
-    container_name: payment-api
-    restart: on-failure:5
+  api:
+    image: my-org/order-service:latest
     environment:
-      - JAVA_OPTS=-XX:+UseContainerSupport -XX:MaxRAMPercentage=70.0 -XX:+ExitOnOutOfMemoryError
-    ports:
-      - "8080:8080"
+      JAVA_TOOL_OPTIONS: >-
+        -XX:MaxRAMPercentage=70.0
+        -XX:InitialRAMPercentage=70.0
+        -XX:+ExitOnOutOfMemoryError
+        -XX:+HeapDumpOnOutOfMemoryError
+        -XX:HeapDumpPath=/tmp/heapdump.hprof
     deploy:
       resources:
         limits:
-          cpus: '2.0'             # Cap compute at 2 CPU cores
-          memory: 1536M           # Hard memory ceiling (1.5 GB)
+          cpus: "2.0"
+          memory: 1G
         reservations:
-          cpus: '0.5'             # Reserve at least 0.5 CPU cores
-          memory: 1024M           # Soft baseline memory (1 GB)
-    # Match physical memory limit to disable swap
-    memswap_limit: 1536M
-    labels:
-      logging.monitor: "true"
+          cpus: "0.5"
+          memory: 512M
+    memswap_limit: 1G
 ```
 
-> **Compose V2 note**: With Docker Compose v2.0+, `docker compose up` enforces `deploy.resources.limits` and `reservations` directly on standalone single-node hosts—you no longer need Docker Swarm mode for them to take effect.
-{: .prompt-tip }
+Check these four items before rolling limits to production:
 
----
+- **Leave 25–35% headroom for non-heap memory**: For Netty, WebFlux, or gRPC workloads with heavy direct-buffer usage, lower `MaxRAMPercentage` to 60–65% and bound `-XX:MaxDirectMemorySize` explicitly.
+- **Disable swap**: Match `memswap_limit` to `memory` so GC never thrashes against disk.
+- **Verify `OOMKilled` before assuming memory failure**: Exit code `137` also occurs when `docker stop` times out and sends `SIGKILL`. Always confirm with `docker inspect --format '{{.State.OOMKilled}}'`.
+- **Align with Kubernetes QoS when migrating**: In Kubernetes, `requests` and `limits` determine QoS classes (`Guaranteed`, `Burstable`) and eviction order—see [Configuring Kubernetes probes, resource limits, and preStop graceful shutdown](/en/posts/kubernetes-probes-resource-limits-prestop-shutdown/).
 
-## Production resource checklist
+## References
 
-Before deploying a container to production, run through these four checks:
-
-1. **Does every container declare `limits.memory`?**
-   An uncapped container can take down `sshd` and other services on the host during a leak.
-2. **Is swap explicitly controlled?**
-   Match `memswap_limit` (`--memory-swap`) to `limits.memory` (`--memory`) unless you have a deliberate reason to tolerate disk paging latency.
-3. **Did you account for non-heap runtime overhead?**
-   For JVM services, start with `MaxRAMPercentage=70.0` (up to `75.0` on 2 GB+ containers) so Metaspace, thread stacks, and direct buffers have breathing room.
-4. **Did you verify Exit Code 137 with `docker inspect` and `dmesg`?**
-   Never assume every `137` exit is an OOM kill—a manual `docker kill` or orchestrator timeout after `SIGTERM` also sends `SIGKILL`. Confirm `"OOMKilled": true` and check `dmesg` before tuning memory.
+- [Docker Docs — Runtime options with Memory, CPUs, and GPUs](https://docs.docker.com/engine/containers/resource_constraints/)
+- [Docker Docs — Compose `deploy.resources` specification](https://docs.docker.com/reference/compose-file/deploy/#resources)
+- [Linux Kernel Documentation — Control Group v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)

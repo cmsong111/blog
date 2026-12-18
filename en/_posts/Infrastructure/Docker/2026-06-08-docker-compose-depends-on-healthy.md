@@ -1,337 +1,222 @@
 ---
 title: "Controlling Docker Compose startup order with healthchecks"
-description: "Fix Spring Boot Connection refused errors on startup using Docker Compose healthchecks, service_healthy conditions, and one-shot Flyway migrations."
+description: "Reproduce Connection refused startup failures under default depends_on, then chain PostgreSQL healthchecks and one-shot Flyway migrations in Docker Compose."
 date: 2026-06-08 12:00:00 +0900
 tags: [docker-compose, healthcheck, postgresql, spring-boot]
 alt_url: /posts/docker-compose-depends-on-healthy/
 mermaid: true
 ---
 
-> Adding `depends_on` in Docker Compose does not stop Spring Boot from crashing with `Connection refused` while PostgreSQL is still initializing. This post explains the gap between container startup and service readiness, and shows how to chain PostgreSQL, Redis, one-shot Flyway migrations, and Spring Boot using native Compose v2 healthchecks.
+> Listing a database under `depends_on` in Docker Compose does not stop your application from failing with `Connection refused` while PostgreSQL is still initializing. Combining `condition: service_healthy` with `condition: service_completed_successfully` enforces a strict `PostgreSQL ready → Flyway migrate → app start` chain.
 
-> Tested with Docker Engine 27, Docker Compose v2, PostgreSQL 17, Redis 7, Flyway 10, and Spring Boot 3.4.
+> All commands and logs below were verified on Docker Engine `29.9.3`, Docker Compose `v5.7.1`, `postgres:17-alpine` (PostgreSQL `17.12`), and `flyway/flyway:11-alpine`.
 {: .prompt-info }
 
----
+## Why default depends_on fails with Connection refused
 
-## Why Spring Boot crashes even with `depends_on`
+When grouping a backend service and a database in one `compose.yaml`, the short-form `depends_on` list only waits for Docker to **start** the dependency container. It does not check whether the database inside that container is actually accepting TCP connections.
 
-Almost everyone who containerizes a Spring Boot app for local integration tests or CI hits this failure at least once. You declare the dependency explicitly in `compose.yaml`:
+On a fresh volume, the official PostgreSQL image runs `initdb`, boots a temporary local server to initialize the database and roles, shuts it down, and then starts the main listening process. If your application starts during those first few seconds, its initial connection fails immediately.
+
+In [Handling service healthchecks and restarts in Docker Compose](/en/posts/docker-compose-healthcheck-restart/), I tested `service_healthy` with Nginx. Here, I reproduce the PostgreSQL startup race directly and extend the chain to include one-shot Flyway schema migrations.
 
 ```yaml
+# compose-bad.yaml (reproducing default depends_on race)
 services:
   postgres:
     image: postgres:17-alpine
-    # ... omitted ...
+    environment:
+      POSTGRES_DB: appdb
+      POSTGRES_USER: appuser
+      POSTGRES_PASSWORD: secret
 
   app:
-    build: .
+    image: postgres:17-alpine
     depends_on:
       - postgres
+    environment:
+      PGPASSWORD: secret
+    command: ["psql", "-h", "postgres", "-U", "appuser", "-d", "appdb", "-c", "SELECT 1;"]
 ```
 
-You run `docker compose up -d`, and a few seconds later `app` exits with status `1`. Checking `docker compose logs app` shows the familiar HikariCP stack trace:
+Running this stack launches `app-1` right after `postgres-1` starts, causing an immediate failure against `postgres:5432`:
+
+```bash
+docker compose -f compose-bad.yaml up --abort-on-container-exit --exit-code-from app
+```
 
 ```text
-org.postgresql.util.PSQLException: Connection to postgres:5432 refused.
-Check that the hostname and port are correct and that the postmaster is accepting TCP/IP connections.
-	at org.postgresql.core.v3.ConnectionFactoryImpl.openConnectionImpl(ConnectionFactoryImpl.java:342)
-	at com.zaxxer.hikari.pool.HikariPool.checkException(HikariPool.java:448)
-	at com.zaxxer.hikari.pool.HikariPool.createPoolEntry(HikariPool.java:464)
-...
-Caused by: java.net.ConnectException: Connection refused
+Container w1-2-bad-app-1 Starting
+app-1       | psql: error: connection to server at "postgres" (172.26.0.2), port 5432 failed: Connection refused
+app-1       | 	Is the server running on that host and accepting TCP/IP connections?
+app-1 exited with code 2
 ```
 
-The reason is straightforward: **Docker's idea of "started" is not the same as your database being "ready."**
+A Spring Boot container hits the same failure window when HikariCP attempts to open its initial pool against `postgres:5432` and aborts context startup.
+
+## Container started vs. service healthy
+
+The long-form `depends_on` syntax bridges that gap by letting Compose wait for explicit health or completion states before starting downstream containers.
 
 ```mermaid
 sequenceDiagram
     autonumber
-    actor Dev as Dev / CI
     participant Compose as Docker Compose
     participant DB as PostgreSQL
-    participant App as Spring Boot
-    Dev->>Compose: docker compose up
-    Compose->>DB: Start container (Created -> Running)
-    Note over Compose: Default depends_on satisfied immediately
-    Compose->>App: Start Spring Boot container
-    Note over DB: Running initdb and WAL recovery (port closed)
-    App->>DB: HikariCP connects to TCP 5432
-    DB-->>App: Connection refused (TCP RST)
-    Note over App: Startup fails (Exit 1)
-    Note over DB: Ready to accept connections (too late)
+    participant Flyway as Flyway (One-shot)
+    participant App as Application
+
+    Compose->>DB: Start container (initdb running)
+    loop Poll pg_isready every interval
+        Compose->>DB: pg_isready -U appuser -d appdb
+        DB-->>Compose: Non-zero (starting)
+    end
+    DB-->>Compose: Exit 0 (healthy)
+    Compose->>Flyway: service_healthy met → run migrate
+    Flyway->>DB: Apply V1__init.sql
+    Flyway-->>Compose: Exit 0
+    Compose->>App: service_completed_successfully met → start app
+    App->>DB: Query initialized schema
 ```
 
----
+Compose supports three dependency conditions:
 
-## Container started vs. service ready
+| Condition | What Compose waits for | Typical use case |
+| :--- | :--- | :--- |
+| `service_started` (default) | Target container process has started | Loosely coupled helper services |
+| `service_healthy` | Target `healthcheck` reports `healthy` | Long-running stores (PostgreSQL, Redis, Kafka) |
+| `service_completed_successfully` | Target container exits with status `0` | One-shot jobs (Flyway, Liquibase, seed scripts) |
 
-When you write `depends_on: [postgres]` without a `condition`, Compose defaults to `condition: service_started`. The moment the Docker daemon forks the container's PID 1 and transitions the container state from `Created` to `Running`, Compose treats the dependency as met and launches `app`.
+## Defining reliable PostgreSQL and Redis healthchecks
 
-A database container still has real work to do after PID 1 starts:
+Before referencing `service_healthy`, the dependency itself needs an accurate `healthcheck` block.
 
-1. Validate environment variables and data directory permissions.
-2. Run `initdb` on an empty volume or replay WAL (Write-Ahead Log) segments on an existing one.
-3. Spawn background writer, autovacuum, and checkpointer processes.
-4. Bind the TCP socket on port `5432` and log `database system is ready to accept connections`.
-
-That sequence takes 1–2 seconds on a warm volume and 5–10+ seconds on a fresh initialization. Meanwhile, Spring Boot initializes `DataSource` and HikariCP immediately, hits a closed socket, receives a kernel TCP `RST`, and terminates.
-
-> **Avoid legacy wait-script hacks**: In the Compose v1 era, teams commonly baked `wait-for-it.sh`, `dockerize`, or `nc -z` loops into their application `ENTRYPOINT`. That bloats your app image with extra networking tools, breaks on minimal/distroless images, and mixes infrastructure orchestration into application packaging.
-{: .prompt-warning }
-
-Compose v2 solves this natively with `healthcheck` and `depends_on.<service>.condition`, requiring zero changes to your application Dockerfile.
-
----
-
-## Writing healthchecks for PostgreSQL and Redis
-
-A `healthcheck` block tells Docker how to probe whether a container is genuinely ready to serve traffic rather than merely alive.
-
-### PostgreSQL with `pg_isready`
-
-The official PostgreSQL image bundles `pg_isready`, a lightweight utility that verifies the server is accepting connections without running heavy queries:
+- **PostgreSQL**: Use `pg_isready -U <user> -d <db>`. Passing the target database name prevents false positives before database creation completes.
+- **Redis**: Use `redis-cli ping` (or pass `REDISCLI_AUTH` via environment variable instead of `-a` flags when authentication is enabled).
 
 ```yaml
+# PostgreSQL and Redis healthcheck definitions
 services:
   postgres:
     image: postgres:17-alpine
-    container_name: app-postgres
     environment:
-      POSTGRES_DB: myapp
-      POSTGRES_USER: myuser
-      POSTGRES_PASSWORD: mysecretpassword
-    ports:
-      - "5432:5432"
-    volumes:
-      - pgdata:/var/lib/postgresql/data
+      POSTGRES_DB: appdb
+      POSTGRES_USER: appuser
+      POSTGRES_PASSWORD: secret
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U myuser -d myapp"]
-      interval: 3s
+      test: ["CMD-SHELL", "pg_isready -U appuser -d appdb"]
+      interval: 2s
       timeout: 3s
-      retries: 5
-      start_period: 5s
-```
-
-How each parameter behaves:
-
-- **`test`**: Command executed inside the container. Exit code `0` means healthy; non-zero means unhealthy.
-- **`interval`**: How often Docker runs the probe. The default is `30s`, which wastes time locally—`3s` to `5s` gives fast feedback.
-- **`timeout`**: Max time a single probe may run before counting as a failure.
-- **`retries`**: Consecutive failures required to mark the container `unhealthy`.
-- **`start_period`**: Grace period during initial boot. Probes that fail during `start_period` don't increment the failure counter, while a passing probe immediately marks the container `healthy`.
-
-> **`CMD` vs. `CMD-SHELL`**: Use `["CMD", "redis-cli", "ping"]` when you want to execute a binary directly without a shell. Use `["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]` whenever you need shell variable expansion, pipes (`|`), or `&&` chaining. Remember to escape container-side environment variables with `$$` so Compose doesn't interpolate them from the host.
-{: .prompt-info }
-
-### Redis with `redis-cli ping`
-
-Redis images ship with `redis-cli`, making the readiness probe a one-liner:
-
-```yaml
-services:
-  redis:
-    image: redis:7-alpine
-    container_name: app-redis
-    ports:
-      - "6379:6379"
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 3s
-      timeout: 2s
-      retries: 3
-      start_period: 2s
-```
-
-When Redis is ready, `redis-cli ping` returns `PONG` with exit code `0`. If you configure `--requirepass`, switch to `["CMD-SHELL", "redis-cli -a $$REDIS_PASSWORD ping | grep PONG"]` as shown in my [local Spring Boot Compose setup](/en/posts/docker-compose-spring-postgres-redis/).
-
----
-
-## Gating startup with `condition: service_healthy`
-
-Once both dependencies expose healthchecks, switch `depends_on` on the Spring Boot service to the long syntax with `condition: service_healthy`:
-
-```yaml
-services:
-  app:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: spring-app
-    ports:
-      - "8080:8080"
-    environment:
-      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/myapp
-      SPRING_DATASOURCE_USERNAME: myuser
-      SPRING_DATASOURCE_PASSWORD: mysecretpassword
-      SPRING_DATA_REDIS_HOST: redis
-      SPRING_DATA_REDIS_PORT: 6379
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-```
-
-```mermaid
-flowchart TD
-    subgraph Infra["Infrastructure Services"]
-        P["postgres (starting)"] -->|"pg_isready = 0"| PH["postgres (healthy)"]
-        R["redis (starting)"] -->|"redis-cli ping = 0"| RH["redis (healthy)"]
-    end
-    subgraph Gate["Compose Dependency Gate"]
-        PH --> Check{"All service_healthy met?"}
-        RH --> Check
-    end
-    subgraph AppBoot["Application Startup"]
-        Check -->|"Yes"| App["Start spring-app"]
-        App --> Hikari["HikariCP pool ready"]
-        App --> Lettuce["Redis client ready"]
-    end
-```
-
-Running `docker compose up` now holds `spring-app` until both probes pass:
-
-```text
-[+] Running 3/3
- ✔ Container app-postgres  Healthy                                        4.2s
- ✔ Container app-redis     Healthy                                        1.8s
- ✔ Container spring-app    Created                                        0.0s
-Attaching to spring-app
-```
-
-Because `spring-app` only starts after both containers report `Healthy`, HikariCP connects cleanly on the first attempt.
-
----
-
-## Chaining one-shot Flyway migrations
-
-In real services, the database being online isn't enough—schema migrations often need to finish before any application instance boots.
-
-Running Flyway inside Spring Boot works for a single local instance, but it introduces two headaches as your setup grows:
-
-- Multiple app replicas starting at once race to acquire the `flyway_schema_history` lock.
-- A broken migration leaves the Spring Boot container crashing in a restart loop, obscuring the actual SQL error behind framework logs.
-
-Instead, you can run the official `flyway/flyway` image as a one-shot job (`restart: "no"`) and gate `spring-app` on `condition: service_completed_successfully`, which waits for exit code `0`.
-
-```mermaid
-flowchart TD
-    DB["1. postgres<br/>(service_healthy)"] -->|"Accepting connections"| M["2. flyway<br/>(One-shot DDL migration)"]
-    M -->|"Exit code 0<br/>(service_completed_successfully)"| A["3. spring-app<br/>(Application boot)"]
-```
-
-### Full `compose.yaml` with Flyway chaining
-
-```yaml
-services:
-  postgres:
-    image: postgres:17-alpine
-    container_name: app-postgres
-    restart: unless-stopped
-    environment:
-      POSTGRES_DB: myapp
-      POSTGRES_USER: myuser
-      POSTGRES_PASSWORD: mysecretpassword
-    ports:
-      - "5432:5432"
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U myuser -d myapp"]
-      interval: 3s
-      timeout: 3s
-      retries: 5
+      retries: 10
       start_period: 5s
 
   redis:
     image: redis:7-alpine
-    container_name: app-redis
-    restart: unless-stopped
-    ports:
-      - "6379:6379"
-    volumes:
-      - redis_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
-      interval: 3s
-      timeout: 2s
-      retries: 3
-      start_period: 2s
+      interval: 2s
+      timeout: 3s
+      retries: 5
+```
+
+Use `CMD-SHELL` when you need shell variable expansion (such as `$$POSTGRES_USER`), and `CMD` array form when all arguments are static.
+
+## Verifying a three-stage PostgreSQL, Flyway, and app chain
+
+Even after PostgreSQL accepts connections, an application starting before schema migrations finish will fail with `relation does not exist`. Separating Flyway into a one-shot service and gating the app on both `postgres(service_healthy)` and `flyway(service_completed_successfully)` solves this cleanly.
+
+```sql
+-- sql/V1__init.sql
+CREATE TABLE IF NOT EXISTS orders (
+    id SERIAL PRIMARY KEY,
+    item_name VARCHAR(100) NOT NULL
+);
+INSERT INTO orders (item_name) VALUES ('sample-order');
+```
+
+```yaml
+# compose-good.yaml
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: appdb
+      POSTGRES_USER: appuser
+      POSTGRES_PASSWORD: secret
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U appuser -d appdb"]
+      interval: 2s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
 
   flyway:
-    image: flyway/flyway:10-alpine
-    container_name: app-flyway-migration
-    restart: "no" # One-shot migration job; do not restart on exit
-    command: -connectRetries=10 migrate
-    volumes:
-      - ./src/main/resources/db/migration:/flyway/sql:ro
-    environment:
-      FLYWAY_URL: jdbc:postgresql://postgres:5432/myapp
-      FLYWAY_USER: myuser
-      FLYWAY_PASSWORD: mysecretpassword
+    image: flyway/flyway:11-alpine
     depends_on:
       postgres:
         condition: service_healthy
+    command:
+      - -url=jdbc:postgresql://postgres:5432/appdb
+      - -user=appuser
+      - -password=secret
+      - -connectRetries=5
+      - migrate
+    volumes:
+      - ./sql:/flyway/sql:ro
 
   app:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: spring-app
-    restart: unless-stopped
-    ports:
-      - "8080:8080"
-    environment:
-      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/myapp
-      SPRING_DATASOURCE_USERNAME: myuser
-      SPRING_DATASOURCE_PASSWORD: mysecretpassword
-      SPRING_DATA_REDIS_HOST: redis
-      SPRING_DATA_REDIS_PORT: 6379
-      # Disable in-app Flyway because the dedicated container handles migrations
-      SPRING_FLYWAY_ENABLED: "false"
+    image: postgres:17-alpine
     depends_on:
       postgres:
-        condition: service_healthy
-      redis:
         condition: service_healthy
       flyway:
         condition: service_completed_successfully
-
-volumes:
-  postgres_data:
-  redis_data:
+    environment:
+      PGPASSWORD: secret
+    command: ["psql", "-h", "postgres", "-U", "appuser", "-d", "appdb", "-c", "SELECT id, item_name FROM orders;"]
 ```
 
-When you run `docker compose up`, the startup sequence executes deterministically:
+Starting the stack with `docker compose up -d` produced the exact expected sequence:
 
-1. `postgres` and `redis` start in parallel.
-2. Both pass their healthchecks within 2–4 seconds and transition to `Healthy`.
-3. `flyway` starts, applies pending SQL migrations, and exits with code `0`.
-4. Compose sees `flyway` exit cleanly and starts `spring-app`, which connects to an up-to-date schema with zero connection errors.
+```bash
+docker compose -f compose-good.yaml up -d
+docker compose -f compose-good.yaml logs flyway
+docker compose -f compose-good.yaml logs app
+docker compose -f compose-good.yaml ps -a --format 'table {{.Service}}\t{{.State}}\t{{.Status}}'
+```
 
----
+```text
+✔ Container w1-2-good-postgres-1 Healthy   5.2s
+✔ Container w1-2-good-flyway-1   Exited    6.2s
+✔ Container w1-2-good-app-1      Started   6.2s
 
-## Caveats, trade-offs, and checklist
+flyway-1 | Database: jdbc:postgresql://postgres:5432/appdb (PostgreSQL 17.12)
+flyway-1 | Migrating schema "public" to version "1 - init"
+flyway-1 | Successfully applied 1 migration to schema "public", now at version v1 (execution time 00:00.004s)
 
-### Comparing `depends_on` conditions
+app-1    |  id |  item_name
+app-1    | ----+--------------
+app-1    |   1 | sample-order
+app-1    | (1 row)
 
-| Condition | Waits for | Best used for |
-| :--- | :--- | :--- |
-| `service_started` (default) | Container PID 1 running | Lightweight sidecars with no readiness requirement |
-| `service_healthy` | `healthcheck` passing (exit `0`) | Databases, caches, message brokers, APIs |
-| `service_completed_successfully` | Container exiting with code `0` | Flyway/Liquibase migrations, one-shot seed jobs |
+SERVICE    STATE     STATUS
+app        exited    Exited (0) 2 seconds ago
+flyway     exited    Exited (0) 2 seconds ago
+postgres   running   Up 8 seconds (healthy)
+```
 
-### When not to rely solely on `depends_on`
+PostgreSQL became healthy at `5.2s`, Flyway applied `V1__init.sql` and exited `0` at `6.2s`, and `app` started immediately afterward and queried the `sample-order` row without errors.
 
-`depends_on` only governs **initial container startup order**. It does not protect your application if PostgreSQL restarts mid-flight or experiences a brief network blip after `spring-app` is already running. In production (and Kubernetes, where pods start concurrently anyway), your application still needs connection pool retries, reasonable timeouts, and [Spring Boot Actuator health probes](/en/posts/docker-healthcheck-actuator-self-healing/).
+## Operational pitfalls to watch out for
 
-> **Watch out for CI hangs and missing `start_period`**: If a large database volume needs 15 seconds to replay WAL on boot and you omit `start_period`, Docker can mark the container `unhealthy` prematurely and abort `docker compose up`. Conversely, cap `retries × (interval + timeout)` to roughly 30–60 seconds so broken CI runs fail fast instead of burning runner minutes.
-{: .prompt-warning }
+Testing this chain locally surfaced three practical traps worth guarding against:
 
-### Startup orchestration checklist
+- **One-shot containers clash with `--exit-code-from`**: Running `docker compose up --exit-code-from app` in CI implicitly turns on `--abort-on-container-exit`. As soon as the one-shot `flyway` container finishes with exit code `0`, Compose tears down the entire stack—including `postgres`—causing `app` to fail with `could not translate host name "postgres"`. In CI, start the stack with `docker compose up -d` and then run your test job via `docker compose run --rm`, or wait on the target container explicitly.
+- **Temporary `initdb` server false positives**: During first-time initialization, the PostgreSQL image briefly starts a temporary server on a Unix socket. Passing `-h 127.0.0.1` alongside `-U` and `-d` to `pg_isready` ensures the check verifies TCP readiness rather than the temporary bootstrap socket.
+- **Startup ordering is not runtime resilience**: Compose only evaluates `depends_on` during startup. If PostgreSQL restarts later, Compose will not re-run your dependency graph, so applications still need sensible connection-pool retry and timeout settings.
 
-- [ ] Replace shorthand `depends_on: [postgres]` with `condition: service_healthy` for every stateful dependency.
-- [ ] Set `start_period` on database healthchecks so cold initialization doesn't trip `retries`.
-- [ ] Use `restart: "no"` and `condition: service_completed_successfully` for one-shot Flyway/Liquibase containers, and set `SPRING_FLYWAY_ENABLED: "false"` on the app container.
-- [ ] Keep `compose.yaml` as the filename (Compose Specification standard) and run `docker compose up -d --wait` in CI scripts so the CLI blocks until all healthchecks pass.
+## References
+
+- [Docker Docs — Compose `depends_on` reference](https://docs.docker.com/reference/compose-file/services/#depends_on)
+- [Docker Docs — Control startup and shutdown order in Compose](https://docs.docker.com/compose/how-tos/startup-order/)
+- [PostgreSQL Documentation — `pg_isready`](https://www.postgresql.org/docs/current/app-pg-isready.html)
