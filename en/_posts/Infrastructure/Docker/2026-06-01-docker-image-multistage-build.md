@@ -1,370 +1,151 @@
 ---
 title: "Optimizing Spring Boot Docker images with multi-stage builds"
-description: "Shrink Spring Boot Docker images from 748 MB to 142 MB using multi-stage builds, Layered JAR caching, and a non-root Alpine JRE runtime."
+description: "Compare single-stage JDK vs. multi-stage JRE image sizes locally and preserve Docker layer caching with Spring Boot Layered JAR (jarmode=tools)."
 date: 2026-06-01 12:00:00 +0900
 tags: [docker, spring-boot, performance]
 alt_url: /posts/docker-image-multistage-build/
 mermaid: true
-chart: true
 ---
 
-> Changing a single line of business logic shouldn't force your CI pipeline to rebuild and push a 700 MB container image. This post walks through combining Docker multi-stage builds with Spring Boot Layered JARs to cut image size by over 80%, speed up incremental pushes to under a second, and remove unnecessary attack surface from the runtime.
+> Building and running a Java service inside a single JDK stage ships the compiler, build cache, and source tree into production. Separating the builder from a minimal JRE runtime and extracting Spring Boot layers with `jarmode=tools` cuts image size in half while keeping layer caches warm across code edits.
 
-> Tested with Spring Boot 3.x, Java 21 (`eclipse-temurin`), Gradle, and Trivy.
+> Image sizes below were measured on Docker Engine `29.9.3` (`linux/arm64`, containerd image store enabled) using `eclipse-temurin:21-jdk` and `eclipse-temurin:21-jre-alpine`. The `jarmode=tools` extraction syntax applies to Spring Boot 3.3+ and 4.x.
 {: .prompt-info }
 
----
+## Why single-stage JDK images bloat quickly
 
-## 1. The problem with a 748 MB single-stage build
+A single-stage Dockerfile that copies the repository and runs Gradle inside `eclipse-temurin:21-jdk` works locally, but it drags three expensive liabilities into every deployment:
 
-When containerizing a new Spring Boot 3.x (Java 21) service, it's tempting to start with a single-stage `Dockerfile`:
+1. **Full JDK overhead**: Production containers only need a JRE, yet `javac`, headers, and diagnostic tools stay baked into the final image.
+2. **Leaked build artifacts and sources**: `COPY . .` and Gradle caches remain trapped in lower layers even if deleted later.
+3. **Wider CVE surface**: Package managers and build utilities inflate vulnerability scan reports.
+
+Measuring a minimal Java 21 class (`App.java`) paired with a 25MB dummy dependency JAR (`deps-mock.jar`) shows the immediate difference between single-stage and multi-stage builds:
 
 ```dockerfile
-# Common single-stage Dockerfile (anti-pattern)
+# Dockerfile.single (single-stage JDK image)
 FROM eclipse-temurin:21-jdk
-
 WORKDIR /workspace
-COPY . .
-
-RUN ./gradlew bootJar --no-daemon -x test
-
-EXPOSE 8080
-ENTRYPOINT ["java", "-jar", "build/libs/application.jar"]
+COPY App.java deps-mock.jar ./
+RUN javac App.java
+CMD ["java", "App"]
 ```
-
-It builds cleanly and runs locally. Then you check `docker images`:
-
-```bash
-$ docker images
-REPOSITORY        TAG       IMAGE ID       CREATED         SIZE
-order-service     latest    a8c91d4e21b0   1 minute ago    748MB
-```
-
-The Spring Boot JAR itself is only around 50 MB, yet the final image weighs in at 748 MB.
-
-### Why the image balloons
-
-1. **Full JDK left in production**: Compiling the app requires `javac`, header files, and debugging utilities (`jdb`, `jstack`, `jmap`) from a full JDK. Running the compiled JAR only needs a JRE.
-2. **Build tools and caches baked into layers**: Running `COPY . .` followed by `./gradlew bootJar` leaves the Gradle wrapper, downloaded plugins, intermediate build outputs, and `.gradle/caches` permanently inside the image layers.
-3. **Raw source code exposed**: Your `src/` tree and raw configuration files stay inside the runtime container, widening the blast radius if the container is compromised.
-
-> Carrying a 700 MB+ image into production creates three operational bottlenecks:
-> - **Slow CI/CD pipelines**: Pushing and pulling 700 MB layers between GitHub Actions or Jenkins runners and AWS ECR saturates network I/O.
-> - **Delayed autoscaling (HPA)**: When traffic spikes, Kubernetes nodes spend extra seconds pulling a bloated image before new pods can even start.
-> - **Large CVE attack surface**: Package managers, compilers, and shell utilities trigger dozens of High and Critical findings in scanners like Trivy or Snyk.
-{: .prompt-warning }
-
----
-
-## 2. Splitting builder and runtime with multi-stage builds
-
-Docker **multi-stage builds** let you declare multiple `FROM` instructions in one `Dockerfile`, separating the build environment from the production runtime.
-
-```mermaid
-flowchart TD
-    subgraph Stage1["Stage 1: Builder (Temurin 21 JDK)"]
-        S1_SRC["Source Code & Gradle"] --> S1_BUILD["./gradlew bootJar"]
-        S1_BUILD --> S1_JAR["application.jar"]
-        S1_CACHE["Build tools / caches / src"] -.->|"Discarded after build"| S1_DISCARD["Dropped"]
-    end
-    subgraph Stage2["Stage 2: Runner (Temurin 21 JRE Alpine)"]
-        S2_BASE["Minimal JRE Runtime"]
-        S1_JAR -->|"COPY --from=builder"| S2_APP["Copy application.jar"]
-        S2_BASE --> S2_APP
-        S2_APP --> S2_FINAL["Production Image (~190MB)"]
-    end
-```
-
-Stage 1 (`builder`) compiles the project with JDK 21 and Gradle. Stage 2 (`runner`) starts from a minimal Alpine JRE base and copies only `application.jar` from `builder`.
-
-Because source files, Gradle caches, and the JDK never enter the final stage, image size drops immediately from 748 MB to about 193 MB.
-
----
-
-## 3. Maximizing layer cache hits with Spring Boot Layered JAR
-
-Copying a single Fat JAR (`COPY --from=builder app.jar app.jar`) solves the image bloat problem, but it still wastes **Docker layer caching**.
-
-Docker caches each instruction as an immutable layer; once a layer's checksum changes, Docker invalidates every layer beneath it. A Spring Boot Fat JAR is typically 50–80 MB, and most of that bulk consists of Spring Framework and third-party libraries that rarely change. Yet changing one line of business logic alters the Fat JAR's hash, forcing Docker to rebuild and push the entire 60 MB layer on every deployment.
-
-```mermaid
-flowchart TD
-    subgraph FatJAR["Standard Fat JAR Copy"]
-        F1["1-line code change"] --> F2["Repackage full Fat JAR (60MB)"]
-        F2 --> F3["Invalidate Docker layer cache"]
-        F3 --> F4["Upload full 60MB layer every build"]
-    end
-    subgraph LayeredJAR["Spring Boot Layered JAR"]
-        L1["1-line code change"]
-        L2["dependencies (50MB) -> Cache Hit"]
-        L3["spring-boot-loader (500KB) -> Cache Hit"]
-        L4["snapshot-dependencies (0KB) -> Cache Hit"]
-        L5["application (50KB) -> Rebuild only this layer"]
-        L1 --> L5
-    end
-```
-
-### How Spring Boot splits a JAR into layers
-
-Built into Spring Boot since 2.3, **Layered JAR** organizes the archive into four logical layers ordered from least to most frequently changed:
-
-1. `dependencies`: Release libraries such as Spring Boot, Hibernate, and Jackson.
-2. `spring-boot-loader`: Spring Boot's launcher classes.
-3. `snapshot-dependencies`: Internal snapshot libraries.
-4. `application`: Your service classes, controllers, and `application.yml`.
-
-You can extract these directories directly from the built JAR with `layertools`:
-
-```bash
-$ java -Djarmode=layertools -jar application.jar extract
-```
-
-That command unpacks `dependencies/`, `spring-boot-loader/`, `snapshot-dependencies/`, and `application/` into the working directory. When you copy them into the final Docker stage in that exact order, a code edit reuses the cached `dependencies` layer and only rebuilds a tiny `application` layer measured in kilobytes.
-
-> Starting with Spring Boot 3.3, you can also use `java -Djarmode=tools -jar application.jar extract --layers`. The `layertools` mode remains supported for backward compatibility.
-{: .prompt-info }
-
----
-
-## 4. Complete production Dockerfile
-
-Here is the full three-stage `Dockerfile` combining Gradle dependency pre-caching, Layered JAR extraction, and a non-root runtime user:
 
 ```dockerfile
-# ==============================================================================
-# Stage 1: Compile source and build bootJar (Builder)
-# ==============================================================================
-FROM eclipse-temurin:21-jdk-alpine AS builder
-WORKDIR /builder
+# Dockerfile.multi (multi-stage: JDK builder -> Alpine JRE runner)
+FROM eclipse-temurin:21-jdk AS builder
+WORKDIR /workspace
+COPY App.java deps-mock.jar ./
+RUN javac App.java
 
-# 1-1. Copy only Gradle wrapper and build scripts to cache dependencies first
-COPY gradlew .
-COPY gradle gradle
-COPY build.gradle settings.gradle ./
+FROM eclipse-temurin:21-jre-alpine
+WORKDIR /app
+COPY --from=builder /workspace/deps-mock.jar /app/lib/deps-mock.jar
+COPY --from=builder /workspace/App.class /app/App.class
+CMD ["java", "App"]
+```
 
-# Grant execute permission and pre-download dependencies
-RUN chmod +x gradlew && ./gradlew dependencies --no-daemon
+```bash
+docker build -t w2-01-single -f Dockerfile.single .
+docker build -t w2-01-multi -f Dockerfile.multi .
+docker image ls --format '{{.Repository}}:{{.Tag}} -> {{.Size}}' | grep w2-01
+docker run --rm w2-01-multi
+```
 
-# 1-2. Copy source code and package the boot JAR (skip tests during image build)
-COPY src src
-RUN ./gradlew bootJar --no-daemon -x test
+```text
+w2-01-single:latest -> 799MB
+w2-01-multi:latest  -> 347MB
+Hello from Java 21.0.13.1
+```
 
-# ==============================================================================
-# Stage 2: Extract Spring Boot Layered JAR directories (Extractor)
-# ==============================================================================
-FROM eclipse-temurin:21-jre-alpine AS extractor
-WORKDIR /builder
+Moving from a single JDK stage to an Alpine JRE runner reduced the local stored image size from **799MB to 347MB (56.6% smaller)** without touching the application code.
 
-# Copy the built JAR from Stage 1
-COPY --from=builder /builder/build/libs/*.jar application.jar
+## Keeping layer caches warm with Spring Boot Layered JAR
 
-# Extract logical layers with layertools
-RUN java -Djarmode=layertools -jar application.jar extract
+Multi-stage builds eliminate the JDK, but copying one 60MB Fat JAR (`COPY --from=builder app.jar app.jar`) still breaks Docker layer caching on every single commit: changing one line of controller code alters the entire JAR hash and forces a full 60MB layer upload.
 
-# ==============================================================================
-# Stage 3: Minimal runtime image (Runner)
-# ==============================================================================
+Spring Boot's **Layered JAR** splits the archive into four layers ordered from least frequently changed to most frequently changed:
+
+```mermaid
+flowchart TD
+    B["Stage 1: Builder (eclipse-temurin:21-jdk)"] --> J["Build bootJar & extract layers"]
+    J --> L1["1. dependencies (rarely changes · cache hit)"]
+    J --> L2["2. spring-boot-loader (cache hit)"]
+    J --> L3["3. snapshot-dependencies"]
+    J --> L4["4. application (changes per commit · tens of KB)"]
+    L1 --> R["Stage 2: Runtime (eclipse-temurin:21-jre-alpine)"]
+    L2 --> R
+    L3 --> R
+    L4 --> R
+```
+
+In Spring Boot 3.3+ and 4.x, extract layers using the unified `-Djarmode=tools` command (replacing legacy `layertools`):
+
+```bash
+java -Djarmode=tools -jar app.jar extract --layers --launcher --destination extracted
+```
+
+Copying `dependencies` first and `application` last ensures that routine code changes only rebuild and push the tiny top layer.
+
+## Production multi-stage Dockerfile for Spring Boot
+
+Combining BuildKit cache mounts, Layered JAR extraction, and a fixed numeric non-root user gives a clean production baseline:
+
+```dockerfile
+# syntax=docker/dockerfile:1
+
+FROM eclipse-temurin:21-jdk AS builder
+WORKDIR /workspace
+
+COPY gradlew settings.gradle.kts build.gradle.kts ./
+COPY gradle ./gradle
+RUN --mount=type=cache,target=/root/.gradle/caches \
+    --mount=type=cache,target=/root/.gradle/wrapper \
+    ./gradlew dependencies --no-daemon
+
+COPY src ./src
+RUN --mount=type=cache,target=/root/.gradle/caches \
+    --mount=type=cache,target=/root/.gradle/wrapper \
+    ./gradlew bootJar --no-daemon -x test
+
+RUN java -Djarmode=tools -jar build/libs/*.jar extract --layers --launcher --destination extracted
+
 FROM eclipse-temurin:21-jre-alpine AS runner
 WORKDIR /app
 
-# Create a non-root system user for least-privilege execution
-RUN addgroup -S appgroup && adduser -S appuser -G appgroup
+RUN addgroup -g 10001 -S appgroup && adduser -u 10001 -S appuser -G appgroup
 
-# Copy layers from least volatile to most volatile for maximum cache reuse
-COPY --from=extractor --chown=appuser:appgroup /builder/dependencies/ ./
-COPY --from=extractor --chown=appuser:appgroup /builder/spring-boot-loader/ ./
-COPY --from=extractor --chown=appuser:appgroup /builder/snapshot-dependencies/ ./
-COPY --from=extractor --chown=appuser:appgroup /builder/application/ ./
+COPY --from=builder --chown=10001:10001 /workspace/extracted/dependencies/ ./
+COPY --from=builder --chown=10001:10001 /workspace/extracted/spring-boot-loader/ ./
+COPY --from=builder --chown=10001:10001 /workspace/extracted/snapshot-dependencies/ ./
+COPY --from=builder --chown=10001:10001 /workspace/extracted/application/ ./
 
-# Switch to non-root user
-USER appuser
-
+USER 10001:10001
 EXPOSE 8080
 
-# Container-aware JVM flags and direct JarLauncher execution
-ENV JAVA_OPTS="-XX:+UseContainerSupport \
-               -XX:MaxRAMPercentage=75.0 \
-               -Djava.security.egd=file:/dev/./urandom"
-
-ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS org.springframework.boot.loader.launch.JarLauncher"]
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75.0", "org.springframework.boot.loader.launch.JarLauncher"]
 ```
 
-> Spring Boot 3.2 moved the launcher class from `org.springframework.boot.loader.JarLauncher` to `org.springframework.boot.loader.launch.JarLauncher`. Match the class name to your Spring Boot version.
-{: .prompt-tip }
+Note that Spring Boot 3.2+ moved `JarLauncher` to **`org.springframework.boot.loader.launch.JarLauncher`**; using the older package path fails at startup with `ClassNotFoundException`.
 
-### Three-stage build flow
+## Choosing the right runtime base image
 
-```mermaid
-flowchart TD
-    subgraph Stage1["1. Builder Stage (JDK 21)"]
-        G_CACHE["Cache gradlew & build.gradle"] --> G_DEP["Pre-fetch dependencies"]
-        G_DEP --> G_SRC["Copy src/"]
-        G_SRC --> G_BUILD["Run bootJar"]
-        G_BUILD --> JAR["application.jar"]
-    end
-    subgraph Stage2["2. Extractor Stage (JRE 21)"]
-        JAR --> EXTRACT["layertools extract"]
-        EXTRACT --> L1["dependencies/"]
-        EXTRACT --> L2["spring-boot-loader/"]
-        EXTRACT --> L3["snapshot-dependencies/"]
-        EXTRACT --> L4["application/"]
-    end
-    subgraph Stage3["3. Runner Stage (JRE 21 Alpine)"]
-        USER["Create non-root appuser"] --> C1["COPY dependencies/ (99% cache hit)"]
-        C1 --> C2["COPY spring-boot-loader/"]
-        C2 --> C3["COPY snapshot-dependencies/"]
-        C3 --> C4["COPY application/ (changes often)"]
-        C4 --> RUN["Launch JarLauncher"]
-    end
-    L4 -.->|"Copy extracted layers"| C1
-```
+| Base image | Strengths | Trade-offs | Best fit |
+| :--- | :--- | :--- | :--- |
+| `eclipse-temurin:21-jre-alpine` | Smallest size and fastest pull times | Uses `musl libc` (watch native libraries and DNS quirks) | Standard REST APIs and microservices |
+| `eclipse-temurin:21-jre-noble` | Full `glibc` compatibility and familiar tools | Larger footprint than Alpine | Apps with JNI or native C/C++ bindings |
+| `gcr.io/distroless/java21-debian12` | No shell or package manager; minimal CVEs | No interactive `sh` (requires `kubectl debug` or `netshoot`) | Strict security compliance workloads |
 
----
+To cut Gradle dependency download times inside Stage 1 as well, pair this setup with [Speeding up Gradle Docker builds with BuildKit cache mounts](/en/posts/docker-buildkit-cache-mount-gradle/). For non-root `COPY --chown` details, see [Hardening Docker images with non-root users and Trivy scans](/en/posts/docker-security-non-root-trivy/).
 
-## 5. Key optimization details
+## Practical checklist before shipping
 
-### Gradle dependency pre-caching
+- **Maintain a `.dockerignore` file**: Exclude `.git`, `build/`, `.gradle/`, and IDE metadata so unrelated edits never invalidate `COPY` layers.
+- **Disable the plain JAR task**: Set `tasks.named<Jar>("jar") { enabled = false }` in `build.gradle.kts` so `build/libs/` contains only the executable boot JAR.
+- **Install `tzdata` on Alpine if needed**: Alpine omits timezone databases by default; add `apk add --no-cache tzdata` if your service relies on `TZ=Asia/Seoul` or locale-specific formatting.
 
-Copying `gradlew`, `gradle/`, `build.gradle`, and `settings.gradle` before `src/` lets Docker cache `./gradlew dependencies`. As long as your dependency definitions stay unchanged, editing files under `src/` skips downloading libraries entirely.
+## References
 
-### Running as a non-root user (`USER appuser`)
-
-Docker containers run as `root` by default. If an attacker exploits a remote code execution (RCE) bug in your service, running as root makes privilege escalation and container escape far easier. Creating a dedicated system user with `addgroup`/`adduser` and transferring file ownership via `--chown=appuser:appgroup` enforces least privilege out of the box.
-
-### Launching `JarLauncher` directly
-
-Running `org.springframework.boot.loader.launch.JarLauncher` on unpacked directories avoids unpacking nested JAR entries at startup, shaving time off cold starts compared to `java -jar application.jar`. Notice also the `exec` prefix inside `ENTRYPOINT`: it replaces the `sh` wrapper with the Java process as PID 1 so `SIGTERM` reaches Spring Boot directly during shutdown.
-
-### Container-aware JVM memory flags
-
-`-XX:+UseContainerSupport` with `-XX:MaxRAMPercentage=75.0` caps the Java heap at 75% of the container's cgroup memory ceiling, leaving room for Metaspace, thread stacks, and direct buffers to prevent [OOMKilled (Exit Code 137)](/en/posts/docker-container-resource-limits-oom/) crashes.
-
----
-
-## 6. Benchmarks and verification
-
-I built the same Spring Boot project with all three approaches and measured image size, incremental push speed, and vulnerability counts.
-
-### Image size comparison
-
-| Build strategy | Base image | Key contents | Final image size | Reduction |
-| :--- | :--- | :--- | :--- | :--- |
-| **Single-stage build** | `eclipse-temurin:21-jdk` | Full JDK 21, Gradle, source code, caches, Fat JAR | **748 MB** | Baseline |
-| **Simple multi-stage** | `eclipse-temurin:21-jre-alpine` | JRE 21 Alpine, single Fat JAR | **193 MB** | 74.2% smaller |
-| **Layered multi-stage** | `eclipse-temurin:21-jre-alpine` | JRE 21 Alpine, 4 unpacked Spring Boot layers | **142 MB** | **81.0% smaller** |
-
-```json
-{
-  "type": "bar",
-  "data": {
-    "labels": [
-      "Single-stage (JDK 21)",
-      "Simple multi-stage (JRE Alpine)",
-      "Layered multi-stage (JRE Alpine)"
-    ],
-    "datasets": [
-      {
-        "label": "Final image size (MB)",
-        "data": [748, 193, 142]
-      }
-    ]
-  },
-  "options": {
-    "indexAxis": "y",
-    "plugins": {
-      "title": {
-        "display": true,
-        "text": "Spring Boot Docker image size by build strategy (MB)"
-      },
-      "legend": {
-        "display": false
-      }
-    },
-    "scales": {
-      "x": {
-        "beginAtZero": true,
-        "title": {
-          "display": true,
-          "text": "Image size (MB)"
-        }
-      }
-    }
-  }
-}
-```
-{: .chart-js }
-
-```bash
-$ docker images
-REPOSITORY               TAG           IMAGE ID       CREATED         SIZE
-order-app-layered        latest        c7b80a2f14e9   10 seconds ago  142MB
-order-app-multistage     latest        94e3a89312d4   5 minutes ago   193MB
-order-app-single         latest        a8c91d4e21b0   12 minutes ago  748MB
-```
-
-The layered multi-stage build cuts the final image from **748 MB down to 142 MB**—more than an 80% reduction.
-
-### Incremental CI/CD push speed
-
-The biggest day-to-day win shows up after editing a single Java file and pushing the new image to a remote registry:
-
-```text
-[Single-stage or simple multi-stage build]
-- Repackages and uploads the entire ~55 MB Fat JAR
-- Layer push duration: ~15-25 seconds (network-dependent)
-
-[Layered JAR multi-stage build]
-Using cache: dependencies/ (Hit - skipped 95 MB)
-Using cache: spring-boot-loader/ (Hit - skipped 500 KB)
-Using cache: snapshot-dependencies/ (Hit - skipped)
-Pushing layer: application/ (pushed only 84 KB of changed classes)
-- Layer push duration: < 1 second
-```
-
-Across dozens of CI builds a day, uploading 84 KB instead of 55 MB cuts both registry bandwidth and deployment lead time noticeably.
-
-### Runtime vulnerability scan with Trivy
-
-Scanning both the single-stage image and the layered image with Trivy highlights the security impact:
-
-```bash
-$ trivy image --severity HIGH,CRITICAL order-app-single:latest
-Total: 34 (HIGH: 28, CRITICAL: 6)
-
-$ trivy image --severity HIGH,CRITICAL order-app-layered:latest
-Total: 0 (HIGH: 0, CRITICAL: 0)
-```
-
-Dropping the JDK compiler, build utilities, and Debian packages in favor of a minimal Alpine JRE eliminates all 34 High and Critical findings from the runtime image.
-
----
-
-## 7. Production caveats and takeaways
-
-> **Always add a `.dockerignore` file.** Without `.dockerignore` at the project root, Docker sends `.git` history and local build directories (`build/`, `.gradle/`) into the build context on every build, slowing down CI and breaking cache determinism.
-{: .prompt-warning }
-
-Add a `.dockerignore` file alongside your `Dockerfile`:
-
-```gitignore
-# .dockerignore
-.git
-.gitignore
-.gradle
-build
-out
-Dockerfile
-docker-compose*.yml
-*.md
-.idea
-*.iml
-```
-
-Also know **when not to use Alpine**: Alpine Linux ships `musl libc` instead of `glibc`. If your Spring Boot service loads native JNI libraries compiled against `glibc` (for example, certain Netty native transports, Snappy, or RocksDB builds), switch the runner base image from `eclipse-temurin:21-jre-alpine` to `eclipse-temurin:21-jre-jammy` (or a `debian-slim` / Distroless JRE image) while keeping the exact same three-stage Layered JAR layout.
-
-To recap the checklist before updating your service's `Dockerfile`:
-
-- **Separate build and runtime stages** so compilers, Gradle caches, and `src/` never ship to production.
-- **Unpack Spring Boot Layered JARs** in volatility order (`dependencies` first, `application` last) so routine code edits push kilobytes instead of tens of megabytes.
-- **Run as a non-root user** with `--chown` set during `COPY` to avoid doubling layer sizes with a separate `chown -R` step.
-- **Commit a strict `.dockerignore`** so local artifacts never pollute the Docker build context.
+- [Docker Docs — Multi-stage builds](https://docs.docker.com/build/building/multi-stage/)
+- [Spring Boot Reference — Efficient Container Images (`jarmode=tools`)](https://docs.spring.io/spring-boot/reference/packaging/container-images/efficient-images.html)
+- [Eclipse Temurin Official Docker Images](https://hub.docker.com/_/eclipse-temurin)

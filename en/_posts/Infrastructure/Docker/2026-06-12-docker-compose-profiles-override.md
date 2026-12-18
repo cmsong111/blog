@@ -1,347 +1,133 @@
 ---
 title: "Splitting Docker Compose stacks with profiles and overrides"
-description: "Cut local memory usage and port conflicts by combining Docker Compose profiles with git-ignored compose.override.yaml files and config verification."
+description: "Keep local Compose stacks lightweight by gating optional services with profiles, customizing ports with compose.override.yaml, and verifying merges via config."
 date: 2026-06-12 12:00:00 +0900
 tags: [docker-compose, configuration, dx]
 alt_url: /posts/docker-compose-profiles-override/
 mermaid: true
 ---
 
-> As a backend grows, a single `compose.yaml` quickly balloons to 10+ containers that eat 14 GB of RAM just to test one CRUD endpoint. This post shows how to combine Docker Compose `profiles` with git-ignored `compose.override.yaml` files so every engineer runs only the services and local overrides they need.
+> Stuffing pgAdmin, Prometheus, and Grafana into a default `compose.yaml` burns gigabytes of laptop RAM every time you run `docker compose up`. Separating optional tools with `profiles` and personalizing local ports with `compose.override.yaml` keeps the shared stack fast and Git diffs clean.
 
-> Tested with Docker Engine 27, Docker Compose v2, PostgreSQL 17, Redis 7, and Apache Kafka 3.9.
+> All `docker compose config` outputs below were verified on Docker Engine `29.9.3` and Docker Compose `v5.7.1`.
 {: .prompt-info }
 
----
+## Separating shared choices from personal overrides
 
-## The problem with one giant `compose.yaml`
-
-Early in a project, putting everything into one `compose.yaml` feels great: new teammates run `docker compose up -d` and get the whole stack. Six months later, that same file holds PostgreSQL, Redis, Kafka, Kafka UI, Elasticsearch, Kibana, Prometheus, Grafana, and Mailpit.
-
-At that point, daily development degrades fast:
-
-- **Memory exhaustion**: Starting 10–15 containers claims 12–14 GB of your Docker Desktop VM memory before IntelliJ IDEA even finishes indexing or Gradle runs a build.
-- **Unnecessary noise**: If you're fixing a simple user profile query, you don't need Kafka brokers or Grafana dashboards burning CPU cycles and battery.
-- **Duplicate-file sprawl**: Splitting the stack into `docker-compose-backend.yml`, `docker-compose-kafka.yml`, and `docker-compose-search.yml` creates copy-pasted network and volume definitions that drift out of sync within weeks.
-
-Different tasks genuinely need different subsets of infrastructure:
-
-| Task | Required services | Unneeded overhead |
-| :--- | :--- | :--- |
-| **Core CRUD / REST API** | PostgreSQL, Redis | Kafka, Elasticsearch, Grafana |
-| **Event consumer / EDA** | PostgreSQL, Redis, Kafka | Elasticsearch, Kibana, Grafana |
-| **Search query tuning** | PostgreSQL, Elasticsearch | Kafka, Mailpit |
-| **Frontend integration** | Auth, Core API, Mock server | Prometheus, Grafana, background workers |
-
----
-
-## Dividing responsibilities between profiles and overrides
-
-Docker Compose v2 gives you two built-in mechanisms that solve different halves of this problem: **Profiles** and **Override merging**.
+As a project grows, utility containers accumulate alongside PostgreSQL and Redis. Solving both resource bloat and personal port conflicts works best when you assign each concern to its dedicated Compose mechanism:
 
 ```mermaid
-flowchart TD
-    subgraph GitRepo["Tracked in Git (Team Standard)"]
-        Base["compose.yaml (Core + Profiles)"]
-        Core["Core (no profile): PostgreSQL, Redis"]
-        Event["Profile event: Kafka, Kafka-UI"]
-        Debug["Profile debug: Mailpit"]
-        Base --- Core
-        Base --- Event
-        Base --- Debug
-    end
-    subgraph LocalOnly["Git-Ignored (Per-Developer)"]
-        Override["compose.override.yaml"]
-        Port["Custom ports & query logging"]
-        Override --- Port
-    end
-    Merge{"Compose Deep Merge"}
-    Base --> Merge
-    Override --> Merge
-    CLI["docker compose --profile event up -d"] --> Merge
-    Merge --> Final["Running: Core + Event + Local Overrides"]
+flowchart LR
+    Base["compose.yaml (committed)<br/>Core services + profiled tools"] --> Merge["docker compose config merge"]
+    Override["compose.override.yaml (.gitignore)<br/>Personal ports & local mounts"] --> Merge
+    Merge --> Run["Final active stack"]
 ```
 
-Keep their boundaries strict:
+- **`profiles`**: Controls **which optional service groups** start from the shared `compose.yaml`.
+- **`compose.override.yaml`**: Controls **per-developer overrides** (ports, bind mounts, debug flags) outside Git tracking.
 
-1. **Profiles (`profiles: [...]`)** decide **which services start**. They live in `compose.yaml`, tracked in Git and shared by the whole team.
-2. **Override (`compose.override.yaml`)** decides **how your local machine tweaks those services**—alternate ports, SQL statement logging, extra GUI tools, or personal debug flags. It stays out of Git via `.gitignore`.
+## Gating optional services with profiles
 
-### When not to use overrides
-
-Don't use `compose.override.yaml` to store staging or production configuration. Because Compose auto-loads `compose.override.yaml` whenever no `-f` flag is passed, mixing local tweaks with deployment overrides causes accidental leaks. For environment-specific deploys, use explicit files (`-f compose.yaml -f compose.prod.yaml`).
-
----
-
-## Starting only what you need with Compose profiles
-
-Any service with a `profiles` list is skipped during a plain `docker compose up` unless you explicitly activate that profile via `--profile` or `COMPOSE_PROFILES`. Services without a `profiles` key always start as your core baseline.
+Services without a `profiles` key (`postgres`, `redis`) always start by default. Services tagged with `profiles` start only when explicitly requested:
 
 ```yaml
-# compose.yaml
-name: myapp-local
-
+# compose.yaml (committed to Git)
 services:
-  # ==========================================================
-  # [Core] No profile: always started for every developer
-  # ==========================================================
   postgres:
     image: postgres:17-alpine
-    container_name: local-postgres
-    restart: unless-stopped
     environment:
-      POSTGRES_DB: myapp
-      POSTGRES_USER: appuser
-      POSTGRES_PASSWORD: appsecret
-    ports:
-      - "5432:5432"
-    volumes:
-      - pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U appuser -d myapp"]
-      interval: 5s
-      timeout: 5s
-      retries: 5
+      POSTGRES_PASSWORD: secret
 
   redis:
     image: redis:7-alpine
-    container_name: local-redis
-    restart: unless-stopped
-    ports:
-      - "6379:6379"
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 5
 
-  # ==========================================================
-  # [Profile: event] Event streaming and message queue work
-  # ==========================================================
-  kafka:
-    image: apache/kafka:3.9.0
-    container_name: local-kafka
-    profiles: ["event"]
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    profiles: ["tools"]
     ports:
-      - "9092:9092"
-    environment:
-      KAFKA_NODE_ID: 1
-      KAFKA_PROCESS_ROLES: broker,controller
-      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
-      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
-      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
-      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
-      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
-      KAFKA_LOG_DIRS: /tmp/kraft-combined-logs
+      - "127.0.0.1:5050:80"
 
-  kafka-ui:
-    image: provectuslabs/kafka-ui:latest
-    container_name: local-kafka-ui
-    profiles: ["event"]
+  prometheus:
+    image: prom/prometheus:latest
+    profiles: ["monitoring"]
     ports:
-      - "8989:8080"
-    environment:
-      KAFKA_CLUSTERS_0_NAME: local-cluster
-      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
-    depends_on:
-      - kafka
-
-  # ==========================================================
-  # [Profile: debug] Local email capture and inspection
-  # ==========================================================
-  mailpit:
-    image: axllent/mailpit:latest
-    container_name: local-mailpit
-    profiles: ["debug"]
-    ports:
-      - "8025:8025" # Web UI
-      - "1025:1025" # SMTP
-
-volumes:
-  pgdata:
+      - "127.0.0.1:9090:9090"
 ```
 
-Now every engineer starts only the slice they need:
+## Personalizing ports with compose.override.yaml
 
-```bash
-# 1. Core API/DB work only (PostgreSQL + Redis, <300 MB RAM, ~2s boot)
-docker compose up -d
+When `compose.override.yaml` sits next to `compose.yaml`, Compose merges it automatically on every `up` or `config` call. Adding it to `.gitignore` lets each developer customize host ports without touching shared files:
 
-# 2. Event consumer work (Core + Kafka + Kafka UI)
-docker compose --profile event up -d
-
-# 3. Combine multiple profiles
-docker compose --profile event --profile debug up -d
-
-# 4. Full-stack integration test (all profiles)
-docker compose --profile "*" up -d
+```yaml
+# compose.override.yaml (listed in .gitignore)
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:25432:5432"
 ```
 
-> If you work inside the same profile all week, set `COMPOSE_PROFILES=event,debug` in your local `.env` file. A plain `docker compose up -d` will activate those profiles automatically without repeating `--profile` flags.
-{: .prompt-tip }
-
----
-
-## Personalizing local config with `compose.override.yaml`
-
-Profiles solve service selection, but individual developers still run into machine-specific needs:
-
-- Port `5432` is already taken by another local PostgreSQL instance.
-- You want `log_statement=all` enabled on PostgreSQL while tuning slow queries.
-- You want a lightweight browser UI like `pgweb` without forcing it on the rest of the team.
-
-When you run `docker compose` without `-f`, Compose reads `compose.yaml` and **automatically deep-merges `compose.override.yaml`** if it exists in the same directory. Add override files to `.gitignore` immediately:
-
-```gitignore
-# .gitignore
-compose.override.yaml
-docker-compose.override.yml
-.env.local
-```
-
-### How Compose merges different YAML types
-
-Knowing the exact merge rules prevents subtle surprises:
-
-| YAML type | Examples | Merge behavior |
-| :--- | :--- | :--- |
-| **Scalar** | `image`, `container_name`, `restart` | Overwrites the base value completely |
-| **Mapping** | `environment`, `labels` | Merges key by key; matching keys overwrite, new keys append |
-| **Sequence (List)** | `ports`, `volumes` | **Appends** to the base list instead of replacing it |
-
-> **Watch out for `ports` list merging**: Because lists append, declaring `5432:5432` in `compose.yaml` and `5433:5432` in `compose.override.yaml` binds **both** host ports—it does not remove `5432`. If you need to replace a host port cleanly, use an environment variable (`${POSTGRES_HOST_PORT:-5432}:5432`) in `compose.yaml` or use Compose's `!override` YAML tag (`ports: !override ["127.0.0.1:5433:5432"]`) available in Compose v2.24+.
+> Passing `-f compose.yaml` manually disables automatic loading of `compose.override.yaml`. Whenever you pass `-f`, list every file explicitly (`-f compose.yaml -f compose.override.yaml`).
 {: .prompt-warning }
 
-### Example `compose.override.yaml`
+## Verifying the merged configuration with docker compose config
 
-```yaml
-# compose.override.yaml (git-ignored, personal local tweaks)
-services:
-  postgres:
-    # Bind an additional loopback-only port
-    ports:
-      - "127.0.0.1:5433:5432"
-    # Merged with existing POSTGRES_DB / USER / PASSWORD keys
-    environment:
-      POSTGRES_INITDB_ARGS: "--encoding=UTF-8"
-    command: >
-      postgres
-      -c log_statement=all
-      -c log_duration=on
-      -c logging_collector=on
-
-  kafka:
-    # Shorten local retention to save disk space
-    environment:
-      KAFKA_LOG_RETENTION_HOURS: 1
-
-  # Personal GUI client not present in the shared compose.yaml
-  pgweb:
-    image: sosedoff/pgweb:latest
-    container_name: local-pgweb
-    ports:
-      - "8081:8081"
-    environment:
-      DATABASE_URL: "postgres://appuser:appsecret@postgres:5432/myapp?sslmode=disable"
-    depends_on:
-      - postgres
-```
-
-With this file in place, I get full SQL query logging, a loopback port on `5433`, and `pgweb` at `http://localhost:8081`—with zero diff in `git status`.
-
----
-
-## Verifying merged output with `docker compose config`
-
-Once profiles, `.env` variables, and `compose.override.yaml` interact, don't guess what Docker will actually launch. Run `docker compose config` to inspect the fully resolved YAML without starting any containers:
+Inspecting the effective service list and port mappings before starting containers confirms exact merge behavior:
 
 ```bash
-docker compose --profile event config
+# 1) Default (no profiles)
+docker compose config --services
+
+# 2) Enable the tools profile
+docker compose --profile tools config --services
+
+# 3) Enable multiple profiles via COMPOSE_PROFILES
+COMPOSE_PROFILES=tools,monitoring docker compose config --services
+
+# 4) Verify merged port mapping from override
+docker compose config | grep -A 6 'published:'
 ```
 
-Trimmed output:
+```text
+# 1) Default
+postgres
+redis
 
-```yaml
-name: myapp-local
-services:
-  kafka:
-    container_name: local-kafka
-    environment:
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
-      KAFKA_LOG_RETENTION_HOURS: "1"          # <-- merged from override
-      KAFKA_NODE_ID: "1"
-      KAFKA_PROCESS_ROLES: broker,controller
-    image: apache/kafka:3.9.0
-    ports:
-      - mode: ingress
-        target: 9092
-        published: "9092"
-        protocol: tcp
-  postgres:
-    command:
-      - postgres
-      - -c
-      - log_statement=all                      # <-- merged from override
-      - -c
-      - log_duration=on
-    container_name: local-postgres
-    environment:
-      POSTGRES_DB: myapp
-      POSTGRES_PASSWORD: appsecret
-      POSTGRES_USER: appuser
-    image: postgres:17-alpine
-    ports:
-      - mode: ingress
-        target: 5432
-        published: "5432"
-        protocol: tcp
-      - mode: ingress
-        target: 5432
-        host_ip: 127.0.0.1
-        published: "5433"                      # <-- appended from override
-        protocol: tcp
-  redis:
-    container_name: local-redis
-    image: redis:7-alpine
-    ports:
-      - mode: ingress
-        target: 6379
-        published: "6379"
-        protocol: tcp
+# 2) --profile tools
+pgadmin
+postgres
+redis
+
+# 3) COMPOSE_PROFILES=tools,monitoring
+postgres
+prometheus
+redis
+pgadmin
+
+# 4) Merged override port
+        published: "25432"
 ```
 
-In seconds, you can confirm that `mailpit` (`debug` profile) was excluded, `kafka` (`event` profile) was included, and the PostgreSQL command and ports merged as intended.
+Setting `COMPOSE_PROFILES=tools,monitoring` inside your local `.env` makes that combination persistent without repeating `--profile` flags on every command.
 
----
+## When to move from profiles to include
 
-## Team workflow, caveats, and checklist
+Once a monorepo spans multiple independent services, splitting stacks into sub-files with `include` scales better than piling profiles into one file:
 
-### Provide a `compose.override.yaml.example`
+| Mechanism | Best fit | Advantage | Trade-off |
+| :--- | :--- | :--- | :--- |
+| **`profiles`** | Optional helpers in one repo | Single-file toggle control | Gets noisy past ~10 services |
+| **`compose.override.yaml`** | Personal port/mount tweaks | Zero-flag automatic merge | Disabled when passing `-f` manually |
+| **`include`** | Multi-service monorepos | Preserves relative paths and per-module `.env` | Overkill for a single small app |
 
-Commit an example override file so teammates don't have to guess the structure:
+For monorepo modularization, see [Modularizing multi-service Compose stacks with include](/en/posts/docker-compose-include-monorepo-modularization/).
 
-```bash
-cp compose.override.yaml.example compose.override.yaml
-# Edit local ports or debug flags as needed
-docker compose up -d
-```
+## Team workflow checklist
 
-### Isolate CI/CD from local override files
+- **Commit `compose.override.yaml.example`, ignore `compose.override.yaml`**: Gives teammates a clean template without dirtying Git status.
+- **Remember that list fields append**: `ports` and `volumes` append rather than replace during merges. Manage host ports via `.env` variables or declare them in only one file.
+- **Shut down profiled services cleanly**: Run `docker compose --profile '*' down` so containers started under optional profiles are stopped as well.
 
-Passing `-f compose.yaml` explicitly **disables** automatic loading of `compose.override.yaml`. Always use `-f` in CI pipelines so stray local files can never alter test runs, and pair it with `--wait` to block until [healthchecks pass](/en/posts/docker-compose-depends-on-healthy/):
+## References
 
-```bash
-# CI script: ignores compose.override.yaml and waits for healthy containers
-docker compose -f compose.yaml --profile event up -d --wait
-```
-
-### Checklist
-
-- [ ] Keep core dependencies (`postgres`, `redis`) profile-free and group optional stacks (`event`, `search`, `debug`) under clear `profiles`.
-- [ ] Add `compose.override.yaml` and `docker-compose.override.yml` to `.gitignore`, and commit `compose.override.yaml.example`.
-- [ ] Remember that list fields (`ports`, `volumes`) append during merges; use `.env` variables or `!override` when you need replacement.
-- [ ] Run `docker compose --profile <name> config` whenever merged behavior looks unexpected.
-- [ ] Pass `-f compose.yaml` explicitly in CI scripts to guarantee deterministic builds.
+- [Docker Docs — Using profiles with Compose](https://docs.docker.com/compose/how-tos/profiles/)
+- [Docker Docs — Merge Compose files](https://docs.docker.com/compose/how-tos/multiple-compose-files/merge/)

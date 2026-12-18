@@ -1,318 +1,169 @@
 ---
 title: "Docker Compose initdb.d 시드 데이터 초기화와 Compose Watch 적용"
-description: "로컬 개발 환경 구축 시 Docker initdb.d를 활용한 시드 데이터 멱등성 보장 기법과 Docker Compose Watch(develop.watch)를 통한 개발 생산성 극대화 가이드입니다."
+description: "PostgreSQL /docker-entrypoint-initdb.d/가 기존 볼륨에서 실행되지 않는 원리를 실측하고, 멱등 SQL 패턴과 Docker Compose 5.x develop.watch 구성을 정리합니다."
 date: 2026-06-16 12:00:00 +0900
 tags: [docker-compose, database, dx]
 alt_url: /en/posts/docker-compose-seed-data-watch/
 mermaid: true
 ---
 
-> 로컬 개발 환경을 세팅할 때마다 매번 수동으로 테스트 계정을 생성하고 더미 데이터를 INSERT하느라 시간을 낭비하셨나요? 공식 DB 이미지의 `/docker-entrypoint-initdb.d/` 디렉터리 동작 원리와 멱등성 보장 패턴, 그리고 Docker Compose Watch(`develop.watch`)를 통해 코드와 데이터를 재빌드 없이 실시간 핫 리로드하는 실무 아키텍처를 정리합니다.
+> PostgreSQL 컨테이너의 `/docker-entrypoint-initdb.d/` 폴더에 새 SQL 파일을 추가하고 `docker compose down && docker compose up`을 실행했는데도 테이블과 데이터가 전혀 바뀌지 않는 경우가 많습니다. 볼륨 존재 여부에 따른 `initdb.d` 실행 조건을 로컬에서 실측하고, 멱등 시드 패턴과 `develop.watch` 자동 동기화 구성을 정리했습니다.
 
----
+> 본 글의 실행 결과는 Docker Engine `29.9.3`, Docker Compose `v5.7.1`, `postgres:17-alpine`, `nginx:1.30-alpine` 환경에서 확인했습니다.
+{: .prompt-info }
 
-## 1. 로컬 개발 환경의 고질병: "DB에 테스트 데이터가 없는데요?"
+## /docker-entrypoint-initdb.d/가 기존 볼륨에서 건너뛰어지는 원리
 
-백엔드 프로젝트를 새로 클론받은 신규 팀원이 로컬 서버를 띄우자마자 마주하는 첫 장벽은 대부분 **"테스트할 데이터가 없다"**는 점입니다. 로그인할 테스트 유저(`test@example.com`), 기본 권한 테이블, 상품 카테고리 등 최소한의 마스터 데이터가 비어 있으면 API 호출조차 제대로 검증할 수 없습니다.
+PostgreSQL 공식 이미지의 엔트리포인트 스크립트는 컨테이너 시작 시 데이터 디렉터리(`/var/lib/postgresql/data`)가 **완전히 비어 있을 때만** `initdb`를 실행하고, 이어서 `/docker-entrypoint-initdb.d/` 아래의 `.sql`·`.sh` 파일을 파일명 사전순(`01-...`, `02-...`)으로 실행합니다.
 
-실무에서 이를 해결하기 위해 종종 다음과 같은 방식을 선택하지만, 각각 뚜렷한 한계가 존재합니다.
-
-1. **애플리케이션 구동 시점의 `CommandLineRunner` / `@PostConstruct` 주입:**
-   - Spring Boot나 NestJS 등의 앱 코드 내에서 조건부로 데이터를 INSERT하는 방식입니다.
-   - 로컬 전용 더미 로직이 프로덕션 코드베이스를 오염시키며, 엔티티 검증 로직 변경 시 애플리케이션 부팅 자체가 실패하는 부작용이 있습니다.
-2. **개발자 개개인이 슬랙에 공유된 SQL 스크립트를 수동 실행:**
-   - 실행 순서가 꼬이거나 최신 스키마가 반영되지 않아 "제 로컬에서는 되는데요" 문제가 반복됩니다.
-3. **ORM의 `ddl-auto: create-drop` 의존:**
-   - 애플리케이션 재시작마다 기존 작업 데이터가 통째로 증발하여 상태 기반의 디버깅이 불가능해집니다.
-
-가장 깔끔하고 견고한 접근법은 **데이터베이스 컨테이너 레이어에서 인프라 수준으로 시드 데이터를 통제**하는 것입니다.
-
----
-
-## 2. `/docker-entrypoint-initdb.d/` 동작 원리와 라이프사이클
-
-PostgreSQL, MySQL, MariaDB 등 Docker 공식 데이터베이스 이미지는 최초 기동 시 데이터베이스를 초기화할 수 있는 강력한 훅(Hook) 메커니즘인 `/docker-entrypoint-initdb.d/` 경로를 기본 제공합니다.
-
-### 2.1 엔트리포인트 내부 동작 흐름
-
-컨테이너가 기동되면 `docker-entrypoint.sh` 스크립트가 실행되며, 데이터 디렉터리(`PGDATA` 또는 `/var/lib/mysql`)의 상태에 따라 실행 분기가 나뉩니다.
+이미 데이터가 들어 있는 Named Volume이 마운트되어 있으면 엔트리포인트는 초기화 단계 전체를 건너뛰고 바로 기존 DB 서버를 기동합니다.
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    actor Dev as 개발자
-    participant Docker as Docker Daemon
-    participant Entry as docker-entrypoint.sh
-    participant Volume as DB Volume (/var/lib/postgresql/data)
-    participant Engine as PostgreSQL Server
-    Dev->>Docker: docker compose up -d
-    Docker->>Entry: 컨테이너 기동 및 스크립트 실행
-    Entry->>Volume: 기존 데이터베이스 클러스터 존재 여부 검사
-    alt 데이터 디렉터리가 비어 있는 경우 (최초 기동)
-        Entry->>Engine: 임시 인스턴스 백그라운드 구동
-        Entry->>Volume: 기본 클러스터 생성 (initdb)
-        Entry->>Entry: /docker-entrypoint-initdb.d/ 파일 스캔 (알파벳 오름차순)
-        Entry->>Engine: *.sql, *.sh 파일 순차 실행 (시드 주입)
-        Entry->>Engine: 임시 인스턴스 안전 종료
-        Entry->>Engine: 메인 포그라운드 프로세스로 DB 재기동 (5432 리슨)
-    else 기존 데이터가 존재하는 경우 (볼륨 재사용)
-        Entry->>Entry: "skipping initialization" 로그 출력
-        Entry->>Engine: 메인 포그라운드 프로세스로 바로 기동
-    end
+flowchart TD
+    Start["PostgreSQL 컨테이너 기동"] --> Check{"/var/lib/postgresql/data가<br/>비어 있는가?"}
+    Check -->|"예 (최초 기동 / down -v 후)"| Init["initdb 실행 → initdb.d/*.sql 사전순 실행"]
+    Check -->|"아니오 (기존 Named Volume 존재)"| Skip["initdb.d 건너뜀 → 기존 데이터로 즉시 기동"]
 ```
 
-핵심은 **데이터 디렉터리가 비어 있을 때 단 한 번만 실행된다**는 점입니다. 이미 한 번 초기화된 영속 볼륨이 마운트되어 있다면, 이 디렉터리에 아무리 새로운 SQL을 추가해도 엔트리포인트는 이를 건너뜁니다.
-
-### 2.2 스크립트 파일 네이밍 및 순서 제어
-
-엔트리포인트는 디렉터리 내 파일들을 **알파벳 사전 순(Ascending Lexicographical Order)**으로 정렬하여 실행합니다. 따라서 외래 키(FK) 제약조건과 확장 모듈 의존성을 고려해 숫자 접두사를 명확히 부여해야 합니다.
-
-```
-infra/docker/initdb/
-├── 01_init_extensions.sql    # uuid-ossp, pg_trgm 등 확장 모듈 활성화
-├── 02_create_tables.sql       # DDL: 테이블 및 인덱스 정의
-└── 03_seed_master_data.sql    # DML: 테스트 계정, 롤, 마스터 코드 주입
-```
-
----
-
-## 3. 멱등성(Idempotency) 보장 패턴: ON CONFLICT와 시퀀스 보정
-
-로컬 개발 중에는 볼륨을 리셋하지 않고 특정 시드 스크립트만 수동으로 재실행하거나, 마이그레이션 도구(Flyway/Liquibase)와 결합하여 실행해야 하는 상황이 빈번합니다. 스크립트가 여러 번 실행되어도 항상 일관된 상태를 보장하도록 **멱등성(Idempotency)**을 반드시 갖추어야 합니다.
-
-### 3.1 `ON CONFLICT DO NOTHING` / `DO UPDATE`
-
-PostgreSQL 9.5+부터 지원되는 UPSERT 문법을 적극 활용합니다.
+실제 동작을 확인하기 위해 `initdb/01-seed.sql`로 테이블과 2개 행을 넣은 뒤, `02-extra.sql`을 추가하고 `down`과 `down -v`의 차이를 비교했습니다.
 
 ```sql
--- 03_seed_master_data.sql
-
--- 1. 고정 UUID를 가진 기본 관리자 및 테스트 유저 주입
-INSERT INTO users (id, email, name, role, created_at, updated_at)
-VALUES 
-    ('11111111-1111-1111-1111-111111111111', 'admin@example.com', 'Admin User', 'ROLE_ADMIN', NOW(), NOW()),
-    ('22222222-2222-2222-2222-222222222222', 'developer@example.com', 'Dev User', 'ROLE_USER', NOW(), NOW())
-ON CONFLICT (email) DO UPDATE 
-SET 
-    name = EXCLUDED.name,
-    role = EXCLUDED.role,
-    updated_at = NOW();
-
--- 2. 시스템 기본 설정값 (중복 시 무시)
-INSERT INTO system_configs (config_key, config_value, description)
-VALUES 
-    ('FEATURE_FLAG_BETA', 'true', '베타 기능 활성화 여부'),
-    ('MAX_LOGIN_ATTEMPTS', '5', '로그인 최대 시도 횟수')
-ON CONFLICT (config_key) DO NOTHING;
-```
-
-### 3.2 자동 증가 PK(Sequence) 불일치 함정 방지
-
-정수형 `SERIAL` 또는 `BIGINT GENERATED ALWAYS AS IDENTITY`를 사용하는 테이블에 수동으로 ID 번호를 지정하여 시드 데이터를 넣으면 치명적인 문제가 발생합니다.
-
-> "시드 데이터는 1~10번까지 들어갔는데, 애플리케이션에서 새 데이터를 INSERT하려니 `duplicate key value violates unique constraint` 에러가 납니다!"
-{: .prompt-warning }
-
-수동 INSERT는 내부 시퀀스 카운터를 증가시키지 않기 때문입니다. 따라서 스크립트 말미에 반드시 시퀀스를 최대 ID 값으로 동기화하는 로직을 포함해야 합니다.
-
-```sql
--- 정수 ID를 수동 삽입한 경우 시퀀스 보정 (PostgreSQL 전용)
-SELECT setval(
-    pg_get_serial_sequence('categories', 'id'),
-    COALESCE((SELECT MAX(id) FROM categories), 1),
-    true
+-- initdb/01-seed.sql
+CREATE TABLE IF NOT EXISTS products (
+    id INT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    name VARCHAR(100) NOT NULL
 );
+INSERT INTO products (id, name) VALUES (1, 'keyboard'), (2, 'mouse')
+ON CONFLICT (id) DO NOTHING;
 ```
-
----
-
-## 4. 볼륨 라이프사이클과 초기화 레시피 (Makefile 패턴)
-
-앞서 언급했듯이 볼륨이 이미 존재하면 `initdb.d`는 재실행되지 않습니다. 테이블 구조를 바꾸거나 시드 데이터를 대폭 수정했을 때, 어떻게 안전하고 빠르게 DB를 리셋할 수 있을까요?
-
-### 4.1 위험한 `docker compose down -v`
-
-흔히 사용하는 `docker compose down -v`는 Compose 파일에 정의된 **모든 명명된 볼륨(Redis, Kafka, DB 등)을 전부 삭제**합니다. Redis 캐시나 로컬 S3 에뮬레이터(MinIO) 데이터까지 날아가 원치 않는 개발 중단이 발생할 수 있습니다.
-
-### 4.2 실무 권장: 정밀 리셋 스크립트
-
-프로젝트 루트의 `Makefile` 또는 `package.json`에 DB 볼륨만 타깃하여 재생성하는 레시피를 만들어두면 팀 전체의 생산성이 비약적으로 상승합니다.
-
-```makefile
-# Makefile
-.PHONY: db-up db-down db-reset db-seed-only
-
-# DB 컨테이너만 백그라운드 기동
-db-up:
-	docker compose up -d postgres
-
-# DB 컨테이너 중지
-db-down:
-	docker compose stop postgres
-
-# DB 볼륨만 완전히 날리고 클린 상태로 재초기화
-db-reset:
-	@echo "==> PostgreSQL 컨테이너 및 볼륨 초기화 시작..."
-	docker compose rm -s -f -v postgres
-	docker volume rm -f myproject_postgres_data
-	docker compose up -d postgres
-	@echo "==> 최신 시드 데이터로 DB가 재구성되었습니다."
-
-# 실행 중인 DB에 시드 스크립트만 강제로 재적용 (멱등 SQL 덕분에 안전)
-db-reseed:
-	@echo "==> 시드 데이터 수동 재주입..."
-	docker compose exec -T postgres psql -U app_user -d app_db < infra/docker/initdb/03_seed_master_data.sql
-```
-
-{: .prompt-tip }
-> `docker compose rm -s -f -v <서비스명>`을 사용하면 해당 컨테이너를 강제 정지(-s, -f)하고 익명 볼륨(-v)까지 한 번에 정리할 수 있습니다. 명명된 볼륨(Named Volume)은 `docker volume rm`으로 명시 삭제합니다.
-
----
-
-## 5. Docker Compose Watch: 이미지 재빌드 없는 실시간 핫 리로드
-
-시드 데이터와 DB 환경을 정비했더라도 백엔드 앱 개발 중에 사소한 설정 변경이나 정적 파일 수정이 발생할 때마다 `docker compose build && docker compose up`을 반복하는 것은 막대한 시간 낭비입니다.
-
-Docker Compose v2.22부터 정식 도입된 **Compose Watch (`develop: watch`)**는 로컬 파일시스템의 변경 이벤트를 감지하여 컨테이너 내부로 즉각적인 동기화(Sync) 또는 프로세스 재시작(Restart)을 트리거합니다.
-
-### 5.1 바인드 마운트(Bind Mount) vs Compose Watch
-
-기존 로컬 개발에서 흔히 쓰던 볼륨 바인드 마운트(`volumes: - .:/app`)는 macOS/Windows 환경에서 VirtioFS/gRPC-FUSE 레이어로 인한 **느린 파일 I/O 속도**와 **컨테이너 내부와 호스트 간 파일 권한(UID/GID) 불일치** 문제를 야기했습니다.
-
-Compose Watch는 파일 감시 이벤트를 Compose 데몬이 중계하여 필요한 파일만 컨테이너 가상 파일시스템에 네이티브 속도로 주입합니다.
-
-```mermaid
-flowchart LR
-    subgraph Host ["호스트 개발 환경 (macOS / Linux)"]
-        Src["소스 코드 (.java, .ts, .py)"]
-        Conf["설정 파일 (application.yml, .env)"]
-        Seed["시드 스크립트 (initdb/*.sql)"]
-    end
-    subgraph Watcher ["Docker Compose Watch Engine"]
-        Engine["develop: watch 이벤트 감지"]
-    end
-    subgraph Containers ["Docker 컨테이너"]
-        App["App Container (Spring/Node)"]
-        DB["PostgreSQL Container"]
-    end
-    Src -->|"Action: sync (즉시 파일 덮어쓰기)"| Engine
-    Conf -->|"Action: sync + restart"| Engine
-    Engine -->|"핫 싱크"| App
-    Engine -->|"설정 변경 감지 시 컨테이너 재시작"| App
-```
-
-### 5.2 3가지 Watch Action 완벽 비교
-
-| Action | 동작 설명 | 주 사용 케이스 |
-| :--- | :--- | :--- |
-| **`sync`** | 변경된 호스트 파일을 컨테이너의 지정 경로로 1:1 즉각 덮어씁니다. | 프론트엔드 정적 리소스, 핫 리로딩 지원 언어 소스, 템플릿 |
-| **`sync+restart`** | 파일을 동기화한 뒤 컨테이너 프로세스를 자동으로 안전하게 재시작합니다. | `application.yml`, `.env`, 서버 설정 파일 변경 시 |
-| **`rebuild`** | 변경 감지 시 이미지를 백그라운드에서 다시 빌드하고 컨테이너를 교체합니다. | `package.json`, `build.gradle`, `pom.xml`, `Dockerfile` |
-
-### 5.3 실무 표준 `compose.yaml` 통합 설정
-
-다음은 PostgreSQL 시드 데이터 자동 주입과 백엔드 애플리케이션의 Compose Watch를 결합한 프로덕션급 로컬 개발 템플릿입니다.
 
 ```yaml
 # compose.yaml
 services:
   postgres:
     image: postgres:17-alpine
-    container_name: local-postgres
-    restart: unless-stopped
     environment:
-      POSTGRES_DB: app_db
-      POSTGRES_USER: app_user
-      POSTGRES_PASSWORD: app_secure_password
-      PGDATA: /var/lib/postgresql/data/pgdata
-    ports:
-      - "5432:5432"
+      POSTGRES_DB: shop
+      POSTGRES_USER: shopuser
+      POSTGRES_PASSWORD: secret
     volumes:
-      - postgres_data:/var/lib/postgresql/data
-      - ./infra/docker/initdb:/docker-entrypoint-initdb.d:ro
+      - shop_pg:/var/lib/postgresql/data
+      - ./initdb:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U app_user -d app_db"]
-      interval: 5s
-      timeout: 5s
-      retries: 5
-
-  backend:
-    build:
-      context: .
-      dockerfile: Dockerfile.dev
-    container_name: local-backend
-    ports:
-      - "8080:8080"
-      - "5005:5005" # 원격 디버깅 포트
-    environment:
-      SPRING_PROFILES_ACTIVE: local
-      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/app_db
-      SPRING_DATASOURCE_USERNAME: app_user
-      SPRING_DATASOURCE_PASSWORD: app_secure_password
-    depends_on:
-      postgres:
-        condition: service_healthy
-    develop:
-      watch:
-        # 1. 의존성 파일 변경 시 이미지 자동 재빌드
-        - action: rebuild
-          path: ./build.gradle
-        - action: rebuild
-          path: ./settings.gradle
-
-        # 2. 설정 파일 변경 시 동기화 후 컨테이너 재시작
-        - action: sync+restart
-          path: ./src/main/resources/application-local.yml
-          target: /app/src/main/resources/application-local.yml
-
-        # 3. 소스 코드 수정 시 즉시 동기화 (앱 내 Spring DevTools 등이 핫스왑 처리)
-        - action: sync
-          path: ./src/main/java
-          target: /app/src/main/java
-          ignore:
-            - "**/.*"
-            - "**/*.class"
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U shopuser -d shop"]
+      interval: 2s
+      timeout: 3s
+      retries: 10
 
 volumes:
-  postgres_data:
+  shop_pg:
 ```
 
-### 5.4 실행 및 개발 루프 확인
-
-이제 터미널에서 다음 단 한 줄의 명령어로 개발 환경을 기동합니다.
-
 ```bash
-docker compose watch
+# 1) 최초 기동 (빈 볼륨): 01-seed.sql 적용 -> 2행
+docker compose up -d --wait
+docker compose exec -T postgres psql -U shopuser -d shop -c "SELECT * FROM products;"
+
+# 2) 02-extra.sql 추가 후 볼륨 유지 재시작 (down && up): 여전히 2행!
+echo "INSERT INTO products (id, name) VALUES (3, 'monitor') ON CONFLICT (id) DO NOTHING;" > initdb/02-extra.sql
+docker compose down && docker compose up -d --wait
+docker compose exec -T postgres psql -U shopuser -d shop -c "SELECT * FROM products;"
+
+# 3) 볼륨 삭제 후 재기동 (down -v && up): 02-extra.sql까지 적용 -> 3행
+docker compose down -v && docker compose up -d --wait
+docker compose exec -T postgres psql -U shopuser -d shop -c "SELECT * FROM products;"
 ```
 
 ```text
-[+] Running 3/3
- ✔ Network myproject_default     Created
- ✔ Container local-postgres       Healthy
- ✔ Container local-backend        Started
-Watch enabled for service "backend"
-Syncing src/main/java to /app/src/main/java...
-[backend] Reloading application due to file changes...
+# 1차 기동 (빈 볼륨) & 2차 기동 (down && up — initdb.d 미실행)
+ id |   name
+----+----------
+  1 | keyboard
+  2 | mouse
+(2 rows)
+
+# 3차 기동 (down -v && up — 볼륨 초기화 후 재실행)
+ id |   name
+----+----------
+  1 | keyboard
+  2 | mouse
+  3 | monitor
+(3 rows)
 ```
 
-소스를 수정하고 저장(`Cmd + S`)하는 즉시 별도의 `docker build` 없이 코드가 컨테이너 내부로 전송되어 1~2초 내에 변경 사항이 반영됩니다.
+`down -v` 없이 새 시드 파일을 추가하면 반영되지 않으며, 반대로 `down -v`를 실행하면 기존 로컬 데이터가 모두 초기화됩니다.
 
----
+## 멱등 시드 패턴과 Flyway·Spring 연동 경계
 
-## 6. 시드 데이터 관리 시 주의해야 할 3가지 원칙
+시드 스크립트를 수동 재실행하거나 Spring Boot 초기화와 함께 쓸 때는 `INSERT ... ON CONFLICT DO NOTHING`(또는 `DO UPDATE`)으로 **멱등성(Idempotency)**을 보장해야 중복 키 오류를 막을 수 있습니다. 자동 증가 시퀀스(`SERIAL`/`IDENTITY`)에 명시적 ID를 넣었다면 다음처럼 시퀀스 값도 함께 보정해 줍니다.
 
-1. **실 운영 데이터 덤프 직접 사용 금지:**
-   - 마이그레이션 테스트라는 명목으로 프로덕션 DB 덤프를 로컬 시드에 넣으면 개인정보보호법 위반 및 보안 유출 사고로 이어집니다.
-   - 반드시 Faker 라이브러리나 스크립트를 통해 생성된 가명/익명 더미 데이터만 버전 관리(`git`) 대상에 포함해야 합니다.
-2. **시드 데이터 파일의 읽기 전용(`:ro`) 마운트:**
-   - Compose 설정에서 `./infra/docker/initdb:/docker-entrypoint-initdb.d:ro`와 같이 반드시 읽기 전용 플래그를 붙여 컨테이너 내부 프로세스가 호스트의 원본 SQL을 오염시키는 사고를 차단합니다.
-3. **최소 유효 시드 세트(Minimal Viable Seed) 유지:**
-   - 로컬 부팅 속도를 위해 시드 데이터는 수십만 건의 빅데이터가 아닌, 핵심 비즈니스 플로우(가입, 결제, 상품 조회)를 온전히 테스트할 수 있는 최소 단위(수십~수백 건)로 경량화하여 유지해야 합니다.
+```sql
+SELECT setval(
+  pg_get_serial_sequence('products', 'id'),
+  COALESCE((SELECT MAX(id) FROM products), 1),
+  true
+);
+```
 
----
+- **단순 로컬 더미 데이터**: `initdb.d` + `docker compose down -v` 조합이 빠르고 가볍습니다.
+- **버전 관리가 필요한 스키마·시드**: [Docker Compose depends_on과 healthcheck를 활용한 서비스 기동 순서 제어](/posts/docker-compose-depends-on-healthy/)의 Flyway 체이닝이나 [Spring Boot와 Docker Compose로 멱등 시드 데이터 구성하기](/posts/spring-boot-docker-compose-idempotent-seed-data/) 패턴을 사용합니다.
 
-## 7. 마치며
+## Docker Compose Watch(develop.watch)로 재빌드 없이 반영하기
 
-로컬 개발 환경의 성숙도는 팀의 전체 개발 속도와 온보딩 비용을 결정하는 중요한 척도입니다. 
+로컬에서 프론트엔드 정적 파일이나 경량 컨테이너 앱을 수정할 때마다 `docker compose up --build`를 반복하는 대신, Compose의 **`develop.watch`** 블록을 선언하고 `docker compose watch`(또는 `docker compose up --watch`)를 실행하면 파일 변경 유형에 따라 자동 동기화·재빌드가 동작합니다.
 
-`/docker-entrypoint-initdb.d/`를 통한 인프라 레벨의 멱등 시드 주입과 Docker Compose Watch의 핫 리로드를 결합하면, 신규 입사자도 `git clone` 후 명령어 한 줄로 완벽히 격리되고 실시간 반응하는 개발 환경을 손에 쥐게 됩니다. 아직도 수동 INSERT와 이미지 전체 재빌드로 시간을 소모하고 있다면, 오늘 소개한 구성을 여러분의 팀 프로젝트에 즉시 적용해 보시길 권장합니다.
+| `action` 유형 | 동작 방식 | 적합한 변경 대상 |
+| :--- | :--- | :--- |
+| `sync` | 변경된 호스트 파일을 실행 중인 컨테이너로 즉시 복사 | 정적 HTML/CSS, 핫 리로드 지원 소스 코드 |
+| `sync+restart` | 파일 복사 후 대상 컨테이너만 재시작 | 설정 파일(`nginx.conf`, `application.yml`) |
+| `sync+exec` | 파일 복사 후 지정한 컨테이너 명령 실행 | 캐시 클리어, 코드 생성 명령 |
+| `rebuild` | 이미지 재빌드 후 컨테이너 교체 | `Dockerfile`, `build.gradle.kts`, `package.json` |
+
+실제 Compose v5.7.1에서 `build: .`와 `develop.watch`를 선언하고 `docker compose watch`로 `src/index.html`을 수정(`v1 → v2`)했을 때 컨테이너 내부 파일이 즉시 동기화되는지 검증했습니다. (`action: rebuild`를 사용하려면 반드시 서비스에 `build:` 섹션이 있어야 합니다.)
+
+```dockerfile
+# Dockerfile
+FROM nginx:1.30-alpine
+COPY src/ /usr/share/nginx/html/
+```
+
+```yaml
+# compose.yaml (develop.watch 예시)
+services:
+  web:
+    build: .
+    develop:
+      watch:
+        - action: sync
+          path: ./src
+          target: /usr/share/nginx/html
+        - action: rebuild
+          path: ./Dockerfile
+```
+
+```bash
+docker compose up -d --build
+docker compose watch --no-up
+# 다른 터미널에서 src/index.html을 "<h1>hello v2</h1>"로 수정 후 확인
+docker compose exec -T web cat /usr/share/nginx/html/index.html
+```
+
+```text
+Watch enabled
+Syncing service "web" after 1 changes were detected
+
+<h1>hello v2</h1>
+```
+
+단순 Bind Mount와 달리 `develop.watch`는 `.dockerignore` 규칙을 존중하고 필요한 경로만 선별 동기화하므로, `node_modules`나 `build/` 같은 대용량 디렉터리가 macOS VirtioFS 성능을 떨어뜨리는 문제를 줄일 수 있습니다. 반대로 컴파일이 필요한 JVM 백엔드 서비스는 컨테이너 안에서 `watch`로 매번 빌드하기보다 호스트 IDE에서 실행하고 DB·캐시만 Compose로 분리하는 편이 여전히 빠릅니다.
+
+## 운영 및 로컬 초기화 체크리스트
+
+- **시드 SQL은 읽기 전용(`:ro`) 마운트**: `./initdb:/docker-entrypoint-initdb.d:ro`로 컨테이너가 호스트 SQL 파일을 덮어쓰지 못하게 합니다.
+- **초기화 명령을 Makefile·스크립트로 문서화**: `make db-reset`에 `docker compose down -v && docker compose up -d --wait`를 묶어 팀원이 볼륨 잔존으로 혼동하지 않게 합니다.
+- **프로덕션 DB에 `initdb.d` 시드 금지**: 더미 계정·테스트 데이터 파일은 프로덕션 이미지나 운영 배포 매니페스트에서 완전히 분리합니다.
+
+## 참고 자료
+
+- [Docker Hub — Official PostgreSQL Image (`Initialization scripts`)](https://hub.docker.com/_/postgres)
+- [Docker 공식 문서 — Use Compose Watch (`develop.watch`)](https://docs.docker.com/compose/how-tos/file-watch/)

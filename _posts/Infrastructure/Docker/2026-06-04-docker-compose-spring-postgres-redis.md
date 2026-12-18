@@ -1,278 +1,150 @@
 ---
 title: "Docker Compose를 활용한 로컬 개발 환경 구축 (Spring Boot, PostgreSQL, Redis)"
-description: "신규 입사자 온보딩부터 로컬 통합 테스트까지, Spring Boot에 필요한 PostgreSQL과 Redis를 Docker Compose v2로 표준화하고 안전하게 격리·구축하는 실무 템플릿과 노하우를 다룹니다."
+description: "팀원 간 DB 버전 불일치와 포트 충돌을 줄이기 위해 Docker Compose로 PostgreSQL 17과 Redis 7을 .env·헬스체크 기반으로 표준화하고 Spring Boot 로컬 프로파일과 연동합니다."
 date: 2026-06-04 12:00:00 +0900
 tags: [docker, docker-compose, spring-boot, postgresql, redis]
 alt_url: /en/posts/docker-compose-spring-postgres-redis/
 mermaid: true
 ---
 
-> 팀원마다 다른 DB 버전과 설정으로 인한 "내 로컬에서는 되는데요?" 문제를 해결하기 위해, Docker Compose v2(`compose.yaml`)를 활용하여 Spring Boot, PostgreSQL, Redis 로컬 개발 환경을 단 한 번의 명령어로 표준화하고 안전하게 격리·구축하는 실무 전략을 정리합니다.
+> 팀원마다 로컬에 직접 설치한 PostgreSQL·Redis 버전과 포트가 다르면 SQL 문법 차이나 포트 충돌 때문에 온보딩과 테스트가 계속 어긋납니다. 애플리케이션은 IDE에서 직접 실행해 디버깅 속도를 유지하고, PostgreSQL 17과 Redis 7만 Docker Compose로 격리·표준화하는 구성을 로컬에서 확인했습니다.
 
----
+> 본 글의 구성과 실행 결과는 Docker Engine `29.9.3`, Docker Compose `v5.7.1`, `postgres:17-alpine` (PostgreSQL `17.12`), `redis:7-alpine` 환경에서 확인했습니다.
+{: .prompt-info }
 
-## 1. "내 로컬에선 되는데요": 로컬 개발 환경의 파편화 문제
+## 로컬 인프라만 컨테이너로 분리하는 아키텍처
 
-팀에 새로운 동료가 합류하거나 기존 프로젝트를 새로운 머신에 세팅할 때 흔히 겪는 광경이 있습니다.
-
-- 어떤 팀원은 Homebrew로 설치한 PostgreSQL 15를 사용하고, 다른 팀원은 과거 프로젝트에서 쓰던 17 버전을 그대로 띄워 둡니다.
-- 버전 간 사소한 SQL 문법 차이(예: JSON 연산자, UUID 생성 함수)나 기본 콜레이션(Collation) 차이로 인해 로컬 테스트 결과가 달라집니다.
-- 로컬 머신 백그라운드에 이미 실행 중인 Redis 데몬과 포트(6379)가 충돌하여 애플리케이션 기동이 실패합니다.
-- 설정 파일(`application.yml`)에 제각각 다른 로컬 계정 정보와 비밀번호를 하드코딩해 두었다가 실수로 커밋하는 사고가 일어납니다.
-
-이러한 **환경 불일치(Environment Drift)**는 온보딩 시간을 늘릴 뿐 아니라, 코드 리뷰와 로컬 디버깅 비용을 크게 증가시킵니다. 인프라를 코드(IaC)로 관리하는 철학은 클라우드 프로덕션뿐만 아니라 **로컬 개발 환경**에서도 동일하게 적용되어야 합니다.
-
-Docker Compose는 다중 컨테이너 환경을 선언적 명세서로 정의하여, 신규 입사자도 `docker compose up -d` 명령어 단 한 줄로 10초 만에 프로덕션과 동일한 버전의 격리된 인프라를 구축할 수 있게 해줍니다.
-
----
-
-## 2. 전체 아키텍처 및 네트워크 통신 구조
-
-로컬 개발 환경에서는 보통 IDE(IntelliJ 등)에서 Spring Boot 애플리케이션을 직접 실행하고, 외부 의존성인 PostgreSQL과 Redis만 컨테이너로 격리하여 띄우는 구성을 선호합니다. 코드 수정 시 빠른 핫 리로딩(Live Reload)과 IDE 디버거를 그대로 활용하기 위해서입니다.
+로컬 개발 단계에서 Spring Boot 애플리케이션까지 컨테이너 안에 넣어 두면 코드 한 줄을 고칠 때마다 이미지를 다시 빌드해야 해 개발 루프가 느려집니다. 반면 데이터베이스와 캐시만 Docker Compose로 띄우고 애플리케이션은 IntelliJ 같은 호스트 IDE에서 실행하면 **빠른 디버깅·핫 리로드**와 **팀 전체 동일한 DB 버전** 두 가지를 동시에 얻을 수 있습니다.
 
 ```mermaid
 flowchart TD
-    subgraph Host["Host Machine (macOS / Linux / Windows)"]
-        Dev["개발자 IDE (IntelliJ IDEA)"]
-        Spring["Spring Boot App (Local Port: 8080)"]
-        Dev -->|"디버깅 & 실행"| Spring
+    subgraph Host["호스트 머신 (IDE)"]
+        App["Spring Boot (localhost:8080)"]
     end
-    subgraph DockerEnv["Docker Compose (local-network)"]
-        direction TB
-        PG["PostgreSQL 17 Container<br/>(local-postgres:5432)"]
-        RD["Redis 7 Container<br/>(local-redis:6379)"]
-        VolPG[("postgres_data<br/>(Named Volume)")]
-        VolRD[("redis_data<br/>(Named Volume)")]
-        PG --- VolPG
-        RD --- VolRD
+    subgraph Compose["Docker Compose (기본 브리지 네트워크)"]
+        PG["PostgreSQL 17<br/>(127.0.0.1:15432 -> 5432)"]
+        RD["Redis 7<br/>(127.0.0.1:16379 -> 6379)"]
+        V1[("pg_data")]
+        V2[("redis_data")]
+        PG --- V1
+        RD --- V2
     end
-    Spring -->|"localhost:5432 (JDBC URL)"| PG
-    Spring -->|"localhost:6379 (Lettuce Driver)"| RD
-    style Host fill:#e8f4fd,stroke:#2b7de9,stroke-width:2px;
-    style DockerEnv fill:#eef9f0,stroke:#2e7d32,stroke-width:2px;
+    App -->|"JDBC"| PG
+    App -->|"Lettuce"| RD
 ```
 
-컨테이너들은 Docker 브리지 네트워크(`local-network`) 내부에서 안전하게 격리되며, 호스트 머신의 Spring Boot 애플리케이션이 접근할 수 있도록 지정된 포트(5432, 6379)로 포트 포워딩됩니다. 또한 컨테이너가 내려가더라도 개발 데이터가 유실되지 않도록 **네임드 볼륨(Named Volume)**으로 데이터를 영속화합니다.
+포트 매핑은 반드시 `127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432`처럼 루프백 주소에 바인딩해 같은 Wi-Fi나 사내 망의 다른 기기에서 로컬 개발 DB에 접근하지 못하도록 차단합니다.
 
----
+## .env.example 분리와 포트 충돌 방지
 
-## 3. 환경변수 분리와 유연한 포트 관리 (`.env`)
-
-Compose 파일을 작성할 때 접속 계정이나 포트 번호를 직접 하드코딩하는 것은 피해야 합니다. 다른 프로세스와의 포트 충돌을 피하기 위해 포트를 변경해야 하거나, 개발자마다 민감한 정보를 다르게 관리해야 할 수 있기 때문입니다.
-
-Compose v2는 프로젝트 루트에 위치한 `.env` 파일을 자동으로 읽어 환경변수로 치환합니다.
-
-### 3.1 `.env.example` 템플릿 정의
-
-저장소(Git)에는 실제 비밀번호가 포함된 `.env` 대신, 기본값이 정의된 템플릿 파일(`.env.example`)을 커밋합니다.
+Git 저장소에는 기본값이 담긴 `.env.example`만 커밋하고, 실제 작업용 `.env`는 `.gitignore`에 추가합니다. 이미 호스트에 5432·6379 포트를 쓰는 다른 프로젝트가 떠 있다면 `.env`에서 호스트 포트만 바꿔 충돌을 피할 수 있습니다.
 
 ```ini
-# PostgreSQL Configuration
-POSTGRES_HOST_PORT=5432
+# .env.example (Git 커밋 대상)
+POSTGRES_HOST_PORT=15432
 POSTGRES_DB=app_dev
 POSTGRES_USER=app_user
-POSTGRES_PASSWORD=local_secret_password!
+POSTGRES_PASSWORD=local_dev_pw
 
-# Redis Configuration
-REDIS_HOST_PORT=6379
-REDIS_PASSWORD=local_redis_secret!
+REDIS_HOST_PORT=16379
+REDIS_PASSWORD=local_redis_pw
 ```
 
-> `.env` 파일은 실제 동작에 쓰이는 민감 정보를 담을 수 있으므로 반드시 `.gitignore`에 등록해야 합니다. 신규 작업자는 `cp .env.example .env` 명령어로 복사한 후 로컬 환경에 맞게 조정하도록 유도합니다.
-{: .prompt-warning }
+`.env` 파일은 `compose.yaml` 내부의 `${VAR}` 치환에 쓰이며 컨테이너 환경변수로 자동 주입되지 않습니다. `.env`·`env_file`·`environment` 우선순위와 `secrets`의 차이는 [Docker Compose .env·env_file 우선순위와 secrets 주입](/posts/docker-compose-env-precedence-and-secrets/)에서 상세히 다뤘습니다.
 
----
+## 표준 compose.yaml 구성과 로컬 기동 실측
 
-## 4. 실전 `compose.yaml` 표준 구성
-
-Compose 스펙이 정식 표준화되면서 구형 하이픈 표기법(`docker-compose.yml`) 대신 **`compose.yaml`**이 공식 권장 파일명으로 채택되었습니다. 최신 Compose v2 사양에 맞춘 완성형 파일입니다.
+파일명은 Compose Specification 표준인 `compose.yaml`을 사용하며, `version:` 최상위 키는 생략합니다.
 
 ```yaml
+# compose.yaml
 services:
   postgres:
     image: postgres:17-alpine
-    container_name: local-postgres
-    restart: unless-stopped
-    environment:
-      POSTGRES_DB: ${POSTGRES_DB:-app_dev}
-      POSTGRES_USER: ${POSTGRES_USER:-app_user}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local_secret_password!}
-      TZ: Asia/Seoul
     ports:
-      - "${POSTGRES_HOST_PORT:-5432}:5432"
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    networks:
-      - local-network
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-app_user} -d ${POSTGRES_DB:-app_dev}"]
-      interval: 5s
-      timeout: 5s
-      retries: 5
-      start_period: 10s
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 2s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - pg_data:/var/lib/postgresql/data
 
   redis:
     image: redis:7-alpine
-    container_name: local-redis
-    restart: unless-stopped
-    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:-local_redis_secret!}", "--appendonly", "yes"]
     ports:
-      - "${REDIS_HOST_PORT:-6379}:6379"
-    volumes:
-      - redis_data:/data
-    networks:
-      - local-network
+      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD}", "--appendonly", "yes"]
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli -a ${REDIS_PASSWORD:-local_redis_secret!} ping | grep PONG"]
-      interval: 5s
+      test: ["CMD-SHELL", "REDISCLI_AUTH=${REDIS_PASSWORD} redis-cli ping | grep -q PONG"]
+      interval: 2s
       timeout: 3s
       retries: 5
-      start_period: 5s
-
-networks:
-  local-network:
-    driver: bridge
+    volumes:
+      - redis_data:/data
 
 volumes:
-  postgres_data:
-    name: local_postgres_data
+  pg_data:
   redis_data:
-    name: local_redis_data
 ```
 
-### 핵심 설계 포인트 분석
-
-1. **변수 기본값(`:-`) 문법**:
-   `${POSTGRES_DB:-app_dev}`처럼 콜론-하이픈 문법을 사용하면, 로컬 머신에 `.env` 파일이 없거나 환경변수가 비어 있더라도 안정적으로 기본값을 적용하여 컨테이너가 즉시 뜹니다.
-
-2. **Alpine 경량 베이스 이미지**:
-   `postgres:17-alpine`과 `redis:7-alpine`을 사용하여 이미지 다운로드 속도를 단축하고 로컬 디스크 낭비를 줄였습니다.
-
-3. **신뢰성 있는 헬스체크(Healthcheck)**:
-   - PostgreSQL: 단순히 포트 오픈 여부만 확인하는 것이 아니라, 내부 유틸리티인 `pg_isready`를 사용해 실제 데이터베이스 쿼리 수신 준비가 끝났는지 검증합니다.
-   - Redis: `redis-cli ping`에 비밀번호 인증 옵션(`-a`)을 함께 전달하여 인증 상태까지 점검합니다.
-
-4. **네임드 볼륨 네이밍 명시**:
-   `volumes.postgres_data.name` 속성을 명시적으로 지정하여, 프로젝트 디렉터리 경로가 변경되어도 볼륨 이름이 일관되게 유지되도록 보장합니다.
-
----
-
-## 5. Spring Boot `application-local.yml` 연동
-
-Docker 인프라가 준비되었다면, 로컬 프로파일(`local`)에서 동작할 Spring Boot 설정을 맞춥니다.
-
-`src/main/resources/application-local.yml`:
-
-```yaml
-spring:
-  config:
-    activate:
-      on-profile: local
-
-  datasource:
-    url: jdbc:postgresql://localhost:${POSTGRES_HOST_PORT:5432}/${POSTGRES_DB:app_dev}
-    username: ${POSTGRES_USER:app_user}
-    password: ${POSTGRES_PASSWORD:local_secret_password!}
-    driver-class-name: org.postgresql.Driver
-    hikari:
-      pool-name: LocalHikariPool
-      maximum-pool-size: 10
-      minimum-idle: 5
-      connection-timeout: 30000
-
-  jpa:
-    hibernate:
-      ddl-auto: update
-    show-sql: true
-    properties:
-      hibernate:
-        format_sql: true
-        default_batch_fetch_size: 100
-
-  data:
-    redis:
-      host: localhost
-      port: ${REDIS_HOST_PORT:6379}
-      password: ${REDIS_PASSWORD:local_redis_secret!}
-      timeout: 3000ms
-      lettuce:
-        pool:
-          max-active: 8
-          max-idle: 8
-          min-idle: 2
-```
-
-> Spring Boot 3.1 이상에서는 `spring-boot-docker-compose` 모듈을 의존성에 추가할 수도 있습니다. 이 경우 애플리케이션 시작 시 IDE가 `compose.yaml`을 감지하여 자동으로 컨테이너를 올리고, 데이터소스 URL과 비밀번호를 스프링 컨텍스트에 자동 바인딩(Service Connection)해 주는 편의 기능을 제공합니다.
-{: .prompt-tip }
-
----
-
-## 6. 구동 검증 및 운영 노하우
-
-### 6.1 컨테이너 기동 및 상태 확인
-
-프로젝트 루트에서 다음 명령어를 실행하여 서비스를 백그라운드로 띄웁니다.
+`docker compose up -d --wait`를 실행하면 Compose가 두 서비스의 `healthcheck`가 모두 `healthy`가 될 때까지 기다린 뒤 프롬프트를 반환합니다.
 
 ```bash
-# 1. 환경변수 파일 복사 (최초 1회)
 cp .env.example .env
-
-# 2. 백그라운드 모드로 전체 컨테이너 기동
-docker compose up -d
-
-# 3. 컨테이너 헬스체크 및 포트 매핑 확인
-docker compose ps
+docker compose up -d --wait
+docker compose ps --format 'table {{.Service}}\t{{.Status}}\t{{.Ports}}'
+docker compose exec -T postgres psql -U app_user -d app_dev -c "SELECT version();"
+docker compose exec -T -e REDISCLI_AUTH=local_redis_pw redis redis-cli ping
 ```
-
-실행 후 터미널 출력 결과:
 
 ```text
-NAME             IMAGE                COMMAND                  SERVICE    CREATED          STATUS                    PORTS
-local-postgres   postgres:17-alpine   "docker-entrypoint.s…"   postgres   12 seconds ago   Up 11 seconds (healthy)   0.0.0.0:5432->5432/tcp
-local-redis      redis:7-alpine       "docker-entrypoint.s…"   redis      12 seconds ago   Up 11 seconds (healthy)   0.0.0.0:6379->6379/tcp
+✔ Container w2-04-redis-1    Healthy   2.2s
+✔ Container w2-04-postgres-1 Healthy   2.7s
+
+SERVICE    STATUS                   PORTS
+postgres   Up 2 seconds (healthy)   127.0.0.1:15432->5432/tcp
+redis      Up 2 seconds (healthy)   127.0.0.1:16379->6379/tcp
+
+PostgreSQL 17.12 on aarch64-unknown-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit
+PONG
 ```
 
-`STATUS` 열에 `(healthy)` 표시가 정상적으로 나타나면 애플리케이션이 연결을 맺을 준비가 완료된 것입니다.
+## Spring Boot application-local.yml 연동
 
----
+호스트 IDE에서 실행하는 Spring Boot(`local` 프로파일)는 `.env`와 동일한 기본값·환경변수 치환을 사용해 `127.0.0.1` 포트로 접속합니다.
 
-### 6.2 실무 트러블슈팅 가이드
-
-#### Q1. 로컬에 이미 설치된 PostgreSQL/Redis 때문에 포트가 충돌하는 경우
-
-기존 데몬을 종료하기 곤란한 상황이라면, `compose.yaml`을 수정할 필요 없이 로컬의 `.env` 파일에서 호스트 포트 번호만 변경하면 됩니다.
-
-```ini
-# .env 수정 예시
-POSTGRES_HOST_PORT=15432
-REDIS_HOST_PORT=16379
+```yaml
+# src/main/resources/application-local.yml
+spring:
+  datasource:
+    url: jdbc:postgresql://127.0.0.1:${POSTGRES_HOST_PORT:15432}/${POSTGRES_DB:app_dev}
+    username: ${POSTGRES_USER:app_user}
+    password: ${POSTGRES_PASSWORD:local_dev_pw}
+  data:
+    redis:
+      host: 127.0.0.1
+      port: ${REDIS_HOST_PORT:16379}
+      password: ${REDIS_PASSWORD:local_redis_pw}
 ```
 
-컨테이너 내부 포트(5432, 6379)는 유지된 채 호스트 노출 포트만 변경되므로 Spring Boot 설정과 충돌 없이 공존할 수 있습니다.
+Spring Boot에 `spring-boot-docker-compose` 의존성을 추가하면 앱 기동 시 루트의 `compose.yaml`을 자동 감지해 연결 정보를 주입할 수도 있습니다. 다만 팀에서 여러 프로젝트를 동시에 띄우거나 커스텀 포트(`.env`)를 자주 바꾼다면 위처럼 명시적인 `application-local.yml`을 유지하는 편이 동작 예측에 유리합니다.
 
-#### Q2. 스키마 변경이나 테스트 데이터 오염으로 DB를 완전히 초기화하고 싶을 때
+반대로 자동화 통합 테스트(JUnit 5)에서는 로컬 상주 Compose 스택을 그대로 공유하면 이전 테스트가 남긴 레코드 때문에 테스트 간 간섭이 생기기 쉽습니다. CI와 통합 테스트 격리가 목적이라면 상주 Compose 대신 Testcontainers(`@ServiceConnection`)로 테스트 실행마다 깨끗한 임시 컨테이너를 띄우는 편이 안전합니다.
 
-컨테이너를 단순히 재시작하는 것만으로는 네임드 볼륨에 저장된 데이터가 초기화되지 않습니다. 볼륨 삭제 옵션(`-v` 또는 `--volumes`)을 함께 주어 깨끗하게 리셋합니다.
+## 운영 및 팀 협업 체크리스트
 
-```bash
-# 컨테이너 및 네임드 볼륨 완전 삭제
-docker compose down -v
+- **루프백(`127.0.0.1`) 바인딩 기본화**: `5432:5432` 대신 `127.0.0.1:15432:5432`로 열어 외부 네트워크 노출을 차단합니다.
+- **데이터 초기화 명령 구분**: 단순 종료는 `docker compose down`(볼륨 유지), 스키마·테스트 데이터를 처음부터 초기화할 때만 `docker compose down -v`(볼륨 삭제)를 사용합니다.
+- **보조 도구(pgAdmin, Prometheus 등) 분리**: 로컬 스택이 무거워지면 [Docker Compose Profiles와 Override를 활용한 로컬 개발 환경 분리](/posts/docker-compose-profiles-override/)처럼 `profiles`로 선택적 기동을 분리합니다.
 
-# 깨끗한 상태에서 신규 기동
-docker compose up -d
-```
+## 참고 자료
 
-> `docker compose down -v`는 네임드 볼륨(`local_postgres_data`, `local_redis_data`)을 디스크에서 영구적으로 삭제합니다. 보존해야 하는 로컬 테스트 데이터가 있다면 사전에 덤프를 백업해 두어야 합니다.
-{: .prompt-warning }
-
----
-
-## 7. 마치며
-
-로컬 인프라를 일관되게 관리하는 것은 개발팀의 기본적인 생산성을 지키는 핵심 발판입니다. 
-
-1. `compose.yaml`을 통해 데이터베이스와 캐시의 메이저 버전을 명시적으로 통일하고,
-2. `.env` 파일을 통해 보안과 유연한 포트 매핑을 보장하며,
-3. 헬스체크와 네임드 볼륨으로 기동 신뢰성과 데이터 영속성을 확보했습니다.
-
-이제 새로 합류하는 팀원에게 "README에 적힌 Docker Compose 명령어 한 줄 실행하고 Spring Boot를 실행해 보세요"라는 명쾌한 안내만으로 온보딩 과정을 끝마칠 수 있습니다.
+- [Docker 공식 문서 — Compose File Reference](https://docs.docker.com/reference/compose-file/)
+- [Docker 공식 문서 — `docker compose up --wait`](https://docs.docker.com/reference/cli/docker/compose/up/)
+- [Spring Boot 공식 문서 — Docker Compose Support](https://docs.spring.io/spring-boot/reference/features/dev-services.html#features.dev-services.docker-compose)

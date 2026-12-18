@@ -1,275 +1,113 @@
 ---
 title: "Building multi-arch ARM64 and AMD64 images with Docker Buildx"
-description: "Fix exec format error across Apple Silicon and x86_64 servers with Docker Buildx, OCI manifest lists, cross-compilation, and GitHub Actions caching."
+description: "Fix exec format error across Apple Silicon and x86_64 servers by building multi-platform OCI images with Docker Buildx and $BUILDPLATFORM cross-builds."
 date: 2026-06-13 12:00:00 +0900
 tags: [docker, ci-cd, github-actions, build-tools]
 alt_url: /posts/docker-buildx-multi-arch-arm64-amd64/
 mermaid: true
 ---
 
-> Container images built on an Apple Silicon Mac (ARM64) crash immediately on x86_64 Linux servers with `exec format error`. This post explains why that happens at the ELF binary level and how to publish multi-architecture images with `docker buildx`, cross-compilation, and GitHub Actions.
+> Pushing a default `docker build` image from an Apple Silicon Mac (`arm64`) to an x86_64 (`amd64`) Linux server fails immediately with `exec format error`. Docker Buildx packages both architectures behind a single OCI Image Index, and `FROM --platform=$BUILDPLATFORM` avoids slow QEMU emulation during compilation.
 
----
+> All commands and outputs below were verified on Docker Engine `29.9.3` (`linux/arm64`, containerd image store enabled), Docker Buildx `v0.38.1`, and `alpine:3.21`.
+{: .prompt-info }
 
-## 1. The "works on my Mac" container crash
+## Why exec format error happens and how OCI Image Index solves it
 
-Once Apple Silicon Macs (M1, M2, M3) became standard developer machines, architecture mismatches between local laptops and production Linux servers turned into a regular deployment failure.
+Because containers share the host Linux kernel, compiled binaries inside the image must match the host CPU instruction set. An `arm64` image deployed to an `amd64` host fails at process launch with `exec /bin/sh: exec format error`.
 
-The usual mistake looks harmless. You build an image on your Mac, push it to a registry, and deploy it to an x86_64 Linux host or EC2 instance:
-
-```bash
-# Built and pushed from an Apple Silicon Mac (ARM64)
-$ docker build -t myregistry.com/backend/api:1.0.0 .
-$ docker push myregistry.com/backend/api:1.0.0
-```
-
-As soon as the x86_64 server pulls and starts the container, it exits in under a second and enters `CrashLoopBackOff`:
-
-```text
-standard_init_linux.go:228: exec user process caused: exec format error
-```
-
-The log gives you almost nothing to work with. The entrypoint file exists, permissions are fine, and there's no syntax error. The container dies because of what containers actually are.
-
-{: .prompt-warning }
-> Containers don't emulate hardware like virtual machines. They isolate processes using host Linux namespaces and cgroups, so compiled binaries inside the container must match the host CPU's Instruction Set Architecture (ISA).
-
----
-
-## 2. Why `exec format error` happens and how OCI Manifest Lists solve it
-
-### 2.1 ARM64 vs. x86_64 ELF binaries
-
-Linux executables use the ELF (Executable and Linkable Format) specification. Every ELF header carries an `e_machine` field declaring the target CPU architecture:
-
-- **Apple Silicon Mac**: produces ARM64 (`aarch64`, Machine ID `0xB7`) binaries.
-- **Standard x86_64 server**: expects Intel/AMD 64-bit (`x86_64`, Machine ID `0x3E`) binaries.
-
-When an x86_64 Linux kernel's ELF loader tries to execute an ARM64 binary, it hits an unrecognized machine architecture in the header and immediately returns `ENOEXEC` (errno 8, `Exec format error`) from the `execve` syscall. The Docker runtime surfaces that kernel error directly in your container logs.
-
-### 2.2 OCI Image Index (Manifest List)
-
-Official images like `nginx`, `ubuntu`, and `eclipse-temurin` run on both Apple Silicon Macs and x86_64 servers from the exact same `docker run` command. They do this using an **OCI Image Index** (also called a **Manifest List** or fat manifest).
+An **OCI Image Index (Manifest List)** solves this by grouping platform-specific manifests under one tag (`my-org/app:1.0`):
 
 ```mermaid
 flowchart TD
-    Client["Docker Client (docker pull myapp:1.0.0)"] --> ManifestList["OCI Manifest List (myapp:1.0.0)"]
-
-    ManifestList -->|"Host is linux/amd64"| AmdManifest["linux/amd64 Manifest"]
-    ManifestList -->|"Host is linux/arm64"| ArmManifest["linux/arm64 Manifest"]
-
-    AmdManifest --> AmdLayer["x86_64 binary layers"]
-    ArmManifest --> ArmLayer["ARM64 binary layers"]
+    Tag["my-org/app:1.0<br/>(OCI Image Index / Manifest List)"]
+    Tag -->|"linux/amd64"| AMD["AMD64 manifest<br/>(x86_64 Linux / EC2)"]
+    Tag -->|"linux/arm64"| ARM["ARM64 manifest<br/>(Apple Silicon / AWS Graviton)"]
 ```
 
-Instead of pointing directly to one set of layers, a multi-arch tag points to a top-level index (`application/vnd.oci.image.index.v1+json` or Docker's `manifest.list.v2+json`). When your Docker daemon pulls the tag, it sends its host OS and CPU architecture, and the registry returns the matching platform manifest and layers.
+When a host runs `docker pull my-org/app:1.0`, Docker Engine automatically resolves and downloads only the manifest matching its local architecture.
 
-You can inspect this structure on any official image:
+## Verifying multi-platform builds locally with Buildx
 
-```bash
-$ docker manifest inspect eclipse-temurin:21-jre-alpine
-```
-
-```json
-{
-  "schemaVersion": 2,
-  "mediaType": "application/vnd.docker.distribution.manifest.list.v2+json",
-  "manifests": [
-    {
-      "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
-      "size": 947,
-      "digest": "sha256:4a123...",
-      "platform": {
-        "architecture": "amd64",
-        "os": "linux"
-      }
-    },
-    {
-      "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
-      "size": 947,
-      "digest": "sha256:9b874...",
-      "platform": {
-        "architecture": "arm64",
-        "os": "linux"
-      }
-    }
-  ]
-}
-```
-
----
-
-## 3. Building multi-arch images with `docker buildx`
-
-The classic `docker build` workflow targets only the host architecture and writes to the local daemon's single-platform image store. To build and publish an OCI Manifest List, you need `docker buildx`, which sits on top of **BuildKit**.
-
-### 3.1 Create and bootstrap a container builder
-
-The default Docker builder uses the `docker` driver, which doesn't support multi-platform manifest exports on older storage setups. Create a dedicated builder using the `docker-container` driver:
-
-```bash
-# 1. Create a builder backed by a BuildKit container
-$ docker buildx create --name multi-builder --driver docker-container --use
-
-# 2. Bootstrap the builder and list supported platforms
-$ docker buildx inspect --bootstrap
-```
-
-Once bootstrapped, the output lists supported platforms such as `linux/amd64, linux/arm64, linux/riscv64, linux/ppc64le`. That confirms BuildKit has QEMU user-mode emulation registered for foreign architectures.
-
-### 3.2 Build and push both architectures together
-
-Pass a comma-separated list to `--platform` and push straight to your registry:
-
-```bash
-$ docker buildx build \
-  --platform linux/amd64,linux/arm64 \
-  -t myregistry.com/backend/api:1.0.0 \
-  --push \
-  .
-```
-
-{: .prompt-info }
-> **Why is `--push` required here?**  
-> The traditional local Docker image store (`--load`) can't hold a multi-architecture manifest list under a single tag (unless you opt into the containerd image store). For multi-platform builds, push directly to a registry with `--push` or export an OCI tarball locally.
-
-### 3.3 Verify the published manifest
-
-Confirm that both architectures made it into the remote index:
-
-```bash
-$ docker buildx imagetools inspect myregistry.com/backend/api:1.0.0
-```
-
-If both `linux/amd64` and `linux/arm64` show up in the manifest list, Apple Silicon laptops, AWS Graviton nodes, and x86_64 servers can all pull the exact same tag without error.
-
----
-
-## 4. Fixing QEMU emulation slowdowns in production pipelines
-
-Getting `buildx` working is quick, but the next bottleneck hits immediately: **emulated builds are painfully slow**.
-
-When an ARM64 Mac builds a `linux/amd64` image (or an x86_64 CI runner builds `linux/arm64`), BuildKit translates every foreign CPU instruction through QEMU user-mode emulation. For compiled languages (Go, Rust, Java, C++) or heavy `apt-get` / `npm` steps, build times often jump **5x to 10x** compared to native execution.
-
-Here are three practical ways I've used to eliminate or bypass QEMU overhead.
-
-### 4.1 Cross-compile on `$BUILDPLATFORM`
-
-If your language toolchain supports native cross-compilation (Go, Rust, Swift) or compiles to architecture-independent bytecode (JVM JARs), run the build stage on the host's native CPU and only target the foreign architecture in the final runtime stage.
-
-BuildKit automatically injects platform variables (`BUILDPLATFORM`, `TARGETPLATFORM`, `TARGETOS`, `TARGETARCH`) into your Dockerfile:
+Pinning the builder stage to `FROM --platform=$BUILDPLATFORM` runs compilation natively on the host CPU while reading `TARGETOS` and `TARGETARCH` for the target runtime stage:
 
 ```dockerfile
-# syntax=docker/dockerfile:1.4
+# Dockerfile (native builder + multi-arch runtime)
+FROM --platform=$BUILDPLATFORM alpine:3.21 AS builder
+ARG TARGETOS TARGETARCH
+RUN mkdir -p /out && printf "built for %s/%s\n" "$TARGETOS" "$TARGETARCH" > /out/arch.txt
 
-# 1. Run the compiler natively on the host CPU (--platform=$BUILDPLATFORM)
-FROM --platform=$BUILDPLATFORM golang:1.24-alpine AS builder
-WORKDIR /workspace
-
-COPY go.mod go.sum ./
-RUN go mod download
-
-COPY . .
-
-# 2. Cross-compile for the target OS/arch with zero QEMU emulation
-ARG TARGETOS
-ARG TARGETARCH
-RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -ldflags="-w -s" -o /workspace/server ./cmd/server
-
-# 3. Copy the compiled binary into the target-arch base image
 FROM alpine:3.21
-WORKDIR /app
-COPY --from=builder /workspace/server /app/server
-
-EXPOSE 8080
-ENTRYPOINT ["/app/server"]
+COPY --from=builder /out/arch.txt /arch.txt
+CMD ["cat", "/arch.txt"]
 ```
 
-With this pattern, an ARM64 Mac compiles an `amd64` Go binary at full native speed across all CPU cores, never invoking QEMU during compilation.
-
-### 4.2 Offload multi-arch builds to GitHub Actions with BuildKit cache
-
-Running multi-arch builds from developer laptops wastes time and bandwidth. Move them into CI and persist intermediate layers in the GitHub Actions cache:
-
-{% raw %}
-```yaml
-name: Build and Push Multi-Arch Image
-
-on:
-  push:
-    branches: [ main ]
-
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to Registry
-        uses: docker/login-action@v3
-        with:
-          registry: myregistry.com
-          username: ${{ secrets.REGISTRY_USER }}
-          password: ${{ secrets.REGISTRY_TOKEN }}
-
-      - name: Build and push
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: myregistry.com/backend/api:${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-```
-{% endraw %}
-
-{: .prompt-tip }
-> Setting `cache-to: type=gha,mode=max` caches intermediate multi-stage build layers, not just the final image layers. That makes repeated dependency-heavy builds noticeably faster.
-
-### 4.3 Attach native remote nodes to one Buildx builder
-
-If you build C/C++ extensions, native wheels, or heavy Node/JVM projects where cross-compilation isn't practical, QEMU won't cut it. Instead, attach a real x86_64 host and a real ARM64 host (for example, an AWS Graviton instance) to the same Buildx builder over SSH:
+With Docker Engine 29's containerd image store enabled, you can `--load` a multi-platform Manifest List straight into the local image store without pushing to a remote registry first:
 
 ```bash
-# 1. Create a builder with the local amd64 node
-$ docker buildx create --name hybrid-builder --node amd64-builder --platform linux/amd64 --driver-opt network=host
-
-# 2. Append a remote arm64 node over SSH
-$ docker buildx create --name hybrid-builder --append --node arm64-builder --platform linux/arm64 ssh://ubuntu@arm64-runner.internal
-
-# 3. Switch to the hybrid builder
-$ docker buildx use hybrid-builder
+docker buildx version
+docker buildx build --platform linux/amd64,linux/arm64 -t w2-13-multi:test --load .
+docker image inspect w2-13-multi:test --format 'Id={{.Id}} Arch={{.Architecture}} Os={{.Os}}'
+docker run --rm --platform linux/arm64 w2-13-multi:test
+docker run --rm --platform linux/amd64 w2-13-multi:test
 ```
 
-BuildKit dispatches the `linux/amd64` build to the x86_64 machine and the `linux/arm64` build to the ARM64 machine in parallel at native speed, then merges both results into one manifest list on push.
+```text
+github.com/docker/buildx v0.38.1
+#11 exporting manifest list sha256:607efcc1484db85918e51d689df3c6d183bcec24f9f62852576ffad53f4ba22d done
+Id=sha256:607efcc1484db85918e51d689df3c6d183bcec24f9f62852576ffad53f4ba22d Arch=arm64 Os=linux
+# Output for --platform linux/arm64
+built for linux/arm64
+# Output for --platform linux/amd64
+built for linux/amd64
+```
 
-**When not to use multi-arch builds:** If your entire team and every staging/production server run a single architecture and you never share images across CPU families, skip multi-arch builds. Maintaining dual-platform builds adds CI minutes and registry storage with zero return until you actually run both architectures.
+Both `--platform linux/arm64` and `--platform linux/amd64` resolved from the same local tag `w2-13-multi:test`. For how Engine 29 stores OCI indexes and attestations locally, see [Inspecting Docker Engine 29 containerd image store, OCI layers, and SBOMs](/en/posts/docker-engine-29-containerd-image-store-oci-sbom/).
 
----
+> On legacy `overlay2` image stores, `docker buildx build --platform linux/amd64,linux/arm64 --load` fails because the classic store holds only a single architecture per tag. Use a `docker-container` builder driver and push directly with `--push` instead.
+{: .prompt-warning }
 
-## 5. Practical decision table and checklist
+## Avoiding QEMU emulation overhead by stack
 
-Mixed fleets—Apple Silicon developer laptops, AWS Graviton ARM64 nodes, and x86_64 servers—are now common enough that single-arch images break fast. Use the strategy that matches your workload:
+Running heavy compilers under QEMU user-mode emulation can slow builds by 5–10x. Choose the cross-build strategy that fits your runtime:
 
-| Scenario | Recommended approach | Trade-off |
+| Stack | Recommended approach | Why it stays fast |
 | :--- | :--- | :--- |
-| **Quick local test for an x86_64 server** | `docker build --platform linux/amd64` on Mac | Fast to run once, but slow under QEMU and single-arch only |
-| **Standard release image** | `docker buildx build --platform linux/amd64,linux/arm64 --push` | Publishes an OCI Manifest List; requires registry push |
-| **Go / Rust / JVM builds** | `FROM --platform=$BUILDPLATFORM` cross-compilation | Native compile speed, needs Dockerfile adjustment |
-| **Heavy native C/C++ builds** | Native remote Buildx nodes (x86_64 + ARM64) | Zero QEMU overhead, requires maintaining two runner hosts |
+| **Java / Kotlin (Spring Boot)** | `FROM --platform=$BUILDPLATFORM eclipse-temurin:21-jdk AS builder` | JVM bytecode is architecture-independent; build the JAR once natively and copy into per-arch JRE stages |
+| **Go** | `FROM --platform=$BUILDPLATFORM golang:1.24 AS builder` + `GOOS=$TARGETOS GOARCH=$TARGETARCH go build` | Uses Go's built-in cross-compiler with zero QEMU overhead |
+| **C/C++ or native extensions** | Build per arch on native CI runners (`ubuntu-latest` + `ubuntu-24.04-arm`), then merge via `docker buildx imagetools create` | Eliminates emulation for native compilation completely |
 
-Before shipping your next multi-arch pipeline, run through this quick checklist:
+## Multi-arch GitHub Actions workflow
 
-1. **Inspect the published index**: Run `docker buildx imagetools inspect <image:tag>` and verify both `linux/amd64` and `linux/arm64` are listed.
-2. **Avoid QEMU during compilation**: Pin build stages to `--platform=$BUILDPLATFORM` whenever the compiler can cross-compile.
-3. **Cache intermediate layers in CI**: Enable `type=gha,mode=max` (or registry cache) so foreign-arch dependency layers aren't rebuilt on every commit.
-4. **Never rely on local laptop pushes for production**: Build release images in CI so a stray `docker build` on an Apple Silicon Mac can't overwrite a production tag with an ARM64-only manifest.
+In GitHub Actions, pair `setup-qemu-action` and `setup-buildx-action` with `build-push-action`:
+
+```yaml
+# .github/workflows/multi-arch.yml (excerpt)
+- name: Set up QEMU
+  uses: docker/setup-qemu-action@v3
+
+- name: Set up Docker Buildx
+  uses: docker/setup-buildx-action@v3
+
+- name: Build and push multi-arch image
+  uses: docker/build-push-action@v6
+  with:
+    context: .
+    platforms: linux/amd64,linux/arm64
+    push: true
+    tags: ghcr.io/my-org/order-service:${{ github.sha }}
+    cache-from: type=gha
+    cache-to: type=gha,mode=max
+```
+
+## Production checklist
+
+- **Verify base image platform support first**: Run `docker buildx imagetools inspect eclipse-temurin:21-jre-alpine` to confirm both `linux/amd64` and `linux/arm64` exist before adding them to `platforms`.
+- **Pin `$BUILDPLATFORM` on architecture-neutral builders**: Java, Kotlin, Go, and static frontend builds should never compile under QEMU.
+- **Inspect the published index**: Confirm both digests appear under the pushed tag with `docker buildx imagetools inspect <image>:<tag>`.
+
+## References
+
+- [Docker Docs — Multi-platform builds](https://docs.docker.com/build/building/multi-platform/)
+- [Docker Docs — `docker buildx build` reference](https://docs.docker.com/reference/cli/docker/buildx/build/)
+- [Docker Docs — containerd image store](https://docs.docker.com/engine/storage/containerd/)
