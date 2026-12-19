@@ -4,6 +4,7 @@ description: "Use two Nginx services to test Compose startup gates, HTTP 503 hea
 date: 2026-05-26 12:00:00 +0900
 tags: [docker, docker-compose, healthcheck, nginx]
 alt_url: /posts/docker-compose-healthcheck-restart/
+mermaid: true
 ---
 
 > When its health endpoint returned HTTP 503, the Nginx web container kept running with an `unhealthy` status. When its main process exited, Docker Engine restarted the same container. A Compose startup condition and an Engine restart policy account for those two outcomes.
@@ -272,6 +273,20 @@ With `depends_on.web.restart: true`, Compose also restarts `proxy` when it expli
 
 In this run, the recreated web container kept the same IP and a request through the proxy returned 200. Compose keeps the service name stable, but a replacement container can have a different address. This Nginx configuration resolves `web` when it loads the configuration. If the address changes, restart or reload the proxy so it resolves the name again. [Replacing containers on a Compose network](https://docs.docker.com/compose/how-tos/networking/#updating-containers-on-the-network)
 
+The boundary between Compose startup gating, runtime healthchecks, and Docker Engine restart policies breaks down into three distinct paths:
+
+```mermaid
+flowchart TD
+    Up["docker compose up -d"] --> HC{"web healthcheck"}
+    HC -->|"healthy (exit 0)"| Proxy["Start proxy (service_healthy met)"]
+    HC -->|"unhealthy (while running)"| NoRestart["No automatic restart by Engine<br/>(needs autoheal or orchestrator)"]
+    Crash["web PID 1 crashes"] --> Restart["Engine restart policy fires<br/>(unless-stopped / on-failure)"]
+```
+
+Keeping these responsibilities separate prevents a common production surprise: `condition: service_healthy` only gates initial startup order, and `restart: unless-stopped` only reacts to PID 1 exiting. If an application hangs without crashing, standalone Compose marks it `unhealthy` and leaves it running unless you add an external healer or move to an orchestrator.
+
+For PostgreSQL and one-shot Flyway migration chaining, see [Controlling Docker Compose startup order with healthchecks](/en/posts/docker-compose-depends-on-healthy/). For Spring Boot Actuator probes paired with an `autoheal` sidecar, see [Monitoring Spring Boot containers with Docker HEALTHCHECK](/en/posts/docker-healthcheck-actuator-self-healing/).
+
 ## Stop the service manually and clean up
 
 ```bash
@@ -289,3 +304,9 @@ Compose names each built image `<project>-<service>`. To remove the lab images t
 ```bash
 docker image rm hello-started-web hello-healthy-web hello-restart-web
 ```
+
+## References
+
+- [Docker Docs — Control startup and shutdown order in Compose](https://docs.docker.com/compose/how-tos/startup-order/)
+- [Docker Docs — Start containers automatically (Restart policies)](https://docs.docker.com/engine/containers/start-containers-automatically/)
+- [Docker Docs — Compose `healthcheck` specification](https://docs.docker.com/reference/compose-file/services/#healthcheck)

@@ -4,6 +4,7 @@ description: "Run Nginx, compare the lifetime of files in a writable layer, volu
 date: 2026-05-23 12:00:00 +0900
 tags: [docker, nginx, networking, storage]
 alt_url: /posts/docker-container-volumes-networks/
+mermaid: true
 ---
 
 > A file you write inside an Nginx container survives a stop and start. If you replace the container, the file's storage location determines whether it survives, and the source of each request determines which address to use.
@@ -187,7 +188,20 @@ docker run --rm --network "$lab-isolated" "$base_image" wget -qO- http://web:80/
 
 In the `docker network inspect` output, the `Containers` section lists `$lab-netweb` as attached to the network. The host's `curl` and the first `wget` both got the v2 page. The second `wget`, running on a different bridge, failed with `bad address 'web:80'`. Inside a container, `127.0.0.1` refers to that container's own loopback interface. Pick the destination address based on whether your caller runs on the host or inside another container.
 
-Dockerfile `EXPOSE` documents which port the image uses. Pass `-p` at runtime to publish a port on the host. With Docker Engine older than 28.0.0, other hosts on the same layer 2 network could reach ports published to localhost. Use Engine 28.0.0 or later if you rely on loopback binding to limit access. [Dockerfile EXPOSE](https://docs.docker.com/reference/dockerfile/#expose) · [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/) · [EXPOSE and host port mapping](/en/posts/docker-port-mapping-expose-host-network/)
+Dockerfile `EXPOSE` documents which port the image uses. Pass `-p` at runtime to publish a port on the host. With Docker Engine older than 28.0.0, other hosts on the same layer 2 network could reach ports published to localhost. Use Engine 28.0.0 or later if you rely on loopback binding to limit access.
+
+```mermaid
+flowchart TD
+    Host["Host (curl 127.0.0.1:<port>)"] -->|"-p 127.0.0.1::80"| C["Container (web:80)"]
+    Peer["Peer on same bridge"] -->|"DNS alias http://web:80"| C
+    C --- WL["Writable layer (lost on rm)"]
+    C --- NV["Named volume (Docker-managed)"]
+    C --- BM["Bind mount (host directory)"]
+```
+
+In day-to-day workflows, treat these three storage choices as distinct tools rather than interchangeable flags: keep the container writable layer strictly for ephemeral runtime files, store database state in named volumes so container replacements never wipe data, and reserve bind mounts for local source files or read-only configuration (`:ro`). Likewise, publish host ports only for entry points that external clients or host tools must reach, and leave backend dependencies reachable exclusively over a user-defined bridge.
+
+For deeper dives into each area, see [Fixing Docker bind mount permission errors and volume traps](/en/posts/docker-volume-bind-mount-permission/), [Docker bridge networks and embedded DNS service discovery](/en/posts/docker-network-bridge-service-discovery/), and [Docker EXPOSE vs -p port mapping and host networking](/en/posts/docker-port-mapping-expose-host-network/).
 
 ## Clean up the lab resources
 
@@ -206,3 +220,9 @@ rmdir -- "$lab_dir/live" "$lab_dir/empty"
 cd "$lab_dir/.."
 rmdir -- "$lab_dir"
 ```
+
+## References
+
+- [Docker Docs — `docker container run` reference](https://docs.docker.com/reference/cli/docker/container/run/)
+- [Docker Docs — Manage data in Docker](https://docs.docker.com/engine/storage/)
+- [Docker Docs — Bridge network driver](https://docs.docker.com/engine/network/drivers/bridge/)

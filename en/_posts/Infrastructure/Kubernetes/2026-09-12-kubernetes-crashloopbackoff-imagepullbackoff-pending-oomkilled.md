@@ -14,7 +14,7 @@ mermaid: true
 
 ---
 
-## 1. A 5-minute diagnostic order by failure stage
+## A 5-minute diagnostic order by failure stage
 
 A Pod moves through three stages before reaching `Running` (`READY 1/1`): **scheduling (node assignment) → image pull → container execution**. Pinpointing which stage stalled immediately narrows down the command and fields to inspect.
 
@@ -75,7 +75,7 @@ LAST SEEN   TYPE      REASON             OBJECT               MESSAGE
 
 ---
 
-## 2. Scheduling and image stages: Pending and ImagePullBackOff
+## Scheduling and image stages: Pending and ImagePullBackOff
 
 ### Pending: never placed on a node
 
@@ -130,7 +130,7 @@ Events:
 
 ---
 
-## 3. Runtime exit stage: CrashLoopBackOff and OOMKilled (137)
+## Runtime exit stage: CrashLoopBackOff and OOMKilled (137)
 
 Once a container starts and exits repeatedly, kubelet backs off restarts under `CrashLoopBackOff`. Your first check is separating an **application-level exit (`Exit Code: 1`, etc.)** from a **kernel OOM kill (`Exit Code: 137`)**.
 
@@ -209,7 +209,7 @@ Note that `Exit Code: 137` reflects the Linux cgroup v2 kernel OOM killer. In an
 
 ---
 
-## 4. Debugging shell-less distroless containers with kubectl debug
+## Debugging shell-less distroless containers with kubectl debug
 
 Production images built on `gcr.io/distroless/*` strip `/bin/sh`, `ps`, `netstat`, and `curl` to shrink attack surface. Running `kubectl exec` against `pod-distroless` (`gcr.io/distroless/python3-debian12`) fails immediately:
 
@@ -257,7 +257,7 @@ tcp        0      0 0.0.0.0:8080            0.0.0.0:*               LISTEN      
 
 ---
 
-## 5. Reproducible manifest for a local kind cluster
+## Reproducible manifest for a local kind cluster
 
 You can reproduce all five scenarios locally with the manifest below (`faults.yaml`):
 
@@ -358,7 +358,7 @@ kubectl delete namespace lab-d4-debug --timeout=90s
 
 ---
 
-## 6. Production pitfalls and incident checklist
+## Production pitfalls and incident checklist
 
 > **Event retention limit in production**  
 > Kubernetes retains Event objects in etcd for only 1 hour by default (`--event-ttl=1h`). Overnight `FailedScheduling` or `OOMKilled` events may be gone by morning, so ship cluster events to a persistent log pipeline or event exporter in production.
@@ -372,7 +372,7 @@ Walk through this five-step checklist before restarting or redeploying a failing
 4. **Check both `logs --previous` and plain `logs`**: If `--previous` returns `unable to retrieve` while the container is in `State: Terminated`, run `kubectl logs <pod>` without the flag—and pass `-c <container>` for multi-container Pods.
 5. **Use `kubectl debug --target` for distroless Pods**: When `kubectl exec` fails with `executable file not found`, attach an ephemeral container to inspect PIDs, sockets, and localhost endpoints, and read `kubectl logs <pod> -c <debugger-name>` after non-interactive runs.
 
-### References
+## References
 
 {% linkpreview "https://kubernetes.io/docs/tasks/debug/debug-application/debug-running-pod/" %}
 

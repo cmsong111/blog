@@ -14,7 +14,7 @@ mermaid: true
 
 ---
 
-## 1. Separating readiness, liveness, and startup probes
+## Separating readiness, liveness, and startup probes
 
 On a single Docker host, one `HEALTHCHECK` reports container health, as covered in [my note on Docker HEALTHCHECK and Spring Boot Actuator](/en/posts/docker-healthcheck-actuator-self-healing/). Kubernetes splits that responsibility into three probes because kubelet takes a different action when each one fails.
 
@@ -103,7 +103,7 @@ Deleting `/tmp/ready` flipped `READY` to `0/1` and marked the `EndpointSlice` en
 
 ---
 
-## 2. Protecting slow-starting containers with startupProbe
+## Protecting slow-starting containers with startupProbe
 
 JVM and Spring Boot services often need tens of seconds to load classes and initialize beans. If you attach an aggressive `livenessProbe` directly, kubelet kills the container before boot finishes. Raising `initialDelaySeconds` on `livenessProbe` hides the symptom, but it also delays failure detection or guesses wrong when startup time varies.
 
@@ -153,7 +153,7 @@ Kubelet logged four `Startup probe failed` warnings over 8 seconds, held off the
 
 ---
 
-## 3. Resource requests, limits, QoS classes, and OOMKilled (137)
+## Resource requests, limits, QoS classes, and OOMKilled (137)
 
 In Kubernetes, `requests` and `limits` control two different layers:
 - **`requests`** tell the scheduler how much capacity a node must reserve before placing the Pod, and map to CPU cgroup weights (`cpu.weight`) under contention.
@@ -223,7 +223,7 @@ The kernel terminated the process before `allocated` could print, recording `rea
 
 ---
 
-## 4. Pod termination flow and preStop graceful shutdown
+## Pod termination flow and preStop graceful shutdown
 
 When a Pod enters `Terminating` during a rolling update or scale-down, Kubernetes runs **two paths in parallel**:
 
@@ -299,7 +299,7 @@ Keep in mind that `preStop` only delays `SIGTERM` to cover endpoint propagation.
 
 ---
 
-## 5. Production pitfalls and checklist
+## Production pitfalls and checklist
 
 > **Three traps that break production rollouts**
 > 1. **Underestimating `terminationGracePeriodSeconds`**: The default 30-second countdown starts when **`preStop` begins**, not when `SIGTERM` arrives. If `preStop` sleeps 20 seconds and the app needs 15 seconds to drain, kubelet sends `SIGKILL` (exit `137`) at 30 seconds. Always set `terminationGracePeriodSeconds` above `preStop duration + app drain timeout + buffer`.
@@ -315,7 +315,9 @@ Before promoting a Deployment to production, check these five items:
 - [ ] `terminationGracePeriodSeconds` is larger than `preStop` sleep plus the application's graceful shutdown timeout.
 - [ ] `kubectl delete pod` logs confirm the container receives `SIGTERM` and exits with code `0` rather than timing out to `137`.
 
-### References
+For the single-host Docker equivalents behind cgroup v2 memory limits and PID 1 signal handling, see [Setting Docker resource limits and debugging JVM OOMKilled (137)](/en/posts/docker-container-resource-limits-oom/) and [Handling PID 1 and graceful shutdown in Docker containers](/en/posts/docker-pid1-graceful-shutdown-tini/).
+
+## References
 
 {% linkpreview "https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/" %}
 {% linkpreview "https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/" %}

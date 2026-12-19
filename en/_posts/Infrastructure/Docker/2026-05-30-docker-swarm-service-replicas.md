@@ -4,6 +4,7 @@ description: "Deploy two Nginx replicas and see how Docker Swarm replaces tasks,
 date: 2026-05-30 12:00:00 +0900
 tags: [docker, nginx, healthcheck, networking]
 alt_url: /posts/docker-swarm-service-replicas/
+mermaid: true
 ---
 
 > Docker Swarm replaced an exited Nginx task on a single node. With two workers in the swarm, draining one moved the task to the other, and the manager still served the page through ingress.
@@ -237,6 +238,17 @@ docker stack services wk
 | Drain both workers | The service fell to `0/1`. The new task stayed `Pending` because no eligible node could take it. |
 | Set both workers to active | The service returned to `1/1`. |
 
+```mermaid
+flowchart TD
+    Client["Client request (Manager :8081)"] --> Mesh["Ingress Routing Mesh"]
+    Mesh --> W1["Worker 1 (drained → rescheduled)"]
+    Mesh --> W2["Worker 2 (new replacement task)"]
+    Mgr["Swarm Manager<br/>(Raft quorum · reconciles replicas)"] --> W1
+    Mgr --> W2
+```
+
+To continue into Swarm networking, zero-downtime secret rotation, and stateful storage constraints, see [Inspecting Docker Swarm overlay networks, ingress routing mesh, and VIP vs DNSRR](/en/posts/docker-swarm-overlay-ingress-routing-mesh-vip-dnsrr/), [Rotating immutable Docker Swarm secrets and configs without downtime](/en/posts/docker-swarm-secrets-configs-zero-downtime-rotation/), and [Running stateful services on Docker Swarm with placement constraints](/en/posts/docker-swarm-stateful-storage-placement-constraints/).
+
 ## Plan for storage and manager quorum
 
 The default `local` volume driver manages volumes on each node. A replacement task on another node can mount a volume with the same name without seeing the original data. This example uses a Swarm config to distribute static HTML. A service that writes data needs a storage plan that covers task placement on other nodes. [Volumes and bind mounts in Swarm services](https://docs.docker.com/engine/swarm/services/#give-a-service-access-to-volumes-or-bind-mounts)
@@ -253,3 +265,9 @@ docker config rm hello_index_v2
 ```
 
 To dismantle the dedicated swarm, run `docker swarm leave` on each lab worker first, then `docker swarm leave --force` on the lab manager.
+
+## References
+
+- [Docker Docs — How Swarm services work](https://docs.docker.com/engine/swarm/how-swarm-mode-works/services/)
+- [Docker Docs — Manage nodes in a swarm](https://docs.docker.com/engine/swarm/manage-nodes/)
+- [Docker Docs — Administer and maintain a swarm of Docker Engines](https://docs.docker.com/engine/swarm/admin_guide/)

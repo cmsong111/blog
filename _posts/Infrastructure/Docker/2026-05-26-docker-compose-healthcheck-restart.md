@@ -4,6 +4,7 @@ description: "Nginx 두 대로 Compose의 기동 대기, 실행 중 헬스체크
 date: 2026-05-26 12:00:00 +0900
 tags: [docker, docker-compose, healthcheck, nginx]
 alt_url: /en/posts/docker-compose-healthcheck-restart/
+mermaid: true
 ---
 
 > Docker Compose 실습에서 `/healthz`가 503을 반환하자 `web`은 `running/unhealthy`가 됐고, Nginx의 주 프로세스가 종료됐을 때는 Engine이 같은 컨테이너를 다시 시작했습니다. Compose의 시작 조건과 Engine의 재시작 정책을 구분하면 두 결과를 설명할 수 있습니다.
@@ -271,6 +272,18 @@ lab exec web printenv WEB_REVISION
 
 재생성 후 `web`의 IP는 이번 실습에서 그대로였고 프록시를 통과한 요청은 200을 반환했습니다. Compose 네트워크에서 서비스 이름은 유지되지만 컨테이너의 주소는 달라질 수 있습니다. 이 예제의 Nginx는 설정을 불러올 때 `web`을 조회하므로, 주소가 바뀌면 프록시 재시작이나 설정 다시 읽기가 필요합니다. [Compose 네트워크에서 컨테이너 갱신](https://docs.docker.com/compose/how-tos/networking/#updating-containers-on-the-network)
 
+재생성과 헬스체크·재시작 정책의 경계를 한눈에 정리하면 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    Up["docker compose up -d"] --> HC{"web healthcheck"}
+    HC -->|"healthy (exit 0)"| Proxy["proxy 시작 (service_healthy 충족)"]
+    HC -->|"unhealthy (실행 중 실패)"| NoRestart["Engine 자동 재시작 안 함<br/>(autoheal 등 별도 도구 필요)"]
+    Crash["web PID 1 비정상 종료"] --> Restart["restart 정책 동작<br/>(unless-stopped / on-failure)"]
+```
+
+PostgreSQL·Flyway 1회성 마이그레이션 체이닝은 [Docker Compose depends_on과 healthcheck를 활용한 서비스 기동 순서 제어](/posts/docker-compose-depends-on-healthy/)에서, Spring Boot Actuator와 `autoheal` 자동 복구는 [Docker HEALTHCHECK와 Spring Boot Actuator 연동을 통한 상태 모니터링](/posts/docker-healthcheck-actuator-self-healing/)에서 이어서 확인할 수 있습니다.
+
 ## 수동으로 정지하고 실습 정리하기
 
 ```bash
@@ -288,3 +301,9 @@ lab down
 ```bash
 docker image rm hello-started-web hello-healthy-web hello-restart-web
 ```
+
+## 참고 자료
+
+- [Docker 공식 문서 — Control startup and shutdown order in Compose](https://docs.docker.com/compose/how-tos/startup-order/)
+- [Docker 공식 문서 — Start containers automatically (Restart policies)](https://docs.docker.com/engine/containers/start-containers-automatically/)
+- [Docker 공식 문서 — Compose `healthcheck` 스펙](https://docs.docker.com/reference/compose-file/services/#healthcheck)

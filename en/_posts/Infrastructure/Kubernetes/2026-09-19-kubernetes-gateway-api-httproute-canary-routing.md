@@ -368,6 +368,8 @@ Run through these four checks before rolling out Gateway API in production:
 3. **Keep namespace boundaries explicit**: Stick with `allowedRoutes.namespaces.from: Same` by default, and add a minimal `ReferenceGrant` in the target namespace only when cross-namespace `backendRefs` are genuinely needed.
 4. **Verify canary precedence in CI**: When combining header overrides and weighted splits on the same path, add automated `curl` checks for both header and non-header traffic after deployment.
 
+When migrating an existing cluster away from `ingress-nginx`, avoid cutting over every service in a single maintenance window. Stand up Envoy Gateway alongside your existing Ingress controller on a separate external load balancer first, mirror one low-risk `HTTPRoute` with identical host and path rules, and verify TLS termination, client IP forwarding (`X-Forwarded-For`), and timeout defaults under real traffic. Because Gateway API splits `Gateway` ownership (platform team) from `HTTPRoute` ownership (application team), teams can migrate routes namespace by namespace while shifting DNS weights gradually—and roll back in seconds if a backend timeout or header rewrite behaves differently than the old NGINX annotation.
+
 {% linkpreview "https://gateway-api.sigs.k8s.io/" %}
 {% linkpreview "https://kubernetes.io/docs/concepts/services-networking/gateway/" %}
 {% linkpreview "https://gateway.envoyproxy.io/" %}

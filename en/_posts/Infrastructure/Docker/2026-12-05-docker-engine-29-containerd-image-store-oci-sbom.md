@@ -288,6 +288,8 @@ The `containerd image store` brings local Docker workflows in line with OCI inde
 - Budget local disk space for both compressed content blobs and unpacked snapshots, and schedule regular `docker image prune` cleanup.
 - Schedule a maintenance window and rollback plan before enabling `containerd-snapshotter` in `daemon.json` on existing `overlay2` servers.
 
+For multi-architecture Dockerfile patterns and `$BUILDPLATFORM` cross-compilation in CI, see [Building multi-arch ARM64 and AMD64 images with Docker Buildx](/en/posts/docker-buildx-multi-arch-arm64-amd64/).
+
 {% linkpreview "https://docs.docker.com/engine/storage/containerd/" %}
 
 {% linkpreview "https://docs.docker.com/engine/release-notes/29.0/" %}

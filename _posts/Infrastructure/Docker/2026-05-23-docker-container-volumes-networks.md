@@ -4,6 +4,7 @@ description: "Nginx 컨테이너를 다시 시작하거나 교체하면서 쓰�
 date: 2026-05-23 12:00:00 +0900
 tags: [docker, nginx, networking, storage]
 alt_url: /en/posts/docker-container-volumes-networks/
+mermaid: true
 ---
 
 > Nginx 컨테이너를 멈췄다가 다시 시작하면 내부에서 만든 파일을 계속 읽을 수 있습니다. 새 컨테이너로 교체하면 파일을 어디에 뒀는지에 따라 결과가 달라지고, 접속 주소는 요청을 보내는 위치에 따라 달라집니다.
@@ -187,7 +188,18 @@ docker run --rm --network "$lab-isolated" "$base_image" wget -qO- http://web:80/
 
 `docker network inspect` 출력의 `Containers` 항목에는 이 네트워크에 연결된 `$lab-netweb` 컨테이너가 표시됩니다. 호스트의 `curl`과 같은 브리지의 `wget` 모두 v2 페이지를 받았습니다. 다른 브리지에서 실행한 `wget`은 `bad address 'web:80'`으로 실패했습니다. 컨테이너 안에서 `127.0.0.1`은 그 컨테이너 자신을 가리킵니다. 호출하는 곳이 호스트인지 다른 컨테이너인지에 따라 주소를 고릅니다.
 
-Dockerfile의 `EXPOSE`는 이미지가 사용하는 포트를 기록합니다. 호스트에 포트를 게시하려면 실행할 때 `-p`를 지정합니다. Docker Engine 28.0.0 미만에서는 같은 L2 네트워크의 다른 호스트가 루프백에 게시한 포트에 접근할 수 있었으므로, 접근을 루프백으로 제한해야 한다면 28.0.0 이상을 사용합니다. [Dockerfile EXPOSE](https://docs.docker.com/reference/dockerfile/#expose) · [Docker 포트 게시](https://docs.docker.com/engine/network/port-publishing/) · [EXPOSE와 호스트 포트 매핑](/posts/docker-port-mapping-expose-host-network/)
+Dockerfile의 `EXPOSE`는 이미지가 사용하는 포트를 기록합니다. 호스트에 포트를 게시하려면 실행할 때 `-p`를 지정합니다. Docker Engine 28.0.0 미만에서는 같은 L2 네트워크의 다른 호스트가 루프백에 게시한 포트에 접근할 수 있었으므로, 접근을 루프백으로 제한해야 한다면 28.0.0 이상을 사용합니다.
+
+```mermaid
+flowchart TD
+    Host["호스트 (curl 127.0.0.1:<port>)"] -->|"-p 127.0.0.1::80"| C["컨테이너 (web:80)"]
+    Peer["같은 브리지 컨테이너"] -->|"DNS 별칭 http://web:80"| C
+    C --- WL["쓰기 계층 (컨테이너 삭제 시 소멸)"]
+    C --- NV["Named Volume (Docker 관리 · 유지)"]
+    C --- BM["Bind Mount (호스트 경로 직접 공유)"]
+```
+
+컨테이너 스토리지와 네트워킹을 더 깊게 다루려면 [Docker 볼륨과 바인드 마운트 차이점 및 권한(Permission) 문제 해결](/posts/docker-volume-bind-mount-permission/), [Docker 브리지 네트워크와 DNS 기반 서비스 디스커버리 동작 원리](/posts/docker-network-bridge-service-discovery/), [Docker EXPOSE와 -p 포트 매핑 차이 및 호스트 네트워크 설정](/posts/docker-port-mapping-expose-host-network/)을 이어서 볼 수 있습니다.
 
 ## 실습에서 만든 리소스 정리하기
 
@@ -206,3 +218,9 @@ rmdir -- "$lab_dir/live" "$lab_dir/empty"
 cd "$lab_dir/.."
 rmdir -- "$lab_dir"
 ```
+
+## 참고 자료
+
+- [Docker 공식 문서 — `docker container run` 레퍼런스](https://docs.docker.com/reference/cli/docker/container/run/)
+- [Docker 공식 문서 — Manage data in Docker (Volumes & Bind mounts)](https://docs.docker.com/engine/storage/)
+- [Docker 공식 문서 — Bridge network driver & Port publishing](https://docs.docker.com/engine/network/drivers/bridge/)

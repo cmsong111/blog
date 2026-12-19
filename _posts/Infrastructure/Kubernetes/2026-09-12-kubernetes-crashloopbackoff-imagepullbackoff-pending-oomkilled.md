@@ -14,7 +14,7 @@ mermaid: true
 
 ---
 
-## 1. 5분 진단 순서와 장애별 증상 분기
+## 5분 진단 순서와 장애별 증상 분기
 
 Pod가 정상 기동(`Running`, `READY 1/1`)에 도달하기까지는 크게 **스케줄링(노드 배정) → 이미지 Pull → 컨테이너 실행 유지** 세 단계를 거칩니다. 장애가 어느 단계에서 멈췄는지만 먼저 가르면 확인해야 할 명령과 필드가 즉시 좁혀집니다.
 
@@ -75,7 +75,7 @@ LAST SEEN   TYPE      REASON             OBJECT               MESSAGE
 
 ---
 
-## 2. 스케줄링과 이미지 단계: Pending과 ImagePullBackOff
+## 스케줄링과 이미지 단계: Pending과 ImagePullBackOff
 
 ### Pending: 노드에 배정되지 못한 상태
 
@@ -130,7 +130,7 @@ Events:
 
 ---
 
-## 3. 런타임 종료 단계: CrashLoopBackOff와 OOMKilled(137)
+## 런타임 종료 단계: CrashLoopBackOff와 OOMKilled(137)
 
 컨테이너가 일단 시작된 뒤 반복적으로 종료되면 kubelet은 재시작 간격을 늘려가며 `CrashLoopBackOff` 상태로 전환합니다. 이때 가장 먼저 구분해야 할 것은 **애플리케이션이 스스로 에러 코드(`Exit Code: 1` 등)로 종료했는지, 커널 OOM Killer가 강제 종료(`Exit Code: 137`)했는지**입니다.
 
@@ -209,7 +209,7 @@ kubectl logs pod-oom -n lab-d4-debug
 
 ---
 
-## 4. 셸 없는 distroless 컨테이너 진단: kubectl debug
+## 셸 없는 distroless 컨테이너 진단: kubectl debug
 
 보안과 이미지 경량화를 위해 프로덕션에서는 `gcr.io/distroless/*` 같은 최소 이미지를 자주 사용합니다. 이런 컨테이너에는 `/bin/sh`, `ps`, `netstat`, `curl`이 모두 들어 있지 않아 `kubectl exec`가 동작하지 않습니다.
 
@@ -261,7 +261,7 @@ distroless 이미지에 셸이 전혀 없는데도 `ps aux`에서 타깃 앱의 
 
 ---
 
-## 5. 로컬 kind 클러스터 재현 매니페스트
+## 로컬 kind 클러스터 재현 매니페스트
 
 위 5가지 시나리오를 로컬 `kind` 클러스터에서 그대로 재현할 수 있는 매니페스트(`faults.yaml`)입니다.
 
@@ -362,7 +362,7 @@ kubectl delete namespace lab-d4-debug --timeout=90s
 
 ---
 
-## 6. 운영 함정과 장애 대응 체크리스트
+## 운영 함정과 장애 대응 체크리스트
 
 > **프로덕션 이벤트 보관 기한 주의**  
 > Kubernetes의 기본 이벤트(Event)는 etcd에 약 1시간(기본 `--event-ttl=1h`)만 유지됩니다. 야간이나 새벽에 발생한 `FailedScheduling`·`OOMKilled` 원인은 아침에 `kubectl get events`로 조회해도 이미 사라졌을 수 있으므로, 운영 클러스터에서는 이벤트 exporter나 중앙 로그 수집 파이프라인으로 이벤트를 별도 적재해 두어야 합니다.
@@ -376,7 +376,7 @@ kubectl delete namespace lab-d4-debug --timeout=90s
 4. **`logs --previous`와 일반 `logs` 병행 조회**: `State: Terminated` 시점에 `--previous`가 `unable to retrieve`를 반환하면 플래그 없이 `kubectl logs`를 확인하고, 멀티 컨테이너 Pod라면 `-c <container>`를 명시합니다.
 5. **distroless·경량 이미지는 `kubectl debug --target` 활용**: `kubectl exec`가 `executable file not found`로 막히면 임시 컨테이너로 프로세스·포트·로컬 엔드포인트를 점검하고, 비대화형 실행 시에는 `kubectl logs <pod> -c <debugger-name>`으로 출력을 회수합니다.
 
-### 참고 자료
+## 참고 자료
 
 {% linkpreview "https://kubernetes.io/docs/tasks/debug/debug-application/debug-running-pod/" %}
 

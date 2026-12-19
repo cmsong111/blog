@@ -14,7 +14,7 @@ mermaid: true
 
 ---
 
-## 1. ConfigMap·Secret 3가지 주입 방식과 갱신 반영 차이
+## ConfigMap·Secret 3가지 주입 방식과 갱신 반영 차이
 
 단일 호스트 환경에서는 [Docker Compose 환경 변수 우선순위와 시크릿 관리](/posts/docker-compose-env-precedence-and-secrets/)처럼 `.env`, `env_file`, 파일 마운트로 설정을 분리합니다. Kubernetes에서는 `ConfigMap`과 `Secret`을 Pod에 연결할 때 크게 세 가지 방식을 쓰며, 리소스를 수정했을 때 실행 중인 Pod에 반영되는 동작이 완전히 다릅니다.
 
@@ -28,7 +28,7 @@ mermaid: true
 
 ---
 
-## 2. `..data` 심볼릭 링크 교체 원리와 kind 실측 검증
+## `..data` 심볼릭 링크 교체 원리와 kind 실측 검증
 
 디렉터리 볼륨 마운트만 자동 갱신되고 `subPath`와 환경변수가 갱신되지 않는 이유는 Linux 프로세스 모델과 kubelet의 `AtomicWriter` 동작 때문입니다.
 
@@ -170,7 +170,7 @@ lrwxrwxrwx    1 root     root            11 Dec  5 14:58 mode -> ..data/mode
 
 ---
 
-## 3. Secret의 `base64` 인코딩 한계와 운영 보안 고려사항
+## Secret의 `base64` 인코딩 한계와 운영 보안 고려사항
 
 Kubernetes `Secret`은 이름 때문에 기본적으로 암호화된다고 오해하기 쉽지만, 기본 `Opaque` Secret은 `base64` 인코딩일 뿐입니다. 앞선 `01-config-secret.yaml`에서 `stringData`로 생성한 `app-secret`을 조회해 보면 조회 권한만 있어도 즉시 평문으로 복원됩니다.
 
@@ -197,7 +197,7 @@ dummy-key-v1
 
 ---
 
-## 4. 기존 사이드카 컨테이너의 Job 종료 꼬임 재현
+## 기존 사이드카 컨테이너의 Job 종료 꼬임 재현
 
 로그 수집기, TLS 프록시, 서비스 메시 프록시처럼 메인 애플리케이션 옆에서 함께 떠 있어야 하는 보조 프로세스는 전통적으로 같은 Pod의 `spec.containers` 배열에 나란히 배치했습니다. 이 방식은 두 가지 구조적 한계가 있습니다.
 
@@ -258,7 +258,7 @@ proxy-sidecar: ready=true,  state={"running":{"startedAt":"2026-12-05T14:58:50Z"
 
 ---
 
-## 5. Native Sidecar Containers(GA) 시작 순서와 자동 종료 검증
+## Native Sidecar Containers(GA) 시작 순서와 자동 종료 검증
 
 Kubernetes 1.33에서 GA가 된 **Native Sidecar Containers**는 `spec.initContainers` 항목에 `restartPolicy: Always`를 선언하는 방식으로 이 문제를 플랫폼 수준에서 해결합니다. kubelet은 이 필드가 붙은 초기화 컨테이너를 다음 규칙으로 관리합니다.
 
@@ -359,7 +359,7 @@ native-sidecar-job-n74cb   0/2     Completed   0          10s   192.168.25.146  
 
 ---
 
-## 6. 운영 함정 및 체크리스트
+## 운영 함정 및 체크리스트
 
 > **프로덕션에서 자주 겪는 세 가지 함정**
 > 1. **볼륨은 갱신되었는데 앱이 예전 값을 읽는 경우**: 디렉터리 마운트로 `..data`가 바뀌어도 애플리케이션이 기동 시 파일을 1회만 읽고 메모리에 캐시하면 반영되지 않습니다. 파일 감시(`inotify`)를 붙일 때도 개별 파일이 아니라 디렉터리 또는 `..data` 교체 이벤트를 감시해야 합니다.

@@ -4,6 +4,7 @@ description: "Nginx 서비스를 두 복제본으로 배포하고 Docker Swarm�
 date: 2026-05-30 12:00:00 +0900
 tags: [docker, nginx, healthcheck, networking]
 alt_url: /en/posts/docker-swarm-service-replicas/
+mermaid: true
 ---
 
 > Docker Swarm에 Nginx 복제본 두 개를 요청하면 매니저가 그 수를 유지합니다. 한 노드에서 task가 교체되는 경우와 다른 노드로 재배치되는 경우를 비교하고, 서비스가 실행되지 않는 노드에서도 ingress로 페이지를 받아 봅니다.
@@ -237,6 +238,17 @@ docker stack services wk
 | 워커 두 대 모두 drain | `0/1`이 됐고, 새 task는 배치할 수 있는 노드가 없어 `Pending`에 머물렀습니다. |
 | 워커 두 대 모두 active | 서비스가 다시 `1/1`이 됐습니다. |
 
+```mermaid
+flowchart TD
+    Client["클라이언트 요청 (매니저 :8081)"] --> Mesh["Ingress Routing Mesh"]
+    Mesh --> W1["Worker 1 (drain 시 재배치)"]
+    Mesh --> W2["Worker 2 (새 Task 배치)"]
+    Mgr["Swarm Manager<br/>(Raft 쿼럼 · Service 상태 조정)"] --> W1
+    Mgr --> W2
+```
+
+Swarm의 네트워킹, 시크릿 무중단 교체, 상태 저장 설계는 [Docker Swarm Overlay 네트워크와 Ingress·VIP·DNSRR 동작 확인](/posts/docker-swarm-overlay-ingress-routing-mesh-vip-dnsrr/), [Docker Swarm Secrets와 Configs 무중단 교체와 롤백 검증](/posts/docker-swarm-secrets-configs-zero-downtime-rotation/), [Docker Swarm 상태 있는 서비스의 배치 제약과 외부 DB 분리 기준](/posts/docker-swarm-stateful-storage-placement-constraints/)에서 이어서 다룹니다.
+
 ## 저장소와 매니저 쿼럼은 따로 확인하기
 
 기본 `local` 볼륨은 노드별로 관리됩니다. 다른 노드에서 같은 이름의 볼륨을 마운트해도 데이터는 자동으로 따라오지 않습니다. 이 예제는 Swarm config로 정적 HTML을 배포합니다. 쓰기 데이터가 있는 서비스라면 task의 실행 위치가 바뀔 때 데이터를 어떻게 읽을지 별도로 설계해야 합니다. [Swarm 서비스의 볼륨 마운트](https://docs.docker.com/engine/swarm/services/#give-a-service-access-to-volumes-or-bind-mounts)
@@ -253,3 +265,9 @@ docker config rm hello_index_v2
 ```
 
 전용 Swarm까지 해제하려면 실습 워커에서 각각 `docker swarm leave`를 실행한 뒤, 마지막으로 실습 매니저에서 `docker swarm leave --force`를 실행합니다.
+
+## 참고 자료
+
+- [Docker 공식 문서 — How Swarm services work](https://docs.docker.com/engine/swarm/how-swarm-mode-works/services/)
+- [Docker 공식 문서 — Manage nodes in a swarm (`drain` / `active`)](https://docs.docker.com/engine/swarm/manage-nodes/)
+- [Docker 공식 문서 — Administer and maintain a swarm of Docker Engines](https://docs.docker.com/engine/swarm/admin_guide/)

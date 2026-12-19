@@ -14,7 +14,7 @@ mermaid: true
 
 ---
 
-## 1. How ConfigMap and Secret injection modes handle updates
+## How ConfigMap and Secret injection modes handle updates
 
 On a single Docker host, you separate configuration through `.env`, `env_file`, and mounted secret files, as covered in [my note on Docker Compose environment precedence and secrets](/en/posts/docker-compose-env-precedence-and-secrets/). Kubernetes exposes `ConfigMap` and `Secret` data to Pods in three ways, and each behaves differently when the underlying resource changes.
 
@@ -28,7 +28,7 @@ On a single Docker host, you separate configuration through `.env`, `env_file`, 
 
 ---
 
-## 2. Verifying `..data` symlink swaps vs. `subPath` on `kind`
+## Verifying `..data` symlink swaps vs. `subPath` on `kind`
 
 The difference between the three modes comes down to the Linux process model and kubelet's `AtomicWriter`:
 
@@ -170,7 +170,7 @@ Three details stand out from the output:
 
 ---
 
-## 3. `Secret` `base64` encoding limits and operational security
+## `Secret` `base64` encoding limits and operational security
 
 Despite the name, a default `Opaque` `Secret` is `base64`-encoded, not encrypted. Anyone who can read `app-secret` decodes `api_key` in one command:
 
@@ -197,7 +197,7 @@ The test also exposed a common trap with `kubectl apply`: when a manifest uses `
 
 ---
 
-## 4. Reproducing the legacy sidecar `Job` shutdown deadlock
+## Reproducing the legacy sidecar `Job` shutdown deadlock
 
 Before Native Sidecars, teams placed log shippers, TLS proxies, and mesh proxies inside `spec.containers` alongside the main app. That creates two recurring failures:
 
@@ -258,7 +258,7 @@ Historically, working around this meant writing custom glue—dropping a marker 
 
 ---
 
-## 5. Verifying GA Native Sidecar startup order and clean shutdown
+## Verifying GA Native Sidecar startup order and clean shutdown
 
 Native Sidecar Containers (GA in Kubernetes `1.33`) solve both problems at the Pod spec level by placing the sidecar in `spec.initContainers` with `restartPolicy: Always`. kubelet enforces three lifecycle rules:
 
@@ -359,7 +359,7 @@ native-sidecar-job-n74cb   0/2     Completed   0          10s   192.168.25.146  
 
 ---
 
-## 6. Production pitfalls and checklist
+## Production pitfalls and checklist
 
 > **Three common production pitfalls**
 > 1. **App ignores refreshed volume files**: Even when kubelet swaps `..data`, an application that reads its config once at boot won't pick up the change. If you add an `inotify` file watcher, watch the directory or `..data` symlink rather than a single file inode.

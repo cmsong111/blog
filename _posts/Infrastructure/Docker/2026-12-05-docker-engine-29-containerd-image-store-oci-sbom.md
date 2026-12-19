@@ -288,6 +288,8 @@ ls -la /tmp/cn-exp-d12/oci-export
 - CI 러너와 개발 장비의 디스크 여유 용량을 압축 Blob + Unpacked Snapshot 기준으로 산정하고 주기적 `docker image prune` 정책 수립
 - 기존 `overlay2` 리눅스 서버를 수동 전환할 경우 기존 이미지·컨테이너가 분리되는 점을 반영해 유지보수 창구와 롤백 절차 확보
 
+멀티 플랫폼 이미지 빌드 파이프라인과 `$BUILDPLATFORM` 교차 컴파일 전략은 [Docker Buildx를 활용한 멀티 아키텍처(ARM64/AMD64) 이미지 빌드](/posts/docker-buildx-multi-arch-arm64-amd64/)에서 이어서 확인할 수 있습니다.
+
 {% linkpreview "https://docs.docker.com/engine/storage/containerd/" %}
 
 {% linkpreview "https://docs.docker.com/engine/release-notes/29.0/" %}

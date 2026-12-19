@@ -14,7 +14,7 @@ mermaid: true
 
 ---
 
-## 1. Readiness·Liveness·Startup Probe의 역할 분리
+## Readiness·Liveness·Startup Probe의 역할 분리
 
 단일 컨테이너 환경에서는 [Docker HEALTHCHECK와 Spring Boot Actuator 연동](/posts/docker-healthcheck-actuator-self-healing/)처럼 하나의 헬스체크로 상태를 판별하지만, Kubernetes는 장애 복구와 트래픽 제어를 세 가지 Probe로 분리합니다. 같은 실패라도 kubelet이 취하는 조치가 완전히 다르기 때문입니다.
 
@@ -103,7 +103,7 @@ Events:
 
 ---
 
-## 2. 느린 기동 컨테이너를 보호하는 Startup Probe
+## 느린 기동 컨테이너를 보호하는 Startup Probe
 
 Spring Boot처럼 클래스 로딩과 Bean 초기화에 수십 초가 걸리는 애플리케이션에 짧은 `livenessProbe`를 그대로 붙이면, 앱이 아직 뜨는 도중에 kubelet이 장애로 오인해 강제 종료합니다. 과거에는 이를 피하려고 `livenessProbe.initialDelaySeconds`를 60초 이상으로 크게 늘렸지만, 기동 시간이 일정하지 않거나 평소 장애 감지가 느려지는 단점이 남습니다.
 
@@ -153,7 +153,7 @@ Events:
 
 ---
 
-## 3. 리소스 Requests·Limits와 QoS 클래스, OOMKilled(137)
+## 리소스 Requests·Limits와 QoS 클래스, OOMKilled(137)
 
 Kubernetes의 `resources.requests`와 `resources.limits`는 스케줄링 기준과 런타임 cgroup 제약을 각각 담당합니다.
 - **`requests`**: 스케줄러가 Pod를 배치할 노드를 고를 때 보장해야 하는 최소 자원입니다. CPU에서는 cgroup 가중치(`cpu.weight`)로 변환되어 경합 시 비율을 보장합니다.
@@ -223,7 +223,7 @@ allocating 50MiB...
 
 ---
 
-## 4. Pod 종료 흐름과 preStop 훅의 무중단 종료 원리
+## Pod 종료 흐름과 preStop 훅의 무중단 종료 원리
 
 롤링 업데이트나 스케일 인으로 Pod가 `Terminating` 상태에 들어가면 Kubernetes 내부에서는 **두 가지 작업이 비동기 병렬로 동시에 시작**됩니다.
 
@@ -299,7 +299,7 @@ spec:
 
 ---
 
-## 5. 운영 함정과 실무 점검 체크리스트
+## 운영 함정과 실무 점검 체크리스트
 
 > **프로덕션에서 자주 발생하는 3가지 함정**
 > 1. **`terminationGracePeriodSeconds` 예산 착각**: 기본 30초 유예 시간은 `SIGTERM` 이후가 아니라 **`preStop` 시작 시점부터** 차감됩니다. `preStop`에서 20초를 쓰고 앱 드레이닝에 15초가 필요하면 총 35초가 되어 30초 시점에 `SIGKILL`(Exit `137`)로 강제 종료됩니다. `terminationGracePeriodSeconds > preStop 시간 + 앱 최대 드레이닝 시간 + 여유분`으로 넉넉히 잡아야 합니다.
@@ -315,7 +315,9 @@ spec:
 - [ ] `preStop` 대기 시간(5~10초)과 애플리케이션 Graceful Shutdown 타임아웃의 합보다 `terminationGracePeriodSeconds`를 충분히 크게 설정했는가
 - [ ] 컨테이너 엔트리포인트가 `SIGTERM`을 정상 수신해 Exit `0`으로 종료하는지 `kubectl delete pod` 로그로 직접 확인했는가
 
-### 참고 자료
+단일 호스트 Docker에서의 cgroup v2 메모리 제한과 PID 1 종료 동작은 [Docker 컨테이너 리소스 제한 설정과 JVM OOMKilled(137) 대응](/posts/docker-container-resource-limits-oom/)과 [Docker 컨테이너 PID 1 프로세스와 Graceful Shutdown 설정](/posts/docker-pid1-graceful-shutdown-tini/)에서 이어서 비교할 수 있습니다.
+
+## 참고 자료
 
 {% linkpreview "https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/" %}
 {% linkpreview "https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/" %}

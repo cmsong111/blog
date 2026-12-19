@@ -171,6 +171,10 @@ Before rolling out Swarm secret and config rotation in production, verify these 
 - Pair `--update-order start-first` with `--update-parallelism`, `--update-delay`, and a container `HEALTHCHECK` so old tasks drain only after new tasks are ready.
 - Separate cleanup of previous secret/config versions into a post-verification step so `docker service rollback` remains usable.
 
+One operational detail often catches teams during automated CI/CD rotations: when a service runs with `replicas: 1` and `--update-order start-first`, Swarm temporarily runs two tasks side by side during the swap. Make sure the host has enough memory headroom for a brief double-instance spike and that the service does not hold an exclusive lock on a single-host port (`mode: host`) or a single-writer local volume. Also avoid rotating both the database password and the application secret in a single destructive step; keep the previous database credential valid alongside the new one during the rollout window, switch the Swarm secret with `start-first`, confirm all tasks pass healthchecks, and revoke the old database user only after the rollback window closes.
+
+In multi-manager clusters, remember that Swarm encrypts secrets inside the Raft log at rest and distributes them only to nodes running tasks that explicitly reference them. Once a task stops or rotates off a node, the in-memory `tmpfs` mount under `/run/secrets/` is torn down automatically, leaving no plaintext credential on worker disk.
+
 ## References
 
 {% linkpreview "https://docs.docker.com/engine/swarm/secrets/" %}

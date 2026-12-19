@@ -368,6 +368,8 @@ Before deploying a multi-stack Compose layout, check these four items:
 - [ ] **Verify `internal: true` isolation with `ip route`**: Confirm that databases have no `default via` route, aren't attached to a secondary non-internal network, and don't publish unnecessary host `ports:`.
 - [ ] **Audit `default` network membership**: Whenever you add `networks:` to a service in an existing stack, check whether sibling services (workers, sidecars) still rely on the project's `default` network.
 
+Keep in mind that Compose `internal: true` enforces Layer 3 routing isolation on a single Docker host—it does not replace application-level authentication or TLS between services. When your architecture grows to multiple hosts or requires fine-grained Pod-to-Pod egress rules, graduate from single-host Compose bridges to Swarm overlay networks or Kubernetes `NetworkPolicy`. For single-host bridge fundamentals and embedded DNS (`127.0.0.11`) mechanics, see [Docker bridge networks and embedded DNS service discovery](/en/posts/docker-network-bridge-service-discovery/).
+
 {% linkpreview "https://docs.docker.com/compose/how-tos/networking/" %}
 
 {% linkpreview "https://docs.docker.com/reference/compose-file/networks/" %}
