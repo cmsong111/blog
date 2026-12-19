@@ -1,261 +1,133 @@
 ---
 title: "Debugging Docker container networks with netshoot and tcpdump"
-description: "Attach netshoot to minimal Docker containers to inspect sockets and tcpdump traffic, and fix Docker bypassing Ubuntu UFW firewall rules."
+description: "Attach nicolaka/netshoot to minimal or distroless containers with --network container:<id> to inspect sockets, routes, and live tcpdump packets."
 date: 2026-06-11 12:00:00 +0900
 tags: [docker, networking, troubleshooting]
 alt_url: /posts/docker-network-debugging-netshoot/
 mermaid: true
 ---
 
-> Debugging network failures inside minimal Distroless or Alpine containers gets frustrating fast when `ping`, `curl`, and even `bash` are missing. This post shows how to attach a `netshoot` sidecar directly to a running container's network namespace for `ss`, `tcpdump`, and `drill` inspection, and how to fix Docker's well-known Ubuntu UFW firewall bypass.
+> Minimal Alpine and distroless production images intentionally omit `curl`, `dig`, `ss`, and `tcpdump`. Instead of installing tools into a running container or restarting it, attaching `nicolaka/netshoot` via `--network container:<id>` lets you inspect sockets and capture live TCP/HTTP packets inside the exact same network namespace.
 
-> Tested with Docker Engine on Ubuntu Linux (Netfilter/iptables) and `nicolaka/netshoot`.
+> All commands and packet captures below were verified on Docker Engine `29.9.3` (`linux/arm64`), `nginx:1.30-alpine` (Nginx `1.30.9`), and `nicolaka/netshoot:latest`.
 {: .prompt-info }
 
----
+## Why debugging minimal containers directly fails
 
-## 1. The minimal-container dilemma: no ping, no curl, no shell
+Hardening production images with non-root users, `--read-only` root filesystems, and distroless bases shrinks your attack surface, but it also strips out every familiar network utility. Trying to run `apk add tcpdump` or `apt-get install curl` via `docker exec` fails or causes trouble for three reasons:
 
-One of the trickiest production incidents is when every container reports healthy, yet inter-container calls fail with `Connection refused`, `Connection timed out`, or DNS `NXDOMAIN`. Everything worked locally, so you open a terminal to poke around inside the container:
+1. **Permission blocks**: Non-root and `--read-only` containers reject package installations outright.
+2. **No shell or package manager**: Distroless images contain neither `/bin/sh` nor `apt`/`apk`.
+3. **Configuration drift**: Modifying a live production container leaves stale binaries behind and breaks immutability.
 
-```bash
-docker exec -it my-backend-api /bin/bash
-# OCI runtime exec failed: exec: "/bin/bash": stat /bin/bash: no such file or directory
-```
+The clean solution is to launch an ephemeral `nicolaka/netshoot` container attached directly to the target container's network namespace, inspect the traffic, and remove it automatically with `--rm`.
 
-Falling back to `/bin/sh` doesn't get you much further:
+## How --network container:<id> shares a network namespace
 
-```bash
-docker exec -it my-backend-api sh
-/ # ping redis-cache
-# sh: ping: not found
-/ # curl http://order-service:8080/health
-# sh: curl: not found
-/ # netstat -tlpn
-# sh: netstat: not found
-```
-
-> Production images increasingly rely on **Google Distroless, Scratch, or Alpine-slim** bases to keep image sizes small and shrink the CVE attack surface. That means `/bin/sh` may not exist at all, and diagnostic binaries like `ping`, `curl`, `netstat`, and `dig` are deliberately stripped out.
-{: .prompt-warning }
-
-Installing `iputils-ping` or rebuilding the image with debug tools isn't a viable move during a live incident. Restarting the container wipes the exact in-memory state and active socket tables you need to examine.
-
----
-
-## 2. Attaching netshoot to a container's network namespace
-
-The cleanest way out of this dilemma is **[nicolaka/netshoot](https://github.com/nicolaka/netshoot)**—a purpose-built troubleshooting image preloaded with `tcpdump`, `curl`, `grpcurl`, `drill`, `dig`, `mtr`, `ngrep`, `socat`, `iperf3`, and `iproute2`.
-
-Rather than running `netshoot` as an isolated container, you attach it directly to the target container's existing network stack.
-
-### How `--net container:<target-id>` works
-
-Linux container isolation relies on kernel **namespaces**—separate PID, Mount, and Network namespaces per container. When you pass `--net container:<container-id>`, Docker skips creating a new virtual interface for `netshoot` and joins it to the target container's network namespace (`CLONE_NEWNET`) instead.
+Passing `--network container:<target>` tells Docker to skip creating a new network namespace and `veth pair`, placing the `netshoot` container inside the **exact same Linux network namespace (`netns`)** as the target container:
 
 ```mermaid
 flowchart TD
-    subgraph Host["Docker Host (Linux Kernel)"]
-        subgraph TargetCont["Target Container (my-backend-api)"]
-            RootFS1["Isolated Root Filesystem (Distroless / JRE)"]
-            AppProc["Application Process (Java/Go/Node)"]
-        end
-        subgraph NetshootCont["netshoot Container (Debug Session)"]
-            RootFS2["netshoot Filesystem (tcpdump, curl, drill)"]
-            DebugTool["Diagnostic Shell (zsh/bash)"]
-        end
-        subgraph SharedNetNS["Shared Network Namespace (Target NetNS)"]
-            Loopback["lo (127.0.0.1)"]
-            Eth0["eth0 (172.20.0.5)"]
-            RouteTable["Routing Table / ARP Cache"]
-            OpenSockets["Listening Sockets (0.0.0.0:8080)"]
-            IPTableRules["iptables / conntrack State"]
-        end
+    subgraph SharedNetNS["Shared Network Namespace (target container)"]
+        LO["lo (127.0.0.1)"]
+        ETH["eth0 (172.17.0.2/16)"]
+        T["Target app container<br/>(nginx / distroless Java — no tools)"]
+        N["Ephemeral netshoot (--rm)<br/>ss · ip · dig · curl · tcpdump"]
+        T --- LO
+        T --- ETH
+        N --- LO
+        N --- ETH
     end
-    AppProc -.->|"Shares network namespace"| Eth0
-    DebugTool -.->|"--net container:my-backend-api"| Eth0
 ```
 
-Filesystem and process isolation stay intact—you don't touch the running application's rootfs—while both containers share the exact same loopback (`127.0.0.1`), `eth0` interface, routing table, and listening sockets.
+Both containers keep separate filesystems and PID trees, while sharing the same IP address, loopback interface (`127.0.0.1`), routing table, listening sockets, and `eth0` traffic. Calling `curl http://127.0.0.1:80/` from `netshoot` reaches the target process directly on loopback, and `tcpdump` observes every packet entering or leaving the target.
 
-### Launching an ephemeral netshoot session
+## Inspecting sockets, interfaces, and local responses
 
-Attach to the target container with a single command:
+Starting a minimal `nginx:1.30-alpine` container (`demo-target`) and attaching `nicolaka/netshoot` verifies listening sockets, interface addresses, and loopback HTTP responses in one pass:
 
 ```bash
-docker run -it --rm \
-  --net container:my-backend-api \
-  --cap-add=NET_ADMIN \
-  --cap-add=NET_RAW \
-  nicolaka/netshoot
+docker run -d --name demo-target -p 127.0.0.1:18083:80 nginx:1.30-alpine
+
+docker run --rm --network container:demo-target nicolaka/netshoot sh -c '
+  ss -tln
+  ip -br addr
+  curl -sS -I http://127.0.0.1:80/ | head -n 3
+'
 ```
-
-> Add `--cap-add=NET_ADMIN` and `--cap-add=NET_RAW` when you need live packet capture (`tcpdump`, promiscuous mode) or interface inspection. Because `--rm` is set, Docker removes the debug container automatically when you exit.
-{: .prompt-tip }
-
-Inside the `netshoot` shell, `ip addr` and `ss` immediately show the target container's interface and listening sockets:
-
-```bash
-# Inspect the target container's network interface
-netshoot # ip addr show eth0
-24: eth0@if25: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP
-    inet 172.20.0.5/16 brd 172.20.255.255 scope global eth0
-
-# List active listening TCP ports
-netshoot # ss -tlpn
-State      Recv-Q     Send-Q          Local Address:Port          Peer Address:Port
-LISTEN     0          128                 127.0.0.1:8080               0.0.0.0:*
-```
-
----
-
-## 3. Packet-level diagnosis with tcpdump and drill
-
-Once you're inside the shared namespace, you can prove the root cause of two common container networking failures in seconds.
-
-### Case 1: Service is up, but peer containers get `Connection refused`
-
-Look closely at the `ss -tlpn` line above: the process bound to `127.0.0.1:8080` instead of `0.0.0.0:8080`. When a Spring Boot, Node.js, or FastAPI process listens only on loopback, any request from another container arriving at `172.20.0.5:8080` gets rejected immediately with a TCP **RST (Reset)** packet.
-
-Start `tcpdump` inside `netshoot` to confirm:
-
-```bash
-tcpdump -nnvv -i eth0 port 8080
-```
-
-Sending `curl http://172.20.0.5:8080` from another container produces this capture:
 
 ```text
-12:15:30.102345 IP (tos 0x0, ttl 64, id 41201, offset 0, flags [DF], proto TCP (6), length 60)
-    172.20.0.3.49822 > 172.20.0.5.8080: Flags [S], cksum 0x3a12, seq 1928374650, win 64240, options [mss 1460,sackOK,TS val 1827364 ecr 0], length 0
+# ss -tln (listening sockets inside the target netns)
+State  Recv-Q Send-Q Local Address:Port Peer Address:Port
+LISTEN 0      511          0.0.0.0:80        0.0.0.0:*
+LISTEN 0      511             [::]:80           [::]:*
 
-12:15:30.102380 IP (tos 0x0, ttl 64, id 0, offset 0, flags [DF], proto TCP (6), length 40)
-    172.20.0.5.8080 > 172.20.0.3.49822: Flags [R.], cksum 0x5b3f, seq 0, ack 1928374651, win 0, length 0
+# ip -br addr (interfaces and IP)
+lo               UNKNOWN        127.0.0.1/8 ::1/128
+eth0@if129       UP             172.17.0.2/16
+
+# curl -sS -I http://127.0.0.1:80/
+HTTP/1.1 200 OK
+Server: nginx/1.30.9
+Date: Fri, 18 Dec 2026 08:44:53 GMT
 ```
 
-```mermaid
-sequenceDiagram
-    autonumber
-    actor Client as Caller Container (172.20.0.3)
-    participant NetNS as Target eth0 (172.20.0.5)
-    participant App as App Process (127.0.0.1:8080)
-    Client->>NetNS: [SYN] Connect to port 8080
-    Note over NetNS,App: No listener bound on 172.20.0.5:8080
-    NetNS-->>Client: [RST, ACK] Connection Refused
-```
+Those three checks quickly separate application issues from host networking issues:
 
-The kernel answers `Flags [S]` (`SYN`) with `Flags [R.]` (`RST/ACK`) in microseconds. That confirms the traffic reached the container cleanly—no firewall drop—and the fix is simply binding the server to `0.0.0.0:8080`.
+- If `ss -tln` shows the process bound to `127.0.0.1:8080` instead of `0.0.0.0:8080`, external connections fail because of the app's bind address—not Docker networking.
+- If `curl http://127.0.0.1:80/` returns `200 OK` inside the namespace while external requests fail, the app is healthy and the fault lies in host `-p` bindings, reverse-proxy routing, or host firewall rules (covered in [Docker EXPOSE vs -p port mapping and host networking](/en/posts/docker-port-mapping-expose-host-network/)).
 
-### Case 2: Docker embedded DNS lookup failures (`NXDOMAIN`)
+## Capturing live TCP handshakes and HTTP packets with tcpdump
 
-If HTTP calls to `order-service` fail with `Could not resolve host`, query Docker's embedded DNS server (`127.0.0.11:53`) directly using `drill`:
+When sockets look healthy yet requests time out or reset intermittently, capturing packets directly inside the shared namespace removes all guesswork:
 
 ```bash
-# Query Docker's embedded DNS server directly
-drill @127.0.0.11 order-service
-
-# Watch DNS UDP packets on eth0 in parallel
-tcpdump -n -i eth0 udp port 53
+docker run --rm --network container:demo-target nicolaka/netshoot sh -c '
+  (sleep 1 && curl -sS http://127.0.0.1:80/ >/dev/null) &
+  tcpdump -i lo -nn -c 4 "port 80" 2>&1
+'
 ```
 
-If the two containers sit on different user-defined bridge networks (or one is still on the legacy default `bridge` network, which disables automatic DNS service discovery), `127.0.0.11` returns `NXDOMAIN`. Attaching both containers to the same user-defined bridge network resolves it immediately.
-
----
-
-## 4. Why Docker bypasses Ubuntu UFW and how to fix it
-
-While auditing container traffic, I often run into a much nastier host-level surprise: **you enable Ubuntu's UFW firewall and block port 8080, yet running `docker run -p 8080:8080` still exposes port 8080 to the public internet.**
-
-### Why UFW doesn't block published Docker ports
-
-Many engineers configure `ufw default deny incoming` and `ufw allow 22`, assuming every other port is sealed off. Because of **Linux Netfilter chain order**, published Docker ports bypass UFW completely.
-
-```mermaid
-flowchart TD
-    InPacket["Inbound External Traffic (eth0)"] --> PREROUTING["PREROUTING (nat table)<br/>Docker DNAT rewrites destination to container IP"]
-    PREROUTING --> RoutingDecision{"Routing Decision<br/>(Destination is local host?)"}
-    RoutingDecision -->|"YES: Local host process"| INPUTChain["INPUT chain (filter table)<br/>UFW rules evaluate here"]
-    INPUTChain --> LocalProcess["Host OS Daemons (SSH, etc.)"]
-    RoutingDecision -->|"NO: Forward to another interface"| FORWARDChain["FORWARD chain (filter table)<br/>Docker inserts DOCKER chain ACCEPT"]
-    FORWARDChain --> DockerBridge["docker0 / User Bridge (veth)"]
-    DockerBridge --> Container["Target Container (eth0)"]
-    style INPUTChain fill:#f9d5d5,stroke:#c94c4c,stroke-width:2px
-    style FORWARDChain fill:#d5f9d5,stroke:#4cc94c,stroke-width:2px
+```text
+listening on lo, link-type EN10MB (Ethernet), snapshot length 262144 bytes
+08:45:12.645778 IP 127.0.0.1.42490 > 127.0.0.1.80: Flags [S], seq 4187959281, win 65495, options [mss 65495,sackOK,TS val 3725187279 ecr 0,nop,wscale 10], length 0
+08:45:12.645793 IP 127.0.0.1.80 > 127.0.0.1.42490: Flags [S.], seq 3520600569, ack 4187959282, win 65483, options [mss 65495,sackOK,TS val 2882060698 ecr 3725187279,nop,wscale 10], length 0
+08:45:12.645803 IP 127.0.0.1.42490 > 127.0.0.1.80: Flags [.], ack 1, win 64, options [nop,nop,TS val 3725187279 ecr 2882060698], length 0
+08:45:12.645859 IP 127.0.0.1.42490 > 127.0.0.1.80: Flags [P.], seq 1:74, ack 1, win 64, options [nop,nop,TS val 3725187279 ecr 2882060698], length 73: HTTP: GET / HTTP/1.1
+4 packets captured
 ```
 
-> Here is the exact bypass sequence:
-> 1. When an external packet arrives on `eth0`, Docker's DNAT rule in `PREROUTING` rewrites the destination IP from the host IP to the container's private IP (`172.20.0.x`).
-> 2. Because the destination is no longer the host itself, Linux routes the packet to the **`FORWARD` chain** instead of the `INPUT` chain.
-> 3. **UFW's default inbound rules live on the `INPUT` chain.**
-> 4. Docker prepends its own `DOCKER` accept rules at the top of `FORWARD`, sending the packet straight into the container past UFW.
-{: .prompt-warning }
+Reading the TCP flags narrows the root cause immediately:
 
-### Why you should never set `{"iptables": false}`
-
-Many quick answers online tell you to add `{"iptables": false}` to `/etc/docker/daemon.json`. **Don't do this.**
-
-Disabling Docker's iptables management strips out inter-container routing and outbound `MASQUERADE` NAT rules too. Containers lose outbound internet access, breaking external API calls and package downloads across the host.
-
-### Proper fixes: `DOCKER-USER` chain or `ufw-docker`
-
-If a container only needs to be reached by a reverse proxy on the same host (such as Nginx or Caddy), the simplest safeguard is binding to localhost: `-p 127.0.0.1:8080:8080`. When you genuinely need external access restricted by source IP, use one of the two methods below.
-
-#### Option 1: Add rules to Docker's official `DOCKER-USER` chain
-
-Docker creates a `DOCKER-USER` chain at the very top of `FORWARD` specifically for administrator firewall rules, and never overwrites it on daemon restarts.
-
-To allow only a trusted office IP (`203.0.113.50`) to reach port 8080 on `eth0` and drop everything else:
-
-```bash
-# 1. Allow return traffic for established connections
-sudo iptables -A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
-
-# 2. Allow only the trusted office IP on port 8080
-sudo iptables -A DOCKER-USER -i eth0 -s 203.0.113.50 -p tcp --dport 8080 -j ACCEPT
-
-# 3. Drop all other external traffic on eth0 destined for port 8080
-sudo iptables -A DOCKER-USER -i eth0 -p tcp --dport 8080 -j DROP
-
-# 4. Return remaining traffic to Docker's default rules
-sudo iptables -A DOCKER-USER -j RETURN
-```
-
-#### Option 2: Manage container rules with `ufw-docker`
-
-If you'd rather not maintain raw `iptables` rules by hand, **[chaifeng/ufw-docker](https://github.com/chaifeng/ufw-docker)** integrates Docker's `FORWARD` filtering cleanly into UFW:
-
-```bash
-# Install ufw-docker
-sudo wget -O /usr/local/bin/ufw-docker https://github.com/chaifeng/ufw-docker/raw/master/ufw-docker
-sudo chmod +x /usr/local/bin/ufw-docker
-
-# Inject DOCKER-USER rules into UFW's after.rules and reload UFW
-sudo ufw-docker install
-sudo systemctl restart ufw
-```
-
-Once installed, you control published container ports with familiar UFW syntax:
-
-```bash
-# Allow port 8080 on my-backend only from 192.168.1.0/24
-sudo ufw-docker allow my-backend 8080/tcp from 192.168.1.0/24
-
-# Inspect active Docker firewall rules
-sudo ufw-docker status
-```
-
----
-
-## 5. Container network debugging cheat sheet
-
-Keep these commands handy when investigating a live container network issue:
-
-| Scenario | Command |
+| Observed `tcpdump` pattern | Likely root cause |
 | :--- | :--- |
-| **Attach to target network namespace** | `docker run -it --rm --net container:<id> --cap-add=NET_ADMIN --cap-add=NET_RAW nicolaka/netshoot` |
-| **Check listening ports and bind IPs** | `ss -tlpn` (or `netstat -tlpn`) |
-| **Capture live packets on a port** | `tcpdump -nnvv -i eth0 port <port>` |
-| **Inspect plaintext HTTP payloads** | `ngrep -W byline -d eth0 'HTTP' 'port 8080'` |
-| **Test Docker embedded DNS** | `drill @127.0.0.11 <service-name>` |
-| **Restrict published port via UFW** | `ufw-docker allow <container-name> <port>` |
+| Repeated `Flags [S]` with no `[S.]` reply | Firewall `DROP`, broken route, or unreachable peer IP |
+| `Flags [S]` followed immediately by `Flags [R.]` (`RST`) | Host reachable, but nothing is listening on that port |
+| Clean 3-way handshake + `GET`, then stall | Network OK; suspect app thread exhaustion, DB lock, or MTU black hole |
+| 5-second gap on UDP `port 53` queries | Upstream DNS outage or Alpine `musl` conntrack race |
 
-Next time a minimal container drops connections in production, resist the urge to restart it blindly. Attach `netshoot` to its network namespace, check `ss -tlpn`, and read the packets directly—you'll replace guesswork with packet-level proof in minutes.
+For traffic leaving the container toward another container or external host, capture on `-i eth0` (or `-i any`), and add `-w /tmp/capture.pcap` with a bind mount when you want to inspect the trace in Wireshark.
+
+## Quick netshoot command cheatsheet
+
+| Diagnostic goal | Command inside `netshoot` |
+| :--- | :--- |
+| Check listening ports and sockets | `ss -tln` (add `--pid container:<id>` to show process names with `ss -tlnp`) |
+| Check interfaces, IPs, and MTU | `ip -br addr`, `ip link show eth0` |
+| Check routing table and gateway | `ip route` |
+| Test Docker embedded DNS (`127.0.0.11`) | `dig +short postgres`, `nslookup api-server` |
+| Break down DNS, TCP, and TTFB timings | `curl -w 'dns=%{time_namelookup}s tcp=%{time_connect}s ttfb=%{time_starttransfer}s\n' -o /dev/null -s http://target/` |
+| Capture 20 packets on a specific port | `tcpdump -i eth0 -nn -c 20 "port 5432"` |
+
+## Production safeguards
+
+- **Always pass `--rm`**: Ensure ephemeral debug containers are removed the moment you exit.
+- **Bound packet captures with `-c` and BPF filters**: `tcpdump` requires `CAP_NET_RAW`, and an unfiltered capture on a busy production container can saturate CPU and stdout; always scope captures with `-c <count>` and a host/port filter.
+- **Mirror `nicolaka/netshoot` internally**: Do not wait for an outage to pull a multi-hundred-MB image from Docker Hub in restricted environments; mirror a pinned tag in your private registry.
+- **Using Kubernetes instead of Docker?**: Run the same namespace-sharing workflow via ephemeral containers (`kubectl debug -it <pod> --image=nicolaka/netshoot`), covered in [Diagnosing Kubernetes CrashLoopBackOff, Pending, and OOMKilled](/en/posts/kubernetes-crashloopbackoff-imagepullbackoff-pending-oomkilled/).
+
+## References
+
+- [Docker Docs — `docker run --network container:` reference](https://docs.docker.com/reference/cli/docker/container/run/#network)
+- [nicolaka/netshoot GitHub repository](https://github.com/nicolaka/netshoot)
+- [tcpdump official manual](https://www.tcpdump.org/manpages/tcpdump.1.html)
