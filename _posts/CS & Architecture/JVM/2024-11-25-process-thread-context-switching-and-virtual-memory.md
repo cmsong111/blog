@@ -20,7 +20,7 @@ HotSpot JVM은 리눅스 커널 위에서 도는 하나의 사용자 공간(User
 
 예를 들어 트래픽 급증에 대비해 스레드 풀을 수천 개로 늘리면 힙 밖의 네이티브 스택(`-Xss`)이 기가바이트 단위로 커질 뿐 아니라, 커널 스케줄러가 스레드를 번갈아 올리는 과정에서 L1/L2 CPU 캐시가 계속 비워집니다. 겉으로는 CPU가 바쁘게 일하는 듯 보이지만 실제로는 비즈니스 로직 대신 스케줄링과 메모리 재적재에 사이클을 낭비하는 상태가 됩니다. 반대로 컨테이너에 좁은 CPU quota를 걸어 두면 평균 CPU가 40%대여도 주기적 스로틀링 때문에 p99 지연이 수백 밀리초씩 튑니다.
 
-이 글에서는 `task_struct`와 주소 공간 공유, 컨텍스트 스위칭의 캐시·TLB·PCID 비용, 다단계 페이지 테이블과 OOM Killer, cgroup v2 스로틀링과 스레드 풀·Virtual Threads 선택 기준, 그리고 커널 진단 명령까지 한 번에 정리합니다.
+이 글에서는 `task_struct`와 주소 공간 공유, 컨텍스트 스위칭의 캐시·TLB·PCID 비용, 다단계 페이지 테이블과 OOM Killer, cgroup v2 스로틀링과 스레드 풀·Virtual Threads 선택 기준, 그리고 커널 진단 명령까지 한 번에 정리합니다. 리눅스 기초 개념부터 먼저 정리하고 싶다면 [프로세스 생명주기와 상태 코드](/posts/linux-process-lifecycle-states-zombie-orphan/), [페이지 캐시·스왑·OOM 기초](/posts/linux-page-cache-swap-oom-and-load-average/), [컨테이너의 namespaces·cgroups v2·OverlayFS](/posts/linux-namespaces-cgroups-v2-overlayfs-containers/)를 함께 참고할 수 있습니다.
 
 ## 2. Linux task_struct와 JVM 프로세스·OS 스레드 메모리 구조
 

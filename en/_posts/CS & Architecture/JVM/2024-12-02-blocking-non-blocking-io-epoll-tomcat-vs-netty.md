@@ -12,7 +12,7 @@ mermaid: true
 > Based on Linux Kernel 6.x (`epoll`), Java 21–25 (Virtual Threads, JEP 444 and JEP 491), and Spring Boot 3.x (Tomcat 10.1 / Reactor Netty).
 {: .prompt-info }
 
-When a backend service slows down under traffic spikes, the bottleneck often sits at the boundary between the OS network stack and the JVM thread model rather than in business logic. All 200 Tomcat workers stalling on a slow downstream call, or a handful of synchronous database queries freezing health checks on a Netty server, both trace back to how the kernel delivers socket events and which threads run your code afterward.
+When a backend service slows down under traffic spikes, the bottleneck often sits at the boundary between the OS network stack and the JVM thread model rather than in business logic. All 200 Tomcat workers stalling on a slow downstream call, or a handful of synchronous database queries freezing health checks on a Netty server, both trace back to how the kernel delivers socket events and which threads run your code afterward. For the underlying Linux prerequisites, see [Linux file descriptors and ulimit tuning](/en/posts/linux-file-descriptors-pipes-and-ulimit-tuning/) and [Linux network stack basics and ss/ip triage](/en/posts/linux-network-stack-sockets-dns-ss-ip/).
 
 ## 1. The four I/O models: blocking vs. sync at the socket level
 

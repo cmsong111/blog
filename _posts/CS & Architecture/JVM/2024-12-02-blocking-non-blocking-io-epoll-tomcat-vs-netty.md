@@ -12,7 +12,7 @@ mermaid: true
 > Linux Kernel 6.x (`epoll`), Java 21~25 (JEP 444·491), Spring Boot 3.x (Tomcat 10.1 / Reactor Netty) 기준입니다.
 {: .prompt-info }
 
-트래픽이 몰릴 때 Tomcat 워커가 묶이거나 Netty 헬스 체크가 멈추는 장애는 커널 소켓 이벤트와 JVM 스레드 경계를 이해해야 원인을 짚을 수 있습니다.
+트래픽이 몰릴 때 Tomcat 워커가 묶이거나 Netty 헬스 체크가 멈추는 장애는 커널 소켓 이벤트와 JVM 스레드 경계를 이해해야 원인을 짚을 수 있습니다. 파일 디스크립터와 `ulimit` 기초는 [리눅스 파일 디스크립터(FD)와 ulimit 조정](/posts/linux-file-descriptors-pipes-and-ulimit-tuning/)에서, `ss`와 네트워크 스택 진단은 [리눅스 네트워크 스택 기초와 ss·ip 진단](/posts/linux-network-stack-sockets-dns-ss-ip/)에서 먼저 다뤘습니다.
 
 ## 1. Blocking·Non-Blocking과 Sync·Async의 4가지 I/O 모델
 
