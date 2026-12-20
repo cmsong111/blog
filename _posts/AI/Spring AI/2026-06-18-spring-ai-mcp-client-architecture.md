@@ -12,6 +12,9 @@ image:
 
 > 단일 애플리케이션 내부에 `@Tool` 빈을 직접 작성하는 방식은 도구의 개수가 늘어나거나 여러 팀이 각자의 도구(DB 조회 도구, 외부 결제 연동 도구, 인프라 배포 도구 등)를 독립적으로 배포할 때 모놀리식 의존성 결합을 발생시킵니다. **Model Context Protocol (MCP)**는 LLM 애플리케이션(호스트/클라이언트)과 외부 도구 제공자(MCP 서버) 간의 통신을 표준 JSON-RPC 기반으로 격리하는 개방형 프로토콜입니다. Spring AI 2.0.1은 **`spring-ai-starter-mcp-client`**를 통해 복잡한 핸드셰이크와 전송 계층을 자동 구성으로 추상화합니다. 본 글에서는 원격 마이크로서비스(Streamable HTTP)와 로컬 CLI(STDIO) 형태의 두 MCP 서버에 동시 연결하고, 보안 필터(`McpToolFilter`)를 적용하여 안전하게 Gemini와 연동하는 실무 기법을 다룹니다.
 
+> **버전 안내 (`Spring AI 2.0.1` · Legacy MCP `2025-06-18` 기준)**: 이 글과 예제 저장소는 `Spring Boot 4.1.1` / `Spring AI 2.0.1` 기준입니다. 최신 `Spring AI 2.1.1`의 **Stateless MCP(`2026-07-28`, `protocol=MODERN`)** 클라이언트 전환과 `client-scope`·Modern STDIO 설정은 [Spring AI 2.1 Session API와 Stateless MCP 마이그레이션 가이드](/posts/spring-ai-2-1-session-api-stateless-mcp-migration/)를 참고하세요.
+{: .prompt-info }
+
 ---
 
 ## MCP Client 아키텍처와 도구 라이프사이클

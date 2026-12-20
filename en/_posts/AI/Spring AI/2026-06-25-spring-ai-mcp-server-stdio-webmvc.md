@@ -12,7 +12,7 @@ image:
 
 > Exposing internal Spring Boot services—order workflows, admin boards, or ERP queries—to AI agents doesn't require writing custom glue code for every client. With Spring AI 2.0.1, I can turn existing Spring beans into standard MCP servers over either STDIO (`spring-ai-starter-mcp-server`) for local tools or Streamable HTTP (`spring-ai-starter-mcp-server-webmvc`) for shared production services.
 
-> Tested with Spring Boot 4.1.1, Spring AI 2.0.1, Kotlin 2.3.21, and Java 25.
+> Tested with Spring Boot 4.1.1, Spring AI 2.0.1, Kotlin 2.3.21, and Java 25 (Legacy MCP `2025-06-18`). Your `@McpTool` and `@McpResource` beans carry over unchanged to **Spring AI 2.1.1**; for switching to the stateless **`2026-07-28` (`protocol: MODERN`)** server and recent CVE fixes, see [Migrating to Spring AI 2.1 Session API and Stateless MCP](/en/posts/spring-ai-2-1-session-api-stateless-mcp-migration/).
 {: .prompt-info }
 
 ---

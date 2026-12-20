@@ -9,6 +9,9 @@ mermaid: true
 
 > 거대 언어 모델(LLM)이 현실의 다양한 시스템과 상호작용하기 위해 등장한 수많은 도구 연동 방식은 각 클라이언트와 모델 제공자마다 제각각 파편화되어 N×M의 결합 복잡도를 야기했습니다. **Model Context Protocol(MCP)**는 마치 개발 도구 생태계의 언어 서버 프로토콜(LSP)처럼, AI 애플리케이션과 외부 컨텍스트 제공자 간의 통신 규격을 개방형 표준으로 통일한 기술입니다. 본 글에서는 MCP의 등장 배경부터 Host, Client, Server 3계층 책임 분리, STDIO와 SSE 전송 메커니즘, 그리고 연결 초기화(Initialize) 핸드셰이크의 내부 동작 원리를 깊이 있게 살펴봅니다.
 
+> **스펙 버전 안내 (`2024-11-05` Legacy 기준)**: 이 글은 초기 MCP 스펙(`2024-11-05`, HTTP+SSE 및 `initialize` 세션 핸드셰이크)을 기준으로 작성되었습니다. `initialize` 핸드셰이크와 `Mcp-Session-Id`가 제거되고 완전 무상태로 개편된 최신 **`2026-07-28` Modern MCP 아키텍처**는 [Stateless MCP(2026-07-28) 아키텍처 분석: 스펙 변천사와 Modern 전환](/posts/mcp-2026-07-28-stateless-modern-architecture/) 글을 참고하세요.
+{: .prompt-info }
+
 ---
 
 ## 1. 등장 배경: N×M 파편화에서 N+M 개방형 표준으로

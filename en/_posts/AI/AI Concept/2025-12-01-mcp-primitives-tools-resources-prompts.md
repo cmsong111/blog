@@ -9,6 +9,9 @@ mermaid: true
 
 > When you first read the Model Context Protocol spec, it's fair to ask why MCP splits context into Tools, Resources, and Prompts instead of exposing everything as a function. Wrapping read-only data and reusable workflows inside generic functions blurs security boundaries and wastes round-trips. This post compares the three primitives, their control owners, and their JSON-RPC 2.0 payloads.
 
+> **Specification version note (`2024-11-05`–`2025-11-25` Legacy baseline)**: The role split across Tools, Resources, and Prompts remains unchanged in newer revisions. However, `resources/subscribe` was replaced by `subscriptions/listen` in the **`2026-07-28`** spec, which also adds `resultType` and caching hints (`ttlMs`/`cacheScope`). See [Modern Stateless MCP 2026-07-28 architecture and spec evolution](/en/posts/mcp-2026-07-28-stateless-modern-architecture/) for the latest protocol changes.
+{: .prompt-info }
+
 ---
 
 ## Comparing the three MCP primitives

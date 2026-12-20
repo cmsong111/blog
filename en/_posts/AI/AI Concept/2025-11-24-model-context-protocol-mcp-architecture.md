@@ -9,6 +9,9 @@ mermaid: true
 
 > Connecting AI apps to external tools used to mean writing custom adapters for every client and data source—an $N \times M$ maintenance trap. Model Context Protocol (MCP) standardizes that boundary the same way LSP did for editors. This post covers MCP's Host-Client-Server architecture, `stdio` vs. SSE transports, and the JSON-RPC 2.0 initialization handshake.
 
+> **Specification version note (`2024-11-05` Legacy baseline)**: This post covers the original MCP `2024-11-05` specification (HTTP+SSE and the stateful `initialize` handshake). For the current stateless **`2026-07-28` Modern MCP** redesign that removes `initialize` and `Mcp-Session-Id`, see [Modern Stateless MCP 2026-07-28 architecture and spec evolution](/en/posts/mcp-2026-07-28-stateless-modern-architecture/).
+{: .prompt-info }
+
 ---
 
 ## Moving from N×M custom adapters to an N+M standard

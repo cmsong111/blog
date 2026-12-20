@@ -9,6 +9,9 @@ mermaid: true
 
 > Model Context Protocol(MCP)을 처음 접할 때 가장 혼란스러운 지점 중 하나는 "도구(Tools), 데이터(Resources), 프롬프트(Prompts)를 왜 굳이 세 가지 개념으로 분리했을까?"라는 의문입니다. 과거 Function Calling 방식에서는 모델에 데이터를 주입하는 모든 행위를 단순 함수로 포장했지만, 이는 보안 경계가 흐려지고 시스템 부수 효과(Side Effect)의 통제가 어려워지는 문제를 낳았습니다. MCP는 모델의 능동적 실행, 외부 데이터의 안전한 관측, 사람이 주도하는 워크플로우를 명확히 분리하기 위해 3대 프리미티브를 정의합니다. 본 글에서는 이 세 가지 프리미티브의 핵심 역할과 차이점, 그리고 실제 JSON-RPC 2.0 프로토콜 페이로드를 상세히 살펴봅니다.
 
+> **스펙 버전 안내 (`2024-11-05`~`2025-11-25` Legacy 기준)**: Tools·Resources·Prompts 3대 프리미티브의 역할 분담은 최신 스펙에서도 그대로 유지됩니다. 다만 본문의 `resources/subscribe`는 최신 **`2026-07-28`** 스펙에서 `subscriptions/listen`으로 통합되었고 모든 응답에 `resultType`과 캐시 힌트(`ttlMs`/`cacheScope`)가 추가되었습니다. 최신 프로토콜 변경점은 [Stateless MCP(2026-07-28) 아키텍처 분석: 스펙 변천사와 Modern 전환](/posts/mcp-2026-07-28-stateless-modern-architecture/) 글을 참고하세요.
+{: .prompt-info }
+
 ---
 
 ## 1. 3대 프리미티브의 역할 분담과 비교

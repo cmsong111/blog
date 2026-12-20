@@ -12,7 +12,7 @@ image:
 
 > Defining every `@Tool` bean inside a single Spring Boot app works fine at first, but it creates tight monolithic coupling as soon as multiple teams own separate capabilities like order management, payments, or internal boards. **Model Context Protocol (MCP)** decouples LLM applications from tool providers over standard JSON-RPC. This post shows how to connect Spring AI 2.0.1's `spring-ai-starter-mcp-client` to both a remote Streamable HTTP server and a local STDIO CLI server, while blocking destructive tools through an `McpToolFilter` allowlist.
 
-> Tested with Spring Boot 4.1.1, Spring AI 2.0.1, Kotlin 2.3.21, and Google Gemini.
+> Tested with Spring Boot 4.1.1, Spring AI 2.0.1, Kotlin 2.3.21, and Google Gemini (Legacy MCP `2025-06-18`). For upgrading to **Spring AI 2.1.1** and the stateless **`2026-07-28` (`MODERN`)** MCP client (`client-scope`, Modern STDIO), see [Migrating to Spring AI 2.1 Session API and Stateless MCP](/en/posts/spring-ai-2-1-session-api-stateless-mcp-migration/).
 {: .prompt-info }
 
 ---

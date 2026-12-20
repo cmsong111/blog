@@ -12,6 +12,9 @@ image:
 
 > 앞선 포스트에서 스프링 부트가 외부 MCP 서버의 도구를 소비하는 **MCP Client**를 다루었다면, 이번에는 반대로 **"우리가 보유한 스프링 부트 사내 시스템(주문 도메인, 게시판, ERP DB 등)을 AI 에이전트가 호출할 수 있는 MCP Server로 노출하는 방법"**을 살펴봅니다. Spring AI 2.0.1은 로컬 개발 환경용 프로세스 파이프 방식인 **STDIO 전송**(`spring-ai-starter-mcp-server`)과 엔터프라이즈 마이크로서비스 배포용 표준 프로토콜인 **WebMVC Streamable HTTP 전송**(`spring-ai-starter-mcp-server-webmvc`)을 공식 지원합니다. 본 글에서는 두 방식의 서버 구축과 **`@McpTool`**, **`@McpResource`** 어노테이션 기반 엔드포인트 설계법을 구현해 봅니다.
 
+> **버전 안내 (`Spring AI 2.0.1` · Legacy MCP `2025-06-18` 기준)**: 이 글의 `@McpTool`·`@McpResource` 빈 작성법은 `2.1.1`에서도 그대로 유지되지만, 예제 저장소와 `Mcp-Session-Id` 핸드셰이크는 `Spring AI 2.0.1` 기준입니다. 최신 `Spring AI 2.1.1`의 **Stateless MCP(`2026-07-28`, `protocol: MODERN`)** 전환과 보안 패치는 [Spring AI 2.1 Session API와 Stateless MCP 마이그레이션 가이드](/posts/spring-ai-2-1-session-api-stateless-mcp-migration/)를 참고하세요.
+{: .prompt-info }
+
 ---
 
 ## 두 가지 MCP 서버 아키텍처 비교
