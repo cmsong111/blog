@@ -64,7 +64,7 @@ flowchart TD
     D -->|"Start targets and units in parallel"| E["User services (sshd / dockerd / apps)"]
 ```
 
-- **Firmware (`UEFI` / `BIOS`)**: Initializes hardware (POST) and loads the bootloader binary from the EFI System Partition (`/boot/efi`).
+- **Firmware (`UEFI` / `BIOS`)**: Initializes hardware (POST) and loads the bootloader binary from the EFI System Partition (`/boot/efi`). For the full hardware and firmware sequence—Reset Vector, MBR vs. GPT, Secure Boot, and `ExitBootServices()`—see [How a computer boots from BIOS and UEFI to the OS kernel](/en/posts/computer-boot-process-bios-uefi-mbr-gpt/).
 - **Bootloader (`GRUB2`)**: Loads the compressed kernel (`vmlinuz-*`) and initial RAM filesystem (`initramfs` / `initrd.img-*`) into memory with kernel parameters (`root=UUID=...`, `ro`).
 - **Kernel initialization and `initramfs`**: The kernel initializes scheduling, memory management, and core drivers. If the real root filesystem (`/`) lives on LVM, RAID, LUKS encryption, or NVMe, the kernel uses **`initramfs`** as a temporary in-memory root to load storage drivers, mount the real `/`, and execute `switch_root`.
 - **PID 1 (`systemd`)**: Once `/` is mounted, the kernel launches `/sbin/init` (a symlink to `systemd` on modern distributions) as **PID 1**. `systemd` then starts mounts, networking, `sshd`, and `dockerd` according to unit dependencies.

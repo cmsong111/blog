@@ -66,7 +66,7 @@ flowchart TD
     D -->|"타깃 및 유닛 병렬 기동"| E["사용자 서비스 (sshd / dockerd / 앱)"]
 ```
 
-- **1단계 — 펌웨어 (`UEFI` / `BIOS`)**: 메인보드 하드웨어를 초기화(POST)하고, UEFI 환경에서는 EFI 시스템 파티션(ESP, 보통 `/boot/efi`)에서 부트로더 바이너리를 찾아 실행합니다.
+- **1단계 — 펌웨어 (`UEFI` / `BIOS`)**: 메인보드 하드웨어를 초기화(POST)하고, UEFI 환경에서는 EFI 시스템 파티션(ESP, 보통 `/boot/efi`)에서 부트로더 바이너리를 찾아 실행합니다. 펌웨어 POST, MBR vs GPT 파티션 구조, Secure Boot, `ExitBootServices()`까지의 하드웨어·펌웨어 부팅 단계는 [BIOS·UEFI와 MBR·GPT로 이해하는 컴퓨터 부팅 과정](/posts/computer-boot-process-bios-uefi-mbr-gpt/)에서 별도로 정리했습니다.
 - **2단계 — 부트로더 (`GRUB2`)**: `/boot`에 있는 압축된 리눅스 커널 이미지(`vmlinuz-*`)와 초기 램 디스크 이미지(`initramfs` / `initrd.img-*`)를 메모리에 올리고, 커널 커맨드라인 인자(`root=UUID=...`, `ro` 등)와 함께 제어권을 커널에 넘깁니다.
 - **3단계 — 커널 초기화와 `initramfs`**: 커널이 메모리에 풀려 실행되면 CPU·메모리 관리·스케줄러·핵심 서브시스템을 초기화합니다. 여기서 중요한 역할을 하는 것이 **`initramfs`**입니다. 실제 루트 디스크(`/`)가 LVM, RAID, LUKS 암호화, NVMe, 혹은 네트워크 스토리지 위에 있으면 커널 단독으로 바로 마운트하지 못할 수 있습니다. `initramfs`는 메모리에 펼쳐지는 임시 루트 파일시스템으로, 필요한 스토리지 드라이버 모듈을 적재해 실제 `/`를 마운트한 뒤 `switch_root`로 제어권을 넘깁니다.
 - **4단계 — `PID 1` (`systemd`)과 사용자 공간 기동**: 실제 루트 파일시스템이 마운트되면 커널은 사용자 공간의 첫 번째 프로세스인 `/sbin/init`(현대 리눅스 배포판 대부분은 `systemd`로의 심볼릭 링크)을 **PID 1**로 실행합니다. 이후 `systemd`가 의존성 그래프에 따라 파일시스템 마운트, 네트워크 설정, `sshd`, `dockerd` 같은 데몬을 병렬로 띄웁니다.
