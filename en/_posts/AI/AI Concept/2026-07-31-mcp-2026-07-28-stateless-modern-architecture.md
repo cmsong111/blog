@@ -1,7 +1,7 @@
 ---
 title: "Modern stateless MCP 2026-07-28 architecture and spec evolution"
 description: "How MCP 2026-07-28 drops initialize and Mcp-Session-Id for a stateless core, adds server/discover, MRTR, subscriptions/listen, caching, and deprecates 3 APIs."
-date: 2026-12-20 10:00:00 +0900
+date: 2026-07-31 12:00:00 +0900
 tags: [ai, mcp, architecture]
 alt_url: /posts/mcp-2026-07-28-stateless-modern-architecture/
 mermaid: true

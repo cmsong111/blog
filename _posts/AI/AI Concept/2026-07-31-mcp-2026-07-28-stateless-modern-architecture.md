@@ -1,7 +1,7 @@
 ---
 title: "Stateless MCP(2026-07-28) 아키텍처 분석: 스펙 변천사와 Modern 전환"
 description: "MCP 2024-11-05에서 최신 2026-07-28 Stateless 스펙까지의 진화 과정과 initialize·Mcp-Session-Id 제거, server/discover, MRTR, subscriptions/listen, 확장·폐기 정책을 분석합니다."
-date: 2026-12-20 10:00:00 +0900
+date: 2026-07-31 12:00:00 +0900
 tags: [ai, mcp, architecture]
 alt_url: /en/posts/mcp-2026-07-28-stateless-modern-architecture/
 mermaid: true
