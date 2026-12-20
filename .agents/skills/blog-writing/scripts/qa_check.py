@@ -3,10 +3,10 @@
 남주의 커밋로그(namju.kim) 한/영 통합 정적 QA 검증 스크립트.
 
 검사 항목:
-1. Front Matter 필수 필드 (title, description, date, tags) 및 categories 생략 여부
-2. 제목 금지어 (KO 어그로/과장 표현, EN 클릭베이트/AI-slop 표현) 검사
+1. Front Matter 필수 필드 (title, description 언어별 권장 길이·중복, date, tags) 및 categories 생략 여부
+2. 제목 금지어 (KO 어그로/과장 표현, EN 클릭베이트/AI-slop 표현, 의문형 제목) 검사
 3. 파일명 규칙, 미래 날짜, 언어별 퍼머링크·중분류 카테고리 슬러그 및 전역 태그 슬러그 중복 검사
-4. 본문 분량 (코드·Mermaid 제외 순수 본문 KO < 600자 / EN < 300 words Thin Content 오류)
+4. 본문 분량 (코드·Mermaid 제외 순수 본문 KO < 600자 / EN < 300 words Thin Content 오류) 및 인아티클 광고용 H2 구조 검사
 5. 다국어 번역 쌍(alt_url) 형식·대상 실재 여부·양방향 상호 참조(reciprocity) 검사
 6. Mermaid 및 Chart.js 문법 (노드/엣지 특수문자 따옴표, 스타일링 HTML 태그, mermaid/chart flag 일치, JSON 유효성)
 7. 이미지 무결성 (깨진 로컬 이미지, 빈 alt, 이중 슬래시 /assets//, 외부 핫링크, >1MB 대용량, 고아 이미지)
@@ -137,6 +137,7 @@ def main():
     all_img_refs = set()
     tag_slug_variants = defaultdict(lambda: defaultdict(list))
     declared_alt_urls = {}
+    descriptions_by_lang = {"ko": defaultdict(list), "en": defaultdict(list)}
 
     # Pass 1: filename, slug, subcategory structure, and frontmatter parsing
     for lang, root in POST_ROOTS:
@@ -213,8 +214,13 @@ def main():
             errors["missing_title"].append(p)
         if not desc:
             errors["missing_description"].append(p)
-        elif len(desc) < 50 or len(desc) > 170:
-            warnings["description_length_out_of_range"].append(f"{p} ({len(desc)}자)")
+        else:
+            descriptions_by_lang[lang][desc].append(p)
+            min_desc, max_desc = (80, 155) if lang == "ko" else (100, 160)
+            if len(desc) < min_desc or len(desc) > max_desc:
+                warnings["description_length_out_of_range"].append(
+                    f"{p} ({len(desc)}자, 권장 {min_desc}~{max_desc})"
+                )
         if not date_val:
             errors["missing_date"].append(p)
         if not tags_val and not re.search(r"^tags:\s*\n\s*-", fm, re.M):
@@ -252,6 +258,8 @@ def main():
                     declared_alt_urls[route] = alt_url
 
         # 2. Title style check
+        if title.endswith("?"):
+            warnings["question_mark_title"].append(f"{p}: {title}")
         if lang == "ko":
             for pat in PROHIBITED_TITLE_PATTERNS_KO:
                 if re.search(pat, title):
@@ -261,8 +269,13 @@ def main():
                 if re.search(pat, title, re.IGNORECASE):
                     warnings["prohibited_title_word"].append(f"{p}: {title}")
 
-        # 3. Prose length (excluding code & mermaid blocks)
+        # 3. Prose length & H2 structure (excluding code & mermaid blocks)
         prose = re.sub(r"```.*?```", "", body, flags=re.DOTALL)
+        h2_headings = re.findall(r"^##\s+", prose, re.M)
+        if len(h2_headings) < 2:
+            warnings["insufficient_h2_for_in_article_ad"].append(
+                f"{p} (H2 {len(h2_headings)}개)"
+            )
         if lang == "ko":
             prose_chars = len(re.sub(r"\s+", "", prose))
             if prose_chars < 600:
@@ -429,6 +442,13 @@ def main():
                 f"{var}({len(files)}건)" for var, files in sorted(variants.items())
             )
             errors["duplicate_tag_slug"].append(f"/tags/{slug}/ -> {detail}")
+
+    for lang in ("ko", "en"):
+        for desc_text, files in sorted(descriptions_by_lang[lang].items()):
+            if len(files) > 1:
+                warnings["duplicate_description"].append(
+                    f"[{lang}] {', '.join(files)}"
+                )
 
     # Check drafts + tabs + configs for image references so draft/tab images aren't flagged as orphan
     extra_refs = set()

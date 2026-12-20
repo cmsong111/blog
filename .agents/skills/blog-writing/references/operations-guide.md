@@ -37,20 +37,38 @@
 
 ---
 
-## 3. 정기 유지보수 체크리스트 (월간 / 분기별)
+## 3. 검색 콘솔 · 색인 운영 (Google Search Console & 네이버 서치어드바이저)
+
+블로그에 구현된 기술 SEO 장치와 발행 후 검색 콘솔 점검 루프를 함께 관리합니다.
+
+- **구현된 자동화 장치**:
+  - `_includes/metadata-hook.html`: 네이버 서치어드바이저 소유 확인, 한·영 상호 `hreflang`, `BreadcrumbList` JSON-LD, 조건부 `noindex` 주입
+  - `_plugins/seo-sitemap-hook.rb`: 얇은 태그 아카이브(`/tags/*/`) 및 페이지네이션(`/page2+/`) `sitemap.xml` 제외 및 `noindex` 자동 적용
+  - `_plugins/image-dimensions-hook.rb`: 로컬 이미지 고유 `width`/`height` 자동 주입 (Core Web Vitals CLS 방지)
+- **발행 후 점검 루프**:
+  - **사이트맵 · 색인 상태**: Google Search Console과 네이버 서치어드바이저에서 `/sitemap.xml` 및 `/en/sitemap.xml` 반영 여부, 색인 제외 사유(`발견됨 - 현재 색인이 생성되지 않음`, `중복 페이지` 등) 확인
+  - **다국어 `hreflang` 확인**: 번역 쌍 발행 후 `tools/check-multilingual.py` 통과 여부와 실제 검색 결과에서 언어별 URL이 올바르게 매칭되는지 점검
+  - **CTR · 검색어 피드백**: 노출은 높지만 CTR이 낮은 글은 `title`·`description`과 검색 의도의 어긋남을 점검하고, 원래 글과 다른 질문으로 유입되는 검색어는 `blog-tech-research`의 후속 글감 후보로 연결 (`references/discovery-guide.md` 기준)
+
+---
+
+## 4. 정기 유지보수 체크리스트 (월간 / 분기별)
 
 ```bash
 # 원커맨드 전체 저장소 건강 점검 (KO + EN 통합)
 python3 .agents/skills/blog-writing/scripts/qa_check.py
 ```
 
-1. **기술 최신성 점검 (분기별)**:
+1. **검색 콘솔 · 색인 점검 (월간)**:
+   - Google Search Console 및 네이버 서치어드바이저에서 신규 발행 글 색인 누락, 크롤링 오류, `noindex` 오적용 여부 확인
+   - 노출↑·CTR↓ 상위 글 및 유입이 급감한 글 목록을 추려 `title`/`description` 개선 또는 최신화 대상으로 분류
+2. **기술 최신성 점검 (분기별)**:
    - 홈서버 컨테이너(Docker 이미지 아카이브/유지보수 중단 여부), Spring Boot / Spring AI / Vite 메이저 릴리즈 변경점 확인
    - 더 이상 동작하지 않는 글은 상단에 `{: .prompt-warning }`으로 변경 이력과 대안 도구 안내 추가 (번역 쌍이 있는 경우 한국어·영어 글 모두 동기화)
    - 후속 버전(v1 → v2) 글 발행 시 기존 글 상단에 `{: .prompt-info }` 크로스 링크 추가
-2. **자산 및 설정 점검**:
+3. **자산 및 설정 점검**:
    - `assets/images/` 내 미사용(고아) 이미지 및 1MB 초과 이미지 정리
    - `_config.yml` 및 `_config_en.yml` `exclude`, `.github/workflows/pages-deploy.yml` `paths-ignore`에 내부 문서·스킬 폴더가 누락되지 않았는지 확인
-3. **인프라·테마 버전 점검 (반기별)**:
+4. **인프라·테마 버전 점검 (반기별)**:
    - `jekyll-theme-chirpy`, `jekyll`, `html-proofer`, GitHub Actions, Ruby 버전, `.devcontainer/devcontainer.json` 베이스 이미지 LTS 상태 확인
 
