@@ -269,8 +269,13 @@ def main():
                 if re.search(pat, title, re.IGNORECASE):
                     warnings["prohibited_title_word"].append(f"{p}: {title}")
 
-        # 3. Prose length & H2 structure (excluding code & mermaid blocks)
-        prose = re.sub(r"```.*?```", "", body, flags=re.DOTALL)
+        # 3. Prose length & H2 structure (excluding fenced code & mermaid blocks)
+        prose = re.sub(
+            r"(?m)^(?:[ \t]*>[ \t]?)*[ \t]{0,3}```[^\n]*\n.*?\n(?:[ \t]*>[ \t]?)*[ \t]{0,3}```[ \t]*$",
+            "",
+            body,
+            flags=re.DOTALL,
+        )
         h2_headings = re.findall(r"^##\s+", prose, re.M)
         if len(h2_headings) < 2:
             warnings["insufficient_h2_for_in_article_ad"].append(

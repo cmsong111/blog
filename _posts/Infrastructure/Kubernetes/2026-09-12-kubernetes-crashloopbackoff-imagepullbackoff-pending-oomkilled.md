@@ -1,6 +1,6 @@
 ---
 title: "Kubernetes CrashLoopBackOff·Pending·OOMKilled 진단 순서"
-description: "Kubernetes에서 Pending, ImagePullBackOff, CrashLoopBackOff, OOMKilled(137) 장애가 발생했을 때 5분 안에 원인을 좁히는 진단 순서와 distroless 컨테이너용 kubectl debug 사용법을 kind 클러스터에서 검증합니다."
+description: "Kubernetes에서 Pending, ImagePullBackOff, CrashLoopBackOff, OOMKilled(137) 장애가 발생했을 때 원인을 좁히는 진단 순서와 distroless 컨테이너용 kubectl debug 사용법을 kind에서 검증합니다."
 date: 2026-09-12 09:00:00 +0900
 tags: [kubernetes, troubleshooting, docker, logging, linux]
 alt_url: /en/posts/kubernetes-crashloopbackoff-imagepullbackoff-pending-oomkilled/

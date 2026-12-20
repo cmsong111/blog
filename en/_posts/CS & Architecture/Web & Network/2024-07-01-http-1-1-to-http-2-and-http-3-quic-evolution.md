@@ -1,5 +1,5 @@
 ---
-title: "What stalls when packets go missing in HTTP/1.1, HTTP/2, and HTTP/3?"
+title: "Packet loss and HOL blocking across HTTP/1.1, HTTP/2, and HTTP/3"
 description: "Compare HTTP/1.1, HTTP/2 multiplexing with HPACK, and UDP-based HTTP/3 over QUIC, including HOL blocking, curl checks, and production rollout trade-offs."
 date: 2024-07-01 12:00:00 +0900
 tags: [networking, https, performance, backend]

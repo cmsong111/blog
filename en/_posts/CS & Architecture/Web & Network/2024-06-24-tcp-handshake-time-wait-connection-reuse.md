@@ -1,6 +1,6 @@
 ---
 title: "Why TCP keeps connections in TIME_WAIT"
-description: "Understand TCP 3-way and 4-way handshakes, why TIME_WAIT remains after close, and how to diagnose ephemeral port exhaustion and fix it with HTTP connection pooling."
+description: "Understand TCP 3-way and 4-way handshakes, why TIME_WAIT persists after close, and how to diagnose ephemeral port exhaustion with HTTP connection pooling."
 date: 2024-06-24 12:00:00 +0900
 tags: [networking, linux, performance, troubleshooting]
 alt_url: /posts/tcp-handshake-time-wait-connection-reuse/

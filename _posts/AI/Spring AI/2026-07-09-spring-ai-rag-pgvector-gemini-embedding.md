@@ -1,6 +1,6 @@
 ---
 title: "PostgreSQL PGvector와 Google GenAI Embeddings 기반 RAG 질의응답"
-description: Spring AI 2.0.1에서 PostgreSQL pgvector 확장과 Google GenAI gemini-embedding-001 모델을 연동하고, HNSW 인덱스 차원 한계 극복 및 QuestionAnswerAdvisor 기반 사내 문서 RAG 질의응답 파이프라인을 구축합니다.
+description: Spring AI 2.0.1에서 PostgreSQL pgvector와 Google GenAI gemini-embedding-001을 연동하고, HNSW 인덱스 차원 한계를 해결해 QuestionAnswerAdvisor 기반 RAG 질의응답을 구축합니다.
 date: 2026-07-09 12:00:00 +0900
 tags: [spring-ai, gemini, rag, postgresql]
 alt_url: /en/posts/spring-ai-rag-pgvector-gemini-embedding/

@@ -10,7 +10,7 @@ image:
   alt: Gemini 구조화된 출력(Structured Output) 통합 테스트 통과 콘솔
 ---
 
-> LLM 응답을 백엔드 비즈니스 로직에 결합할 때 가장 빈번하게 발생하는 장애는 비정형 텍스트, 마크다운 백틱(```json) 침범, 혹은 잘못된 Enum 키 생성으로 인한 역직렬화 실패입니다. 본 글에서는 Spring AI 2.0.1의 **`BeanOutputConverter`**와 Google Gemini의 **제공자 네이티브 JSON Schema(Constrained Decoding)**를 결합하여 복잡한 중첩 객체와 Enum DTO를 100% 문법 보장으로 파싱하는 실전 해결책을 소개합니다.
+> LLM 응답을 백엔드 비즈니스 로직에 결합할 때 가장 빈번하게 발생하는 장애는 비정형 텍스트, 마크다운 백틱(`` ```json ``) 침범, 혹은 잘못된 Enum 키 생성으로 인한 역직렬화 실패입니다. 본 글에서는 Spring AI 2.0.1의 **`BeanOutputConverter`**와 Google Gemini의 **제공자 네이티브 JSON Schema(Constrained Decoding)**를 결합하여 복잡한 중첩 객체와 Enum DTO를 100% 문법 보장으로 파싱하는 실전 해결책을 소개합니다.
 
 ---
 

@@ -1,6 +1,6 @@
 ---
 title: "Docker 컨테이너 PID 1 프로세스와 Graceful Shutdown 설정"
-description: "docker stop 시 컨테이너가 10초 뒤 Exit Code 137(SIGKILL)로 강제 종료되는 PID 1 시그널 차단 원인을 실측하고, Exec form, exec 엔트리포인트, tini(--init), Spring Boot Graceful Shutdown 설정을 정리합니다."
+description: "docker stop 시 Exit Code 137(SIGKILL)로 강제 종료되는 PID 1 시그널 차단 원인을 실측하고, Exec form, exec 엔트리포인트, tini(--init), Spring Boot Graceful Shutdown 설정을 정리합니다."
 date: 2026-06-06 12:00:00 +0900
 tags: [docker, linux, troubleshooting]
 alt_url: /en/posts/docker-pid1-graceful-shutdown-tini/
