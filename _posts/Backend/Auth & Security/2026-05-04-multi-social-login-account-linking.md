@@ -439,18 +439,21 @@ class AdminSocialLoginHandler(
 사용자 프로필 페이지에서 카카오, 구글 계정이 정상 연동되어 있고, 네이버 계정을 신규 추가할 수 있는 상태를 확인할 수 있습니다.
 
 ![사용자 프로필 다중 소셜 연동 배지 화면](/assets/images/2026-05-04/user-profile-multi-social-chips.png)
+_그림 1. 카카오·구글 연동 상태와 네이버 추가 연동 버튼을 표시하는 사용자 프로필 UI._
 
 ### 1회용 코드 교환 및 JWT 발급 검증
 
 소셜 로그인이 완료되어 발급된 1회용 코드(`slc_...`)를 `POST /api/v1/auth/social/token`으로 전달하여 최종 JWT 토큰을 발급받는 과정입니다.
 
 ![소셜 인가 코드 토큰 교환 터미널 결과 화면](/assets/images/2026-05-04/social-code-exchange-token-response.png)
+_그림 2. 1회용 소셜 인가 코드(`slc_...`)를 `POST /api/v1/auth/social/token`으로 교환해 JWT를 발급받은 결과._
 
 ### 보안 아키텍처 흐름 비교
 
 아래 인포그래픽은 일반 사용자의 무상태 API 흐름과 사내 관리자의 세션 기반 흐름이 어떻게 격리되어 안전하게 동작하는지를 한눈에 보여줍니다.
 
 ![사용자 vs 관리자 소셜 로그인 보안 아키텍처 다이어그램](/assets/images/2026-05-04/admin-vs-user-oauth-flow-diagram.png)
+_그림 3. 일반 사용자 무상태 API 흐름과 사내 관리자 세션 기반 소셜 로그인 흐름 비교._
 
 ---
 

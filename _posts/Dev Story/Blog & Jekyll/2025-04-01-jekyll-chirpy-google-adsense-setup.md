@@ -100,6 +100,7 @@ google.com, pub-9883771255224638, DIRECT, f08c47fec0942fa0
 배포 후 브라우저 주소창에 `https://namju.kim/ads.txt`로 직접 접속하여 해당 텍스트가 정상적으로 노출되는지 검증합니다.
 
 ![namju.kim/ads.txt 접근 시 게시자 ID 정상 노출 화면](/assets/images/2025-04-01/ads-txt-browser-check.png)
+_그림 1. 도메인 루트 경로(`/ads.txt`)에서 애드센스 게시자 ID가 정상 응답되는 확인 화면._
 
 ---
 
@@ -123,10 +124,12 @@ google.com, pub-9883771255224638, DIRECT, f08c47fec0942fa0
 애드센스 사이트 관리 화면에서도 도메인 상태가 초록색 **준비됨(Ready)**으로 정상 전환된 것을 확인했습니다.
 
 ![구글 애드센스 사이트 관리 화면의 namju.kim 준비됨 및 승인 완료 상태](/assets/images/2025-04-01/adsense-site-ready.png)
+_그림 2. 구글 애드센스 사이트 관리 패널에서 `namju.kim` 도메인이 준비됨(Ready) 상태로 전환된 화면._
 
 승인 완료 후 자동 광고를 활성화하면 아래와 같이 본문 콘텐츠 사이에 인아티클/디스플레이 광고가 자연스럽게 배치됩니다.
 
 ![블로그 본문 내 인아티클 광고 배치 미리보기](/assets/images/2025-04-01/adsense-article-preview.png)
+_그림 3. 자동 광고 활성화 후 블로그 본문 섹션 사이에 배치된 인아티클 광고 미리보기._
 
 ---
 

@@ -1,5 +1,5 @@
 ---
-title: "AI 도구 연동의 새로운 표준: Model Context Protocol(MCP) 아키텍처 분석"
+title: "Model Context Protocol(MCP) 아키텍처와 JSON-RPC 통신 구조"
 description: "LLM과 외부 시스템 결합도를 N×M에서 N+M으로 낮추는 MCP의 배경, Host-Client-Server 구조, stdio·SSE 전송 계층, JSON-RPC 2.0 라이프사이클을 분석합니다."
 date: 2025-11-24 12:00:00 +0900
 tags: [ai, mcp, architecture]
@@ -244,7 +244,6 @@ sequenceDiagram
 - **Model Context Protocol(MCP)**는 AI 클라이언트와 외부 시스템 간의 결합을 개방형 표준으로 분리하여 개발 및 유지보수 복잡도를 $N \times M$에서 $N + M$으로 혁신하는 프로토콜입니다.
 - **Host, Client, Server 3계층**의 책임 분리를 통해 호스트는 UI와 보안을, 클라이언트는 세션과 프로토콜을, 서버는 고유한 도구 실행을 전담합니다.
 - 로컬 환경에서는 오버헤드가 없는 **stdio**, 원격 분산 환경에서는 **SSE/HTTP Stream**을 통해 통신하며, JSON-RPC 2.0 기반의 엄격한 초기화 핸드셰이크로 안정성을 보장합니다.
-- 다음 글에서는 MCP 서버가 외부에 컨텍스트를 제공하는 **3대 핵심 프리미티브(Tools, Resources, Prompts)**의 명확한 역할 정의와 페이로드 스펙을 비교해 보겠습니다.
 
 ---
 

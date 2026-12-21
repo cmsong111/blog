@@ -295,4 +295,3 @@ _그림 3. 20개 도구 정적 등록(3,420 토큰) 대비 동적 도구 검색(
 - 도구 수가 늘어날수록 모든 도구를 정적으로 등록하는 방식은 토큰 비용과 모델의 추론 정확도 측면에서 한계에 부딪힙니다.
 - Spring AI 2.0의 **`ToolSearchToolCallingAdvisor`**는 모델에게 도구 검색 메타 도구만 노출하고, 질문에 부합하는 도구만 런타임에 동적으로 주입합니다.
 - 검색 엔진으로는 인메모리 BM25 점수를 지원하는 **`LuceneToolIndex`**가 가장 적절하며, 세션 누수를 막기 위해 **`CompositeEvictionStrategy` (LRU + TTL)**를 반드시 함께 설정해야 합니다.
-- 다음 글에서는 개별 스프링 빈 도구를 넘어 업계 표준 프로토콜로 AI 에이전트와 도구를 분리하는 **Spring AI MCP(Model Context Protocol) Client 아키텍처와 연동**을 다룹니다.

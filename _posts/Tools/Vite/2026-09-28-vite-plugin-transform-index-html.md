@@ -215,6 +215,7 @@ export default defineConfig({
 `npm run dev` 구동 후 로컬 HTTP 요청을 통해 반환되는 HTML 마크업을 확인합니다.
 
 ![Vite 개발 서버 환경에서 transformIndexHtml을 통해 동적 주입된 HTML 태그 확인](/assets/images/2026-09-28/vite-html-transform-dev-inspect.png)
+_그림 1. 개발 서버 응답 HTML에 동적 주입된 환경 메타 태그와 디버그 배너 확인 화면._
 
 - `<head>` 영역에 `robots: noindex, nofollow` 및 `app:env: development` 메타 태그가 깔끔하게 주입되었습니다.
 - `<body>`의 가장 첫머리(`body-prepend`)에 개발자 인지용 빨간색 경고 배너 `<div>`가 삽입되어 화면 최상단에 노출됩니다.
@@ -224,6 +225,7 @@ export default defineConfig({
 이번에는 프로덕션 모드로 빌드를 수행한 뒤, 생성된 `dist/index.html`을 검사합니다.
 
 ![프로덕션 빌드 후 dist/index.html에 최적화 주입된 OpenGraph 및 CDN 스크립트 검증](/assets/images/2026-09-28/vite-html-transform-dist-output.png)
+_그림 2. 프로덕션 빌드 결과물 `dist/index.html`에 반영된 OpenGraph 메타 태그와 외부 스크립트._
 
 - 개발 전용 배너와 `noindex` 태그는 완전히 제거되었습니다.
 - OpenGraph 태그(`og:title`, `og:image`, `og:url`)와 Google Tag Manager 스크립트가 적절한 위치에 주입되어 완벽한 SEO 구성을 갖추었습니다.

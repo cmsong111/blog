@@ -197,6 +197,7 @@ export type IconName =
 `pnpm vite build` 명령을 실행하여 플러그인의 스프라이트 집계와 최적화 결과를 확인합니다.
 
 ![vite-plugin-svg-icons 적용 후 프로덕션 빌드 요약 터미널 콘솔](/assets/images/2026-08-17/vite-svg-icons-build-summary.png)
+_그림 1. SVG 아이콘 38개를 SVGO로 최적화해 단일 스프라이트로 집계한 프로덕션 빌드 요약._
 
 빌드 로그를 분석해 보면:
 - `src/assets/icons` 디렉토리에 위치한 **38개의 개별 SVG 파일**이 빌드 과정에서 감지되었습니다.
@@ -208,6 +209,7 @@ export type IconName =
 로컬 개발 서버에서 curl을 통해 렌더링된 HTML 마크업과 컴포넌트 소스를 검증해 보았습니다.
 
 ![Vite 개발 서버 환경에서 SVG 스프라이트 DOM 구조 및 SvgIcon 검증 콘솔](/assets/images/2026-08-17/vite-svg-sprite-dom-inspect.png)
+_그림 2. `__svg__icons__dom__` 컨테이너에 등록된 `<symbol>` 요소와 `SvgIcon` 참조 구조 확인 결과._
 
 `body` 태그 최상단에 `id="__svg__icons__dom__"` 컨테이너가 마운트되고, 하위에 각 아이콘이 고유 ID를 부여받은 `<symbol>` 엘리먼트로 등록된 것을 확인할 수 있습니다. UI 컴포넌트에서는 `<use xlink:href="#icon-dashboard">` 형태로 간결하게 참조됩니다.
 

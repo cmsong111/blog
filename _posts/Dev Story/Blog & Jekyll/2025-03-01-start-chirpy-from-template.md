@@ -81,6 +81,7 @@ flowchart TD
 3. **`Build and deployment`** 섹션의 **`Source`** 항목을 기본값인 `Deploy from a branch`에서 **`GitHub Actions`**로 변경합니다.
 
 ![GitHub Pages 배포 소스 설정 화면](/assets/images/2025-03-18/github-pages-custom-domain-settings.png)
+_그림 1. GitHub Pages 설정에서 배포 소스를 GitHub Actions로 전환하는 화면._
 
 ### Step 2. 자동 배포 워크플로우 (`pages-deploy.yml`)의 역할
 
@@ -122,6 +123,7 @@ jobs:
 빌드가 성공적으로 완료되면 GitHub Actions 탭에서 초록색 체크 표시와 함께 배포 URL이 활성화됩니다.
 
 ![GitHub Actions 배포 파이프라인 실행 화면](/assets/images/2025-03-01/github-actions-deploy-workflow.png)
+_그림 2. GitHub Actions 탭에서 빌드와 `htmlproofer` 검증, 배포가 완료된 실행 화면._
 
 ---
 
@@ -144,6 +146,7 @@ bundle exec jekyll serve --livereload
 실행 후 브라우저에서 `http://localhost:4000`에 접속하면, 마크다운 파일을 수정하고 저장할 때마다 브라우저가 자동으로 새로고침되며 변경 사항이 즉각 반영됩니다.
 
 ![Chirpy 테마 첫 화면 렌더링 확인](/assets/images/2025-03-01/chirpy-home-card-preview.png)
+_그림 3. 로컬 개발 서버(`localhost:4000`)에서 렌더링된 Chirpy 테마 기본 홈 화면._
 
 ---
 

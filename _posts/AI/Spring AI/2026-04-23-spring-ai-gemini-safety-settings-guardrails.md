@@ -353,4 +353,3 @@ curl "http://localhost:8087/api/safety/policy?level=RELAXED"
 - Google Gemini는 4대 유해 카테고리(`HATE_SPEECH`, `HARASSMENT`, `SEXUALLY_EXPLICIT`, `DANGEROUS_CONTENT`)에 대해 프롬프트 및 응답 단계에서 이중 가드레일을 제공합니다.
 - Spring AI 2.0.1에서 `SAFETY` 차단 시 발생하는 `NoSuchElementException`을 서비스 계층에서 안전하게 포획하여 `SafetyBlockedException`으로 전환해야 합니다.
 - 유해성 차단은 서버 오류(500)가 아니므로, `@RestControllerAdvice`에서 RFC 9457 규격의 `ProblemDetail` (400 Bad Request)로 클라이언트에 명확한 실패 사유(`stage`, `reason`)를 반환하는 것이 엔터프라이즈 모범 사례입니다.
-- 다음 글에서는 LLM이 사내 데이터베이스나 외부 REST API를 능동적으로 호출하여 비즈니스 로직을 수행하는 **Spring AI Gemini @Tool 기반 Function Calling(도구 호출)과 외부 API 연동**을 다룹니다.

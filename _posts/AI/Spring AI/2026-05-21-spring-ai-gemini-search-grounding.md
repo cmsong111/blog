@@ -294,4 +294,3 @@ Google AI Studio API 정책에 따라 Search Grounding 기능을 프로덕션 UI
 - Gemini의 **Google Search Grounding**은 별도의 웹 크롤러나 벡터 DB 없이도 최신 실시간 정보를 LLM에 연동할 수 있는 가장 경제적인 솔루션입니다.
 - Spring AI 2.0.1의 `ChatClient` 옵션(`googleSearchRetrieval`)으로 검색 기능을 활성화할 수 있으나, 출처 URL과 문장별 인용 그래프는 누락됩니다.
 - 프로덕션 수준의 신뢰성 있는 출처 링크를 제공하려면, 자동 구성된 **`com.google.genai.Client` 빈으로 `groundingMetadata`를 직접 매핑**하고 `strict` 환각 방지 정책을 결합해야 합니다.
-- 다음 글에서는 수십 개 이상의 사내 도구가 등록되어 있을 때 토큰 낭비를 줄이고 라우팅 효율을 극대화하는 **ToolSearchToolCallingAdvisor를 활용한 동적 도구 검색 최적화**를 다룹니다.

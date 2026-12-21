@@ -53,6 +53,7 @@ Dokka를 사용하려면 다음 명령어를 입력하면 됩니다.
 ## 생성 결과
 
 ![생성 결과](/assets/images/2024-06-18/screenshot-1.png)
+_그림 1. Dokka로 로컬에 생성한 Java Swing 프로젝트 API 문서 화면._
 
 개발자 모드로 접속하면 왼쪽 사이드에 목차가 표시됩니다. 그러나 파일 기반으로 접속하기 때문에 정상적으로 작동하지 않습니다. 웹 서버를 통해 확인하면 정상적으로 작동합니다.
 
@@ -156,11 +157,13 @@ jobs:
 4. Save를 클릭합니다.
 
 ![GitHub 저장소 Settings의 Pages 배포 브랜치(docs) 설정 화면](/assets/images/2024-06-18/screenshot-2.png)
+_그림 2. GitHub 저장소 Settings에서 Pages 배포 브랜치를 `docs`로 지정한 설정 화면._
 
 ### 3. 확인
 
 GitHub Action 탭에서 배포 과정을 확인할 수 있습니다.
 ![GitHub Actions 탭에서 Dokka 문서 배포 워크플로우 실행 결과](/assets/images/2024-06-18/screenshot-3.png)
+_그림 3. GitHub Actions에서 Dokka 문서 빌드 및 `docs` 브랜치 배포가 완료된 실행 결과._
 
 배포가 완료되면 docs 브랜치에 문서가 push된 것을 확인할 수 있습니다. 또한, docs에 배포된 링크를 통해 문서를 확인할 수 있습니다.
 
@@ -171,6 +174,7 @@ GitHub Action 탭에서 배포 과정을 확인할 수 있습니다.
 [https://cmsong111.github.io/Restaurant-information-system/](https://cmsong111.github.io/Restaurant-information-system/)
 
 ![GitHub Pages에 배포된 Dokka API 문서 화면과 좌측 목차](/assets/images/2024-06-18/screenshot-4.png)
+_그림 4. GitHub Pages에 배포되어 좌측 목차가 정상 동작하는 Dokka API 문서 화면._
 
 위에서 사이드바에 나타나지 않던 목차가 정상적으로 표시되는 것을 확인할 수 있습니다.
 

@@ -269,8 +269,7 @@ public class App {
 위와 같이 RetrofitProvider를 사용하여 API 호출 메소드를 사용할 수 있다.
 
 ![요청 결과](/assets/images/2024-06-17/screenshot-1.png)
-
-_IP는 블러 처리하였습니다._
+_그림 1. `RetrofitProvider`를 통해 호출한 위치 조회 API 응답 결과(IP 블러 처리)._
 
 자세한 사용법은 [레트로핏2 사용법](
 https://gdsc-deu.github.io/blog/2024/05/27/Retrofit2.html) 에 작성해두었으니 참고하면 좋을듯 합니다.
@@ -279,6 +278,7 @@ https://gdsc-deu.github.io/blog/2024/05/27/Retrofit2.html) 에 작성해두었�
 ## 정리
 
 ![Retrofit2(StoreRepository.kt)와 기존 Apache HttpClient(StoreHTTP.java) 코드 비교 화면](/assets/images/2024-06-17/screenshot-2.png)
+_그림 2. Retrofit2(`StoreRepository.kt`) 인터페이스와 기존 Apache HttpClient(`StoreHTTP.java`) 구현 비교._
 
 레트로핏2 라이브러리를 사용하여 HTTP API 호출을 쉽게 할 수 있었습니다.
 

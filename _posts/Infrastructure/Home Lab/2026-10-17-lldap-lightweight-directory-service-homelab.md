@@ -195,4 +195,4 @@ docker run --rm --network identity_backend osixia/openldap:latest \
   "(uid=namju)"
 ```
 
-정상적으로 사용자의 DN(`uid=namju,ou=people,dc=namju,dc=kim`)과 소속 그룹 정보가 조회되면 중앙 계정 디렉터리 준비가 완료됩니다. 다음 글에서는 이 LLDAP을 백엔드로 삼아 모든 웹 서비스의 관문을 단일 인증(SSO)으로 통합하는 **Authelia** 구축을 진행합니다.
+정상적으로 사용자의 DN(`uid=namju,ou=people,dc=namju,dc=kim`)과 소속 그룹 정보가 조회되면 중앙 계정 디렉터리 준비가 완료됩니다. 이후 이 LLDAP을 백엔드로 연결해 단일 인증(SSO) 관문을 구성하려면 [Authelia와 Nginx Proxy Manager 기반 SSO 구성](/posts/authelia-nginx-proxy-manager-sso-forward-auth/)을 함께 참고하면 됩니다.

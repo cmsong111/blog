@@ -269,6 +269,7 @@ class ApiSecurityHandlers(
 토큰 없이 API를 호출하면 로그인 페이지 리다이렉트 없이 즉시 JSON 401 응답을 수신합니다.
 
 ![API 미인증 호출 시 JSON 401 응답 화면](/assets/images/2026-05-01/api-unauthorized-json-response.png)
+_그림 1. Bearer 토큰 없이 API를 호출했을 때 리다이렉트 대신 반환되는 JSON 401 응답._
 
 ---
 
@@ -341,6 +342,7 @@ class AdminWebSecurityConfig {
 관리자 로그인이 완료되면 브라우저에 `Set-Cookie: SESSION=...; HttpOnly; SameSite=Lax` 쿠키가 정상 발급되며 대시보드로 이동합니다.
 
 ![관리자 로그인 성공 후 Set-Cookie 발급 확인](/assets/images/2026-05-01/admin-login-session-cookie.png)
+_그림 2. 관리자 로그인 성공 후 HttpOnly·SameSite=Lax 세션 쿠키 발급 및 대시보드 리다이렉트._
 
 ---
 
@@ -395,6 +397,7 @@ class ApiSecurityTest : IntegrationTestSupport() {
 Swagger UI에서도 Authorization 헤더에 Bearer 토큰을 주입하면 기대한 대로 무상태 200 OK 응답이 정상 반환됩니다.
 
 ![Swagger UI API JWT Bearer 인증 성공 화면](/assets/images/2026-05-01/swagger-api-jwt-bearer-success.png)
+_그림 3. Swagger UI에서 JWT Bearer 토큰을 주입해 무상태 200 OK 응답을 확인한 화면._
 
 ### 2. 관리자 체인 세션 고정 보호 및 리다이렉트 검증
 

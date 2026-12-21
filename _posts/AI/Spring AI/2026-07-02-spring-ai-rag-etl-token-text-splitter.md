@@ -221,4 +221,3 @@ _그림 3. 사내 규정 PDF가 7개 청크로 분할되고 chunk_index, page_nu
 - `PagePdfDocumentReader`를 통해 페이지 번호 메타데이터를 유지하며 문서를 추출합니다.
 - Spring AI 2.0.1의 `TokenTextSplitter` 결함을 보완하기 위해 문장 경계를 존중하는 **`ChunkOverlapTransformer`**를 도입하여 한글 음절 깨짐을 원천 방지해야 합니다.
 - `department`, `author`, `chunk_index` 등 풍부한 메타데이터를 부여해야 다음 단계인 벡터 데이터베이스에서 정밀한 메타데이터 필터링(`Filter.Expression`)이 가능해집니다.
-- 다음 글에서는 이렇게 생성된 청크를 Google Gemini 임베딩 모델(`gemini-embedding-001`)로 벡터화하여 PostgreSQL에 저장하고 시맨틱 유사도 검색을 수행하는 **PGvector & Gemini RAG 질의응답 구축**을 다룹니다.

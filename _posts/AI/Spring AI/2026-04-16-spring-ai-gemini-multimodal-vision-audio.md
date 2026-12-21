@@ -402,4 +402,3 @@ _그림 3. 음성 파일 업로드 시 Gemini가 직접 요약, 참석자, 액�
 - Spring AI 2.0.1의 **`Media` 추상화**를 사용하면 파일 바이너리를 간단히 `UserMessage`에 첨부할 수 있습니다.
 - Google Gemini의 **네이티브 멀티모달**을 활용하면 별도의 OCR 및 STT 인프라 없이도 단일 API 호출로 시각/음성 데이터를 분석할 수 있습니다.
 - 브라우저나 OS마다 다른 MIME 타입은 `MediaFile`을 통해 Gemini 정규 규격(`image/jpeg`, `audio/mp3`, `audio/wav`)으로 사전에 변환하여 `400 INVALID_ARGUMENT` 오류를 방지해야 합니다.
-- 다음 글에서는 악의적이거나 민감한 사용자 입력으로부터 AI 서비스를 안전하게 보호하는 **Google Gemini SafetySettings 설정과 유해성 차단 가드레일 구현**을 다룹니다.

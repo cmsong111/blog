@@ -277,4 +277,3 @@ _그림 3. Spring Boot가 실행한 OrderTools의 결과 JSON이 MCP text 콘텐
 - Spring AI 2.0.1은 **`spring-ai-starter-mcp-server-webmvc`**를 통해 내장 톰캣 기반의 **Streamable HTTP** 표준 MCP 서버를 손쉽게 제공합니다.
 - **`@McpTool`**과 **`@McpResource`** 어노테이션으로 기존 스프링 빈 메서드를 AI 에이전트의 액션 및 지식 리소스로 노출할 수 있습니다.
 - `destructiveHint` 메타데이터를 활용하여 위험한 CUD 작업에 대해 AI 클라이언트의 사용자 승인(Human-in-the-loop)을 유도할 수 있습니다.
-- 다음 글에서는 사내 대용량 비정형 문서를 파싱하여 검색 가능한 청크로 분할하는 **문서 수집 ETL 파이프라인과 TokenTextSplitter 청킹 전략**을 다룹니다.

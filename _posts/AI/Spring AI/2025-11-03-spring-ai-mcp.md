@@ -178,15 +178,19 @@ MCP 서버 설정 파일 (JSON, 예: mcp-config.json)
 ## 동작 확인 (스크린샷)
 사용 가능한 MCP 도구들 확인  
 ![MCP 연결 확인](/assets/images/2025-11-03/screenshot_0.png)
+_그림 1. MCP 클라이언트에 등록된 `ArticleService`의 게시글 CRUD 도구 5종 목록._
 
 게시글 생성 및 수정 요청  
 ![게시글 생성/수정](/assets/images/2025-11-03/screenshot_1.png)
+_그림 2. 자연어 프롬프트로 `createArticle`과 `updateArticle` 도구를 호출한 실행 결과._
 
 게시글 조회 및 삭제 요청  
 ![게시글 조회/삭제](/assets/images/2025-11-03/screenshot_2.png)
+_그림 3. `getArticle`로 수정된 게시글을 조회하고 `deleteArticle`을 호출한 실행 결과._
 
 게시글 삭제 확인  
 ![게시글 삭제 확인](/assets/images/2025-11-03/screenshot_3.png)
+_그림 4. `deleteArticle` 실행 후 `listArticles`로 게시글 삭제를 확인한 결과._
 
 ## Spring AI 2.0.x 전환 포인트 및 실무 체크리스트
 

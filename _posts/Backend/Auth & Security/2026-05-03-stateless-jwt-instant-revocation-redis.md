@@ -285,6 +285,7 @@ curl -X POST https://api.namju.kim/api/v1/auth/logout-all \
 ```
 
 ![전체 로그아웃 API 성공 응답 화면](/assets/images/2026-05-03/logout-all-api-response.png)
+_그림 1. 전체 로그아웃 API 호출 시 사용자 토큰 버전을 갱신하고 200 OK를 반환한 응답._
 
 요청 즉시 200 OK 응답을 반환하며 내부적으로 `tokenVersions.revoke(userId)`가 트리거되어 해당 유저의 최신 토큰 버전이 갱신됩니다.
 
@@ -298,6 +299,7 @@ curl -X GET https://api.namju.kim/api/v1/users/me \
 ```
 
 ![폐기된 토큰 접근 차단 401 응답 화면](/assets/images/2026-05-03/revoked-token-access-denied-401.png)
+_그림 2. `ActiveTokenValidator`가 폐기된 액세스 토큰을 `401 Unauthorized`(`AUTH-008`)로 즉시 차단한 응답._
 
 서명 자체는 유효하지만 `ActiveTokenValidator`에서 토큰에 담긴 `token_version`과 Redis의 현재 버전이 불일치함을 감지하고, **401 Unauthorized (`AUTH-008: 폐기된 토큰입니다. 다시 로그인해 주세요.`)**로 즉시 요청을 차단했습니다.
 
@@ -306,6 +308,7 @@ curl -X GET https://api.namju.kim/api/v1/users/me \
 `redis-cli`를 통해 Redis 내부의 키 상태와 TTL을 조회해 보았습니다.
 
 ![Redis 토큰 버전 및 TTL 검증 터미널 화면](/assets/images/2026-05-03/redis-user-invalidated-timestamp.png)
+_그림 3. `redis-cli`로 확인한 `token:version:{userId}` 키의 UUID 값, TTL 및 메모리 점유 상태._
 
 - `token:version:{userId}` 키에 새로운 UUID가 정상 저장되어 있습니다.
 - 키의 TTL은 리프레시 토큰의 최대 수명(약 14일)으로 자동 설정되어 있어, 별도의 배치 청소 작업 없이도 잔여 토큰이 모두 만료되면 메모리에서 자동 소멸합니다.

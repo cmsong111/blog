@@ -201,6 +201,7 @@ declare module '*.module.css' {
 `pnpm vite build` 명령을 실행하여 CSS Modules의 클래스명 치환과 번들 분리 상태를 확인합니다.
 
 ![Vite 빌드 시 CSS Modules 네이밍 패턴 변환 및 청크 생성 터미널 화면](/assets/images/2026-08-19/vite-css-modules-build-output.png)
+_그림 1. CSS Modules 스코프 클래스명 변환 결과와 분리 생성된 CSS 청크 출력 화면._
 
 터미널 출력에서 확인할 수 있듯이:
 - 빌드된 정적 CSS 파일(`dist/assets/index-E3x1o9k.css`) 내부의 클래스들이 `Button_container__a8B3c`, `Button_primary__f9D2z` 형태로 정확하게 치환되었습니다.
@@ -211,6 +212,7 @@ declare module '*.module.css' {
 PostCSS 파이프라인이 최신 CSS 문법과 브라우저 타깃에 맞춰 벤더 프리픽스를 올바르게 삽입하는지 확인해 보았습니다.
 
 ![PostCSS Autoprefixer와 Preset-Env를 통한 CSS 벤더 프리픽스 트랜스파일 터미널 화면](/assets/images/2026-08-19/vite-postcss-autoprefixer-build.png)
+_그림 2. PostCSS 파이프라인을 거쳐 브라우저 타깃별 벤더 프리픽스가 주입된 CSS 출력 확인._
 
 `.modern-grid` 클래스에 작성된 `user-select`와 `backdrop-filter` 속성에 각각 `-webkit-`, `-moz-` 프리픽스가 자동으로 주입되어 다양한 브라우저 환경에서 동일한 렌더링을 보장합니다.
 

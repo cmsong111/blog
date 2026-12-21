@@ -249,4 +249,4 @@ Before you ship a new skill into a team repository, run through this short check
 - Put large policy tables or rare edge cases in `references/` so routine runs stay cheap.
 - Declare explicit stop conditions, forbidden commands, and rollback steps right inside `SKILL.md`.
 
-Once a team accumulates more than a handful of skills, copying `SKILL.md` folders by hand quickly breaks down. In my next post on [distributing AI agent skills through a GitHub marketplace](/en/posts/agent-skills-marketplace-github-distribution/), I walk through versioning, dependency checks, and security auditing for shared skill packages.
+Once a team accumulates more than a handful of skills, copying `SKILL.md` folders by hand quickly breaks down. For versioning, dependency checks, and security auditing across shared skill packages, see [distributing AI agent skills through a GitHub marketplace](/en/posts/agent-skills-marketplace-github-distribution/).

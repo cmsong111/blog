@@ -69,6 +69,7 @@ GitHub 공식 문서에서 안내하는 Pages 애니캐스트(Anycast) 고정 IP
 | **CNAME** | `www` | `cmsong111.github.io` | 3600 (기본값) |
 
 ![DNS 레코드 설정 화면 - GitHub Pages 4개 A 레코드와 www CNAME](/assets/images/2025-03-18/dns-records-setup.png)
+_그림 1. GitHub Pages의 A 레코드 4개와 `www` CNAME 레코드를 등록한 DNS 관리 화면._
 
 > **팁 (Tip)**: 네임서버에 따라 Apex 도메인의 호스트 표기 방식이 다릅니다. Cloudflare나 가비아 등에서는 `@` 기호를 입력하거나 빈칸으로 두면 루트 도메인(`namju.kim`)으로 매핑됩니다.
 {: .prompt-tip }
@@ -84,6 +85,7 @@ DNS 레코드 설정이 끝났다면, 이제 GitHub Pages가 `namju.kim`으로 �
 3. **Custom domain** 입력 필드에 구매한 도메인(`namju.kim`)을 입력하고 **Save** 버튼을 클릭합니다.
 
 ![GitHub Repository Pages 설정의 Custom domain 및 Enforce HTTPS](/assets/images/2025-03-18/github-pages-custom-domain-settings.png)
+_그림 2. GitHub Pages 설정에서 커스텀 도메인 등록과 Enforce HTTPS가 활성화된 화면._
 
 ### CNAME 파일 자동 생성과 동작 원리
 GitHub Pages 설정에서 도메인을 저장하면 저장소의 최상위 루트 경로에 `CNAME` 파일이 자동으로 생성되거나 커밋됩니다.
@@ -174,6 +176,7 @@ namju.kim.		3600	IN	A	185.199.111.153
 웹 브라우저를 열고 `https://namju.kim`으로 접속합니다. 주소창 좌측의 자물쇠 아이콘을 클릭하여 보안 연결 정보와 인증서 발급자를 확인합니다.
 
 ![브라우저 주소창 namju.kim의 HTTPS 보안 연결 및 SSL 인증서 정보](/assets/images/2025-03-18/https-ssl-certificate-browser.png)
+_그림 3. 브라우저에서 확인한 `namju.kim`의 Let's Encrypt TLS 인증서와 HTTPS 보안 연결 상태._
 
 위 화면처럼 발급 기관이 **Let's Encrypt**로 정상 표시되고, 암호화된 HTTPS 연결이 온전하게 성립된 것을 확인할 수 있습니다.
 

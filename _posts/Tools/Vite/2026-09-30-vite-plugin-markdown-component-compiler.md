@@ -227,6 +227,7 @@ renderDoc('#app');
 개발 서버(`npm run dev`)를 실행하고, 브라우저가 열려 있는 상태에서 `docs/architecture.md`의 내용을 수정해 봅니다.
 
 ![마크다운 파일 수정 시 Vite 개발 서버 HMR 핫 리로드 발생 로그](/assets/images/2026-09-30/vite-markdown-plugin-dev-hmr.png)
+_그림 1. 마크다운 문서 수정 시 Vite 개발 서버가 변경을 감지하고 모듈을 재컴파일하는 HMR 로그._
 
 - 전체 브라우저 새로고침(Full Reload) 없이 마크다운 모듈만 4.2ms 만에 재파싱되어 클라이언트에 즉시 반영됩니다.
 - 개발 중 문서를 수정하더라도 클라이언트 상태를 유지하면서 즉각적인 피드백을 받을 수 있습니다.
@@ -236,6 +237,7 @@ renderDoc('#app');
 `npm run build`를 실행하여 마크다운 문서들이 어떻게 번들링되는지 확인합니다.
 
 ![vite build 실행 시 마크다운 컴포넌트 청크 분할 및 프로덕션 번들링 결과](/assets/images/2026-09-30/vite-markdown-plugin-build-bundle.png)
+_그림 2. 프로덕션 빌드에서 독립된 JavaScript 청크로 분할된 마크다운 컴포넌트 번들 출력._
 
 - 컴파일된 마크다운 모듈들은 Rollup의 정적 청크 분할 전략에 따라 독립된 JavaScript 청크(`dist/assets/markdown-architecture-*.js`)로 안전하게 분리되었습니다.
 - 사용되지 않는 불필요한 메타데이터 필드는 트리 쉐이킹되어 최종 번들 용량이 최적화되었습니다.

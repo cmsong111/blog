@@ -150,6 +150,7 @@ Tailwind CSS v3(PostCSS 파이프라인)와 Tailwind CSS v4(`@tailwindcss/vite`)
 `hyperfine` 도구를 사용하여 동일한 컴포넌트 규모(24개 모듈, 140여 개 유틸리티 클래스)에서 프로덕션 빌드 속도를 10회 측정했습니다.
 
 ![Tailwind CSS v3 대비 v4 빌드 속도 측정 터미널 화면](/assets/images/2026-08-21/vite-tailwind-v4-build-benchmark.png)
+_그림 1. 동일 컴포넌트 규모에서 Tailwind v3 PostCSS와 v4 Vite 빌드를 10회 비교 측정한 `hyperfine` 결과._
 
 - **v3 PostCSS 빌드**: 평균 **862.4ms** 소요
 - **v4 Oxide 빌드**: 평균 **161.8ms** 소요 (**약 5.33배 빠른 속도**)
@@ -160,6 +161,7 @@ Tailwind CSS v3(PostCSS 파이프라인)와 Tailwind CSS v4(`@tailwindcss/vite`)
 `pnpm vite build --debug vite:css` 플래그로 빌드 내부 동작을 모니터링해 보았습니다.
 
 ![Tailwind CSS v4 디버그 로그 및 Lightning CSS 변환 터미널 화면](/assets/images/2026-08-21/vite-tailwind-v4-lightningcss-transform.png)
+_그림 2. `vite:css` 디버그 로그로 확인한 Tailwind v4 스캐너 탐지와 Lightning CSS 변환 단계._
 
 로그에서 확인할 수 있듯이:
 - Oxide 엔진이 단 **4.8ms** 만에 모듈 AST 스캔을 완료하고 사용된 146개의 유틸리티 클래스를 추출했습니다.

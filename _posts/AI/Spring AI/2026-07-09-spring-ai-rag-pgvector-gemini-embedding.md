@@ -255,4 +255,3 @@ _그림 3. Gemini가 검색된 취업규칙 제14조를 근거로 작성한 답�
 - PostgreSQL의 **`pgvector`** 확장은 기존 사내 RDBMS 인프라를 그대로 활용하여 고비용의 전용 벡터 DB 없이도 강력한 시맨틱 검색을 제공합니다.
 - `gemini-embedding-001`의 기본 3072차원은 pgvector HNSW 인덱스의 최대 2000차원 제약을 초과하므로, **`dimensions: 768`로 축소 구성**해야 합니다.
 - Spring AI 2.0.1의 **`QuestionAnswerAdvisor`**를 활용하면 질문 임베딩 ➔ 코사인 유사도 검색 ➔ 컨텍스트 프롬프트 합성 ➔ 출처 메타데이터 반환(`qa_retrieved_documents`) 과정을 깔끔하게 추상화할 수 있습니다.
-- 다음 글에서는 대용량 규정집이나 코드베이스를 매 턴마다 반복 전송하지 않고 캐싱하여 비용과 지연 시간을 75% 이상 절감하는 **Gemini Context Caching(컨텍스트 캐싱) 아키텍처**를 다룹니다.

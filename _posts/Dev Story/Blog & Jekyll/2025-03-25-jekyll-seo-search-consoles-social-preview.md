@@ -106,6 +106,7 @@ Chirpy는 이러한 확장을 위해 `<head>` 태그가 닫히기 직전 사용�
 배포 후 네이버 서치어드바이저 콘솔에서 **소유확인** 버튼을 클릭하면 인증이 완료됩니다.
 
 ![구글 서치 콘솔 및 네이버 서치어드바이저 사이트 소유권 확인 화면](/assets/images/2025-03-25/search-consoles-verified.png)
+_그림 1. 메타 태그 배포 후 구글 서치 콘솔과 네이버 서치어드바이저에서 소유권 인증을 완료한 화면._
 
 ---
 
@@ -127,6 +128,7 @@ Sitemap: https://namju.kim/sitemap.xml
 ```
 
 ![블로그 루트 경로의 robots.txt 수집 허용 설정 브라우저 확인 화면](/assets/images/2025-03-25/robots-txt-browser-check.png)
+_그림 2. 사이트 루트에서 크롤러 수집을 허용하고 `sitemap.xml` 경로를 안내하는 `robots.txt` 확인 화면._
 
 ### 2. 3대 포털에 sitemap.xml 제출
 각 검색엔진 콘솔의 사이트맵 메뉴로 이동하여 제출을 진행합니다:
@@ -191,6 +193,7 @@ curl -sL https://namju.kim | grep -E "verification|og:image"
 실제 카카오톡 '나에게 보내기' 또는 슬랙 비공개 채널에 포스트 링크를 전송해 봅니다.
 
 ![카카오톡 및 슬랙 링크 공유 시 OpenGraph 대형 썸네일 미리보기 카드 화면](/assets/images/2025-03-25/sns-opengraph-card-preview.png)
+_그림 3. 메신저와 슬랙 공유 시 제목·설명·대표 썸네일이 노출되는 OpenGraph 미리보기 카드._
 
 만약 이전에 공유한 적이 있어 이미지가 갱신되지 않는다면 각 플랫폼의 디버거 도구를 통해 캐시를 초기화할 수 있습니다:
 - **카카오톡**: [카카오 개발자 캐시 삭제 도구](https://developers.kakao.com/tool/clear/og)

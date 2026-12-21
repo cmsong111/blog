@@ -185,6 +185,7 @@ declare module '*?inline' {
 `pnpm vite build` 명령어를 실행하여 에셋 방출 결과와 번들 상태를 점검합니다.
 
 ![Vite 프로덕션 빌드 시 에셋 쿼리 파라미터 적용 결과 터미널 콘솔](/assets/images/2026-08-14/vite-assets-query-build-terminal.png)
+_그림 1. 프로덕션 빌드에서 인라인 리소스가 포함된 JS 번들과 별도 방출된 정적 에셋 출력 비교._
 
 출력 로그에서 확인할 수 있듯이:
 - `?raw`로 불러온 `water.frag`와 `?inline`으로 불러온 `small-badge.svg`는 `dist/assets/`에 개별 파일로 생성되지 않고 번들 JS 내부에 인라인화되었습니다.
@@ -195,6 +196,7 @@ declare module '*?inline' {
 Vite 개발 서버(`http://localhost:5173`) 구동 중 curl 명령어로 쿼리 파라미터 요청을 전달하여 ESM 변환 결과를 확인해 보았습니다.
 
 ![Vite 개발 서버 환경에서 curl을 통한 에셋 쿼리 응답 검증 터미널 화면](/assets/images/2026-08-14/vite-assets-serve-network-curl.png)
+_그림 2. Vite 개발 서버에서 쿼리 파라미터별 ESM 변환 응답을 `curl`로 확인한 터미널 화면._
 
 - `shader.frag?raw` 요청 시 원본 GLSL 소스 문자열이 즉시 반환됩니다.
 - `logo.svg?url` 요청 시 `export default "/src/assets/logo.svg"` 모듈이 반환되어 브라우저가 정적 경로로 접근할 수 있게 합니다.

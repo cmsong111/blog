@@ -240,4 +240,3 @@ _그림 3. 일반 인라인 전송 대비 Context Caching 적용 시의 지연 �
 - 대용량 문서(수만 토큰 이상)를 기반으로 반복 질의를 수행할 때는 **Gemini Context Caching**이 비용과 성능 면에서 가장 압도적인 해결책입니다.
 - Spring AI 2.0.1에서는 `GoogleGenAiCachedContentService`를 통해 **명시적 캐시 생성/삭제**를 수행하고, `GoogleGenAiChatOptions.cachedContentName`으로 질문만 가볍게 전달합니다.
 - `include-extended-usage-metadata: true` 옵션을 켜야 `GoogleGenAiUsage.cachedContentTokenCount`를 통해 실제 캐시 히트 여부와 과금 절감량을 모니터링할 수 있습니다.
-- 다음 글에서는 지금까지 구축한 스프링 AI 애플리케이션의 지연 시간, 토큰 사용량, 모델 평가를 종합 모니터링하는 **Micrometer 관측성 모니터링과 RelevancyEvaluator 품질 평가**를 다룹니다.

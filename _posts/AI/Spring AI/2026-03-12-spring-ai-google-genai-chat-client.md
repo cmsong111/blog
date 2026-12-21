@@ -70,7 +70,7 @@ dependencies {
 
 ### 2. application.yaml 모델 및 API 키 구성
 
-이전 글([Google AI Studio API 키 발급 가이드](file:///_posts/Spring/AI/2026-03-05-google-ai-studio-api-key-developer-credits.md))에서 발급받은 키를 환경 변수로 연결합니다. 모델은 속도와 가성비가 뛰어난 `gemini-3.5-flash-lite`를 기본으로 지정합니다:
+[Google AI Studio API 키 발급 가이드](/posts/google-ai-studio-api-key-developer-credits/) 절차에 따라 발급받은 키를 환경 변수로 연결합니다. 모델은 속도와 가성비가 뛰어난 `gemini-3.5-flash-lite`를 기본으로 지정합니다:
 
 ```yaml
 server:

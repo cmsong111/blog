@@ -115,6 +115,7 @@ class RefreshToken(
 실제 Redis CLI에서 확인한 엔티티의 Hash 구조는 다음과 같습니다:
 
 ![Redis 리프레시 토큰 메타데이터 저장 상태 CLI 화면](/assets/images/2026-05-02/redis-refresh-token-metadata-cli.png)
+_그림 1. `redis-cli`에서 확인한 리프레시 토큰 Hash 구조(`tokenVersion`·`rotatedAt` 필드 포함)._
 
 핵심은 토큰을 갱신할 때 즉시 `DEL`로 삭제하지 않고, **기존 TTL을 그대로 보존하면서 `rotatedAt` 타임스탬프 필드를 원자적으로 기록**하는 것입니다.
 
@@ -264,6 +265,7 @@ class TokenVersionStore(
 3. 클라이언트에는 `401 Unauthorized`와 함께 `AUTH-006 (REUSED_REFRESH_TOKEN)` 에러 코드를 반환합니다.
 
 ![토큰 탈취 감지 시 HTTP 401 응답 및 서버 로그](/assets/images/2026-05-02/reused-token-theft-detection-logout-all.png)
+_그림 2. 재사용 토큰 감지 시 `AUTH-006`(401 Unauthorized) 응답과 전체 세션 폐기 서버 로그._
 
 ---
 
@@ -382,6 +384,7 @@ class RefreshTokenConcurrencyTest : IntegrationTestSupport() {
 8개의 스레드가 완벽히 동일한 타이밍에 1개의 리프레시 토큰으로 갱신을 경합하도록 설계하고 10회 반복 실행했습니다.
 
 ![동시 갱신 테스트 및 Lua 스크립트 실행 콘솔](/assets/images/2026-05-02/concurrent-refresh-atomic-lua-script.png)
+_그림 3. 8개 스레드 동시 갱신 경합 테스트에서 Lua 스크립트로 1건만 성공하고 나머지를 차단한 콘솔 결과._
 
 테스트 결과, 모든 반복 회차에서 정확히 1개의 스레드만 갱신에 성공하고 나머지 스레드는 원자적으로 차단되었으며 테스트 스위트 전체가 깔끔하게 통과되었습니다.
 

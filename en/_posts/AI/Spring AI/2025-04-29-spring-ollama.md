@@ -168,7 +168,7 @@ Spring AI returns the full `ChatResponse` object, including the generated text, 
 
 Ollama's vision models accept image attachments alongside text prompts. In Spring AI, wrap a `Resource` and `MimeType` in a `Media` instance and attach it to `UserMessage`. I tested this with the landscape image below (`11-1600x900.jpg` placed in `src/main/resources`):
 
-![Sample landscape photo used to test Ollama vision model analysis](https://picsum.photos/id/11/1600/900)
+![Sample landscape photo used to test Ollama vision model analysis](/assets/images/2025-04-29/ollama-vision-sample.jpg)
 _Figure 1. Sample landscape photo passed to the Ollama `llama3.2-vision` model._
 
 Switch the model option to `OllamaModel.LLAMA3_2_VISION_11b` and pass the `Media` list into `UserMessage`:

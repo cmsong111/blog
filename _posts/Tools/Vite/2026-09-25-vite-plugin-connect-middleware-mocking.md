@@ -258,12 +258,14 @@ export default defineConfig({
 `npm run dev` 명령어로 개발 서버를 실행하면, 플러그인이 모킹 엔드포인트를 콘솔에 명확하게 나열하며 부팅됩니다.
 
 ![Vite 개발 서버 기동 시 Connect 미들웨어에 Mock 라우트 등록 화면](/assets/images/2026-09-25/vite-mock-middleware-server-boot.png)
+_그림 1. Vite 개발 서버 부팅 시 Connect 미들웨어에 등록된 Mock API 라우트 출력 화면._
 
 ### 4.2 curl을 통한 Mock API 호출 검증
 
 터미널에서 `curl`을 통해 로그인 엔드포인트(`/api/v1/auth/login`)로 POST 요청을 전송해 봅니다.
 
 ![curl을 통한 Vite Mock API 엔드포인트 호출 및 지연 응답 검증](/assets/images/2026-09-25/vite-mock-middleware-curl-test.png)
+_그림 2. 개발 서버 포트로 보낸 `curl` 요청에 모킹 헤더와 지연 시간이 반영된 JSON 응답 확인._
 
 - 설정한 154ms의 지연 시간 후에 HTTP 200 OK와 함께 모킹된 JSON 데이터가 정확히 반환됩니다.
 - 응답 헤더에 `X-Powered-By: Vite-Dev-Mock-Plugin`과 `X-Mock-Latency: 154ms`가 정상적으로 주입되었습니다.

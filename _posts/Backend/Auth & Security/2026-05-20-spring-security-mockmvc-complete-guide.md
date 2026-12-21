@@ -281,6 +281,7 @@ class ApiSecurityTest : IntegrationTestSupport() {
 이 테스트를 통해 관리자 세션 쿠키가 모바일 API 엔드포인트의 보안을 무력화하지 못한다는 상호 격리가 명확히 입증됩니다.
 
 ![JWT MockMvc 보안 테스트 실행 및 통과 콘솔 화면](/assets/images/2026-05-20/jwt-mockmvc-test-execution-pass-console.png)
+_그림 1. `ApiSecurityTest`에서 무상태성, 토큰 검증, 세션 쿠키 거부를 통과한 MockMvc 테스트 콘솔._
 
 ---
 
@@ -395,6 +396,7 @@ class AdminWebSecurityTest : IntegrationTestSupport() {
 이 테스트를 통해 Bearer 토큰이 세션 체인을 오염시키지 않는다는 점이 확실하게 증명됩니다.
 
 ![Admin Web 세션 FormLogin 및 보안 시나리오 테스트 통과 콘솔 화면](/assets/images/2026-05-20/admin-session-formlogin-test-pass-console.png)
+_그림 2. `AdminWebSecurityTest`에서 CSRF, 세션 고정 보호, Bearer 토큰 차단을 통과한 테스트 콘솔._
 
 ---
 
@@ -412,6 +414,7 @@ class AdminWebSecurityTest : IntegrationTestSupport() {
 | **상대방 자격 증명 전송 시** | **세션 쿠키 무시 ➔ 401 거부** | **Bearer 토큰 무시 ➔ 302 로그인 이동** |
 
 ![스프링 시큐리티 멀티 체인 격리 및 테스트 커버리지 리포트](/assets/images/2026-05-20/security-slice-test-coverage-report.png)
+_그림 3. 두 보안 필터 체인과 커스텀 예외 핸들러를 검증한 JaCoCo 테스트 커버리지 리포트._
 
 JaCoCo 커버리지 측정 결과, `ApiSecurityConfig`, `AdminWebSecurityConfig`, `ApiSecurityHandlers`의 핵심 라인 커버리지는 100%를 달성했으며 분기(Branch) 커버리지 역시 96% 이상을 기록했습니다.
 

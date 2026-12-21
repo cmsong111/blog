@@ -460,6 +460,7 @@ class AdminTrashService(
 관리자 목록 화면(`/admin/articles`, `/admin/judgments`)에서는 각 행의 우측 `⋯` 아이콘 버튼을 클릭하거나 우클릭하여 안전하게 항목을 휴지통으로 이동할 수 있습니다.
 
 ![관리자 게시글 목록 행 작업 메뉴 및 삭제 확인 모달 화면](/assets/images/2026-05-13/context-menu-move-to-trash-ui.png)
+_그림 1. 관리자 목록 화면의 행 작업 메뉴와 소프트 삭제(휴지통 이동) 확인 모달._
 
 행 작업 메뉴의 `삭제 (휴지통 이동)`를 클릭하면 JavaScript 확인 대화상자가 노출되고, 확인 시 CSRF 토큰을 동봉하여 `POST /admin/articles/{id}/delete`로 안전하게 소프트 삭제가 인입됩니다.
 
@@ -468,6 +469,7 @@ class AdminTrashService(
 삭제된 엔티티는 `/admin/trash` 휴지통 메뉴에서 종류별(유저, 판사, 판례, 게시글) 탭으로 집계되어 노출됩니다.
 
 ![관리자 휴지통 삭제 항목 조회 및 복구 화면](/assets/images/2026-05-13/admin-trash-bin-dashboard-restore-button.png)
+_그림 2. 삭제 이력과 상위 엔티티 상태를 함께 확인하고 복구할 수 있는 관리자 휴지통 화면._
 
 - **삭제 실행자 및 시각 보존**: 누가 언제 삭제했는지 이력이 그대로 보존됩니다.
 - **연관 무결성 차단(`BLOCKED_REASON`)**: 원본 판례(ID 41)가 삭제되어 있는 게시글은 우측 작업이 `복구 불가 (판례 삭제됨)`로 비활성화되어 고아 객체나 참조 예외 발생을 사전에 방지합니다.
@@ -543,6 +545,7 @@ class AdminTrashTest : IntegrationTestSupport() {
 터미널 및 psql 콘솔에서 검증한 실제 실행 결과입니다:
 
 ![부분 인덱스 기반 소프트 삭제 및 재가입 통합 테스트 검증 화면](/assets/images/2026-05-13/partial-unique-index-re-registration-test.png)
+_그림 3. PostgreSQL 부분 유니크 인덱스 정의와 소프트 삭제·재가입·복구 충돌 통합 테스트 통과 결과._
 
 PostgreSQL의 `uk_users_email_active ... WHERE (deleted_at IS NULL)` 인덱스 정의와 함께, 소프트 삭제된 행이 존재하더라도 동일 이메일의 신규 행이 충돌 없이 삽입되며 관련 테스트 4건이 모두 녹색 불(PASSED)로 통과함을 확인할 수 있습니다.
 

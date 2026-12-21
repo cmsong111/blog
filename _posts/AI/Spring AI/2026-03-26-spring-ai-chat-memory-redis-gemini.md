@@ -16,7 +16,7 @@ image:
 
 ## 인메모리 세션의 한계와 Redis 영속화의 필요성
 
-이전 글([SSE 실시간 스트리밍 채팅](file:///_posts/Spring/AI/2026-03-19-spring-ai-gemini-streaming-chat-sse.md))에서 다룬 `InMemoryChatMemoryRepository`는 로컬 JVM 힙 메모리에 대화 목록을 저장하므로 다음과 같은 실무적 한계가 존재합니다:
+[SSE 실시간 스트리밍 채팅 구현](/posts/spring-ai-gemini-streaming-chat-sse/)과 같은 기본 구성에서 사용하는 `InMemoryChatMemoryRepository`는 로컬 JVM 힙 메모리에 대화 목록을 저장하므로 다음과 같은 실무적 한계가 존재합니다:
 
 1. **서버 재기동 시 세션 증발**: 애플리케이션 재배포나 장애 복구 시 사용자의 대화 맥락이 전부 유실됩니다.
 2. **다중 인스턴스(L4/L7 로드밸런싱) 불일치**: 사용자의 다음 요청이 다른 백엔드 파드로 라우팅되면 이전 대화를 기억하지 못합니다.

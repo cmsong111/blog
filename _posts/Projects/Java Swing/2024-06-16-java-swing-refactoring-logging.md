@@ -18,6 +18,7 @@ image:
 기존 Java Swing 프로젝트를 리팩토링하면서 가장 먼저 눈에 띈 부분은 디버깅과 상태 출력을 위해 코드 곳곳에 남아 있던 `System.out.println()`이었습니다.
 
 ![System.out Replace 요청사진](/assets/images/2024-06-16/screenshot-1.png)
+_그림 1. 기존 Java Swing 프로젝트에서 `System.out.println()`으로 상태를 출력하던 코드._
 
 로컬에서 잠깐 값을 확인할 때는 간편하지만, 실제 애플리케이션에서 `System.out.println()`을 로깅 용도로 유지하면 다음과 같은 구조적 문제가 발생합니다.
 
@@ -187,6 +188,7 @@ Spring Boot와 달리 순수 Java Swing 프로젝트에서는 기본 콘솔 로�
 실제로 5단계 로그 레벨을 모두 출력해 보면 레벨별 색상이 명확하게 구분되는 것을 확인할 수 있습니다.
 
 ![로그 색상 설정](/assets/images/2024-06-16/screenshot-2.png)
+_그림 2. 5단계 로그 레벨별로 색상을 구분해 출력한 콘솔 로그 결과._
 
 ---
 

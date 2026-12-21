@@ -284,4 +284,3 @@ _그림 3. Gemini가 ORD-1002 파라미터로 OrderTools를 호출하고 생성�
 - Spring AI 2.0.1의 **`@Tool`**과 **`@ToolParam`**을 활용하면 스프링 빈 메서드가 JSON Schema 도구 정의로 자동 등록됩니다.
 - Gemini 모델은 질문의 의도를 분석하여 적절한 도구와 인자를 자율적으로 선택하고, **`ToolCallingAdvisor`**가 백엔드 메서드를 대리 실행합니다.
 - Spring AI 2.0.1 + Google GenAI 조합에서는 도구 예외가 단순 문자열로 반환될 때 `Failed to parse JSON` 오류가 발생하므로, 반드시 **커스텀 `ToolExecutionExceptionProcessor` 빈으로 JSON 래핑**을 적용해야 합니다.
-- 다음 글에서는 구글의 방대한 실시간 검색 인덱스를 LLM의 지식 베이스로 직접 결합하는 **Google Search Grounding 실시간 웹 검색 연동**을 다룹니다.

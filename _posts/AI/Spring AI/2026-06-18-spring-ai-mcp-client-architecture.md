@@ -221,4 +221,3 @@ _그림 3. Gemini가 원격 order-server의 list_orders_by_customer 도구를 �
 - **Model Context Protocol (MCP)**는 LLM 클라이언트와 도구 제공자 간의 통신을 JSON-RPC 기반으로 표준화하여 마이크로서비스 간의 도구 공유를 실현합니다.
 - Spring AI 2.0.1의 **`spring-ai-starter-mcp-client`**는 **Streamable HTTP**와 **STDIO** 전송 방식을 모두 지원하며, `McpSyncClient`를 통해 손쉽게 핸드셰이크를 수행합니다.
 - 외부 MCP 서버의 임의 도구 실행을 방지하기 위해 **`McpToolFilter`**를 등록하여 사내 보안 정책에 맞는 도구만 선택적으로 노출하는 화이트리스트 전략이 필수적입니다.
-- 다음 글에서는 반대로 우리 스프링 부트 애플리케이션의 비즈니스 로직을 외부 AI 클라이언트에 제공하는 **Spring Boot MCP Server(STDIO / WebMVC Streamable HTTP) 구축**을 다룹니다.

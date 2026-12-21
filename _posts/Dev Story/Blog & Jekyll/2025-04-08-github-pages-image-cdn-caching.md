@@ -75,6 +75,7 @@ bundle exec jekyll build --config _config.yml,_config_prod.yml
 이 두 가지를 조합하면 로컬 작성 경험을 단 1%도 해치지 않으면서 배포 시에만 CDN으로 전환되는 완벽한 아키텍처가 완성됩니다.
 
 ![로컬 개발 환경과 프로덕션 CDN 이미지 경로 자동 분리 아키텍처](/assets/images/2025-04-08/cdn-environment-isolation.png)
+_그림 1. 로컬에서는 디스크 경로를 읽고 CI 프로덕션 빌드에서만 `_config_prod.yml`로 jsDelivr CDN을 결합하는 구조._
 
 ---
 
@@ -128,6 +129,7 @@ cdn: 'https://cdn.jsdelivr.net/gh/cmsong111/blog@main'
 {% endraw %}
 
 ![GitHub Actions Runner의 Multi-Config 빌드 로그](/assets/images/2025-04-08/jekyll-multi-config-build.png)
+_그림 2. GitHub Actions에서 `_config.yml`과 `_config_prod.yml`을 함께 로드해 프로덕션 빌드를 수행하는 로그._
 
 CI 러너가 두 개의 설정 파일을 차례로 로드하여 빌드하며, `HTML-Proofer` 테스트 역시 외부 링크 예외 옵션(`--disable-external`) 덕분에 오류 없이 완벽하게 통과합니다.
 
@@ -142,6 +144,7 @@ curl -ILs "https://cdn.jsdelivr.net/gh/cmsong111/blog@main/assets/images/2025-03
 ```
 
 ![jsDelivr Multi-CDN 캐시 적중 및 응답 헤더 검증 화면](/assets/images/2025-04-08/jsdelivr-cdn-cache-hit.png)
+_그림 3. jsDelivr CDN에서 반환된 HTTP/2 200 응답과 캐시 제어 헤더 검증 결과._
 
 ```http
 HTTP/2 200 

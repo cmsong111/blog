@@ -168,6 +168,7 @@ export default defineConfig({
 `pnpm vite build`를 실행하여 번들된 폰트 에셋과 `dist/index.html`의 최종 태그 주입 상태를 점검합니다.
 
 ![Vite 프로덕션 빌드 후 폰트 해시 에셋 및 index.html 내 preload 주입 확인 터미널](/assets/images/2026-08-24/vite-font-build-preload-tags.png)
+_그림 1. 해시 처리된 WOFF2 폰트 에셋 방출 결과와 `dist/index.html`에 주입된 `preload` 태그 확인._
 
 출력 결과에서 확인할 수 있듯이:
 - `Pretendard-Regular-C92pMqLk.woff2`와 `Pretendard-Bold-Dh38kL0p.woff2` 에셋이 해시와 함께 정상 방출되었습니다.
@@ -178,6 +179,7 @@ export default defineConfig({
 Vite 미리보기 서버(`vite preview`, 포트 4173)를 구동한 후 curl 명령어로 서빙 헤더와 CSS 내용을 검증해 보았습니다.
 
 ![폰트 정적 서빙 HTTP 캐시 헤더 및 font-display 속성 검증 터미널 화면](/assets/images/2026-08-24/vite-font-network-timing-curl.png)
+_그림 2. 미리보기 서버에서 확인한 폰트 응답의 캐시 제어 헤더와 생성된 CSS의 `font-display` 선언._
 
 - 폰트 파일 요청 시 `Cache-Control: public, max-age=31536000, immutable` 헤더가 응답되어 브라우저가 1년 동안 재검증 없이 영구 캐싱하도록 유도합니다 (Vite의 해시 파일명 전략 덕분에 영구 캐시가 안전합니다).
 - CSS에 `font-display: swap`이 온전히 보존되어 FOIT 현상이 방지됨을 확인했습니다.

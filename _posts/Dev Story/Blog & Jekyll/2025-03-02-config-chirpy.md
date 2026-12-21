@@ -85,6 +85,7 @@ social:
 - 사이드바 아바타 이미지는 `_config.yml`의 `avatar: /assets/img/avatar.png` 설정을 통해 지정하거나, GitHub 프로필 이미지를 자동으로 연동할 수 있습니다.
 
 ![Chirpy 사이드바 프로필 및 소셜 연동 화면](/assets/images/2025-03-02/sidebar-profile-config.png)
+_그림 1. 작성자 메타데이터, 아바타 이미지, 소셜 링크가 적용된 Chirpy 사이드바 화면._
 
 위 설정을 적용하면 사이드바 하단에 GitHub 옥토캣 아이콘과 LinkedIn 아이콘이 활성화되며, 독자가 작성자의 다른 채널로 손쉽게 이동할 수 있게 됩니다.
 
@@ -118,6 +119,7 @@ comments:
 설정 후 게시글 하단으로 스크롤하면 GitHub 로그인 버튼과 함께 단정한 댓글 입력 창이 나타납니다.
 
 ![Utterances 댓글 위젯 적용 화면](/assets/images/2025-03-02/utterances-comments-widget.png)
+_그림 2. 게시글 하단에 연동된 GitHub 로그인 기반 Utterances 댓글 위젯._
 
 ---
 

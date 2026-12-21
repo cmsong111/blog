@@ -51,6 +51,7 @@ cdn: 'https://cdn.jsdelivr.net/gh/cmsong111/blog@main'
 다행히 `htmlproofer`가 배포 전에 문제를 차단해 주었고, `git checkout`으로 이미지를 복구한 뒤 이중 슬래시 경로를 바로잡아 검증을 통과했습니다.
 
 ![htmlproofer 이중 슬래시 오류 탐지 및 복구 통과 로그](/assets/images/2026-11-24/htmlproofer-audit-terminal.png)
+_그림 1. 이중 슬래시 오타로 인한 누락 이미지를 `htmlproofer`가 탐지하고, 복구 후 통과한 터미널 로그._
 
 재발 방지를 위해 `.agents/skills/blog-writing/scripts/qa_check.py`에 이중 슬래시 탐지, 외부 핫링크 경고, 그리고 초안·탭·설정 파일의 이미지 참조까지 수집하는 `extra_refs` 보호 로직을 추가했습니다.
 

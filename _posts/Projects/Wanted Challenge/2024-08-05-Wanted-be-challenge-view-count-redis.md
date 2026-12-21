@@ -66,6 +66,7 @@ data class ArticleView(
 2. **메모리·왕복 오버헤드**: `@RedisHash`는 `HASH` 외에 만료 시간(`TTL`)이 없는 보조 `SET` 인덱스를 함께 생성합니다.
 
 ![@RedisHash 사용 시 HASH와 TTL 없는 보조 SET이 함께 생성되는 구조](/assets/images/2024-08-05/screenshot-03.png)
+_그림 1. `@RedisHash` 사용 시 데이터 HASH와 함께 TTL 없는 보조 SET 인덱스가 생성된 Redis 상태._
 
 이를 해결하기 위해 일반 캐시는 `RedisConfig`의 JSON 직렬화 `RedisTemplate`에 맡기고, 조회 플래그는 Spring Boot 자동 구성 `StringRedisTemplate`의 `setIfAbsent`로 전환했습니다.
 
