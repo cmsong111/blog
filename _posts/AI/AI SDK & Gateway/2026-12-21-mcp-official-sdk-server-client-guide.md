@@ -1,7 +1,7 @@
 ---
 title: "TypeScript 공식 MCP SDK로 STDIO와 Streamable HTTP 서버 구축하기"
 description: "@modelcontextprotocol/sdk@1.32.3과 Zod v4로 STDIO·Streamable HTTP MCP 서버·클라이언트를 구현하고, stdout 오염·오류 래핑·세션 수명 함정을 실측 검증합니다."
-date: 2026-12-22 12:00:00 +0900
+date: 2026-12-21 15:00:00 +0900
 tags: [mcp, typescript, json-schema, sse, testing]
 alt_url: /en/posts/mcp-official-sdk-server-client-guide/
 mermaid: true

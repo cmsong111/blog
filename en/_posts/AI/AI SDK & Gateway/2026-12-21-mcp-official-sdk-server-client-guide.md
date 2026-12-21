@@ -1,7 +1,7 @@
 ---
 title: "Building STDIO and Streamable HTTP MCP servers in TypeScript"
 description: "Build STDIO and Streamable HTTP MCP servers with @modelcontextprotocol/sdk 1.32.3 and Zod 4, covering stdout framing, error wrapping, and sessions."
-date: 2026-12-22 12:00:00 +0900
+date: 2026-12-21 15:00:00 +0900
 tags: [mcp, typescript, json-schema, sse, testing]
 alt_url: /posts/mcp-official-sdk-server-client-guide/
 mermaid: true

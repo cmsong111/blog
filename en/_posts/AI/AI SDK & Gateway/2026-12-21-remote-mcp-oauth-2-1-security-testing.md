@@ -1,7 +1,7 @@
 ---
 title: "Securing remote MCP servers with OAuth 2.1 and CI testing"
 description: "Implement OAuth 2.1 (RFC 9728, 8707, 9207, CIMD), per-tool scopes, DNS rebinding guards, W3C traceparent propagation, and CI tests for remote MCP servers."
-date: 2026-12-24 12:00:00 +0900
+date: 2026-12-21 21:00:00 +0900
 tags: [mcp, oauth2, security, typescript, testing]
 alt_url: /posts/remote-mcp-oauth-2-1-security-testing/
 mermaid: true

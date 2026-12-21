@@ -1,7 +1,7 @@
 ---
 title: "원격 MCP 서버의 OAuth 2.1 인가 구현과 보안 검증 및 CI 테스트"
 description: "원격 Streamable HTTP MCP 서버에 OAuth 2.1(RFC 9728·8707·9207·CIMD), Tool별 Scope, Host·Origin 차단, 토큰 패스스루 금지, W3C traceparent, CI 테스트를 구현하고 검증합니다."
-date: 2026-12-24 12:00:00 +0900
+date: 2026-12-21 21:00:00 +0900
 tags: [mcp, oauth2, security, typescript, testing]
 alt_url: /en/posts/remote-mcp-oauth-2-1-security-testing/
 mermaid: true
