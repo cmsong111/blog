@@ -29,6 +29,22 @@ mermaid: true
 
 **Uptime Kuma**는 Node.js와 SQLite/Vue.js 기반의 초경량 자체 호스팅 모니터링 도구입니다. 단일 컨테이너(메모리 100MB 내외)로 구동되며, 직관적인 대시보드에서 마우스 클릭 몇 번으로 HTTP(s), TCP, DNS, 도커 컨테이너 상태를 등록하고 즉시 알림 채널을 연동할 수 있습니다.
 
+### 1.1. Uptime Kuma vs Prometheus Blackbox Exporter 비교
+
+외부 HTTP·TCP 엔드포인트 생존 여부(Synthetic Probing)를 감시할 때는 Uptime Kuma와 Prometheus 기반 Blackbox Exporter를 주로 비교하게 됩니다.
+
+| 비교 항목 | Uptime Kuma v1 | Prometheus Blackbox Exporter (+ Grafana) |
+| :--- | :--- | :--- |
+| **컨테이너 및 메모리 부담** | 단일 컨테이너 (~100 MB 내외) | Prometheus + Blackbox Exporter + Grafana 등 다중 구성 |
+| **모니터·알림 설정 방식** | 웹 UI 클릭으로 즉시 등록 및 테스트 | `prometheus.yml` 정적/동적 타깃 + PromQL 알림 규칙 |
+| **Docker 컨테이너 직접 감시** | `/var/run/docker.sock` 연동 기본 내장 | 별도 cAdvisor·Node Exporter 조합 필요 |
+| **공개 상태 페이지** | `/status/<slug>` 내장 제공 | 별도 상태 페이지 도구 구축 필요 |
+| **지표 세밀도 및 IaC** | 업타임·응답 시간 중심 (SQLite 저장) | DNS·TLS·TTFB 단계별 히스토그램, Git 기반 코드 관리 유리 |
+
+### 1.2. 언제 Uptime Kuma를 쓰지 말아야 하는가
+
+애플리케이션의 p99 지연 시간 히스토그램, JVM 힙 메모리 추이, 데이터베이스 커넥션 풀 포화도처럼 고카디널리티 시계열 메트릭과 분산 추적이 필요한 경우에는 Uptime Kuma가 적합하지 않습니다. Uptime Kuma는 "이 엔드포인트와 컨테이너가 지금 살아 있는가"를 빠르게 확인하고 공개 상태 페이지로 공유하는 도구이지, 시스템 내부 병목 원인을 파고드는 APM이나 TSDB를 대체하지 않습니다. 자원 추이와 결합된 분석이 필요할 때는 [Prometheus와 Grafana 기반 모니터링 스택](/posts/grafana-homelab-dashboard-alerting-setup/)과 역할을 나누어 병행하는 편이 가장 실용적입니다.
+
 ---
 
 ## 2. 전체 아키텍처 및 헬스체크 수집 구조
@@ -152,9 +168,7 @@ Uptime Kuma 대시보드는 실시간 하트비트(Heartbeat) 차트와 레이�
 
 컨테이너가 비정상 종료되어 종료 코드(Exit Code 1 등)로 떨어지거나 재시작 루프에 빠지면 즉시 감지됩니다.
 
----
-
-## 6. 텔레그램 즉시 장애 알림 연동
+### 5.3. 텔레그램 즉시 장애 알림 연동
 
 장애가 발생했을 때 1초 이내에 모바일 푸시 알림을 받을 수 있도록 텔레그램 봇을 연동합니다.
 
@@ -173,20 +187,20 @@ Error: 502 Bad Gateway
 Time: 2026-11-01 10:45:12 (KST)
 ```
 
-복구되었을 때는 초록색 배너와 함께 서비스가 다시 온라인으로 돌아왔다는 회복 메시지가 자동으로 전송됩니다.
+복구되었을 때는 초록색 배너와 함께 서비스가 다시 온라인으로 돌아왔다는 회복 메시지가 자동으로 전송됩니다. 장애 이력을 Notion에 아카이빙하거나 후속 자동 복구 흐름을 연결하고 싶다면 Webhook 알림을 [셀프호스팅 n8n 워크플로우](/posts/n8n-self-hosted-workflow-automation/)로 전달해 확장할 수 있습니다.
 
 ---
 
-## 7. 커스텀 공개 상태 페이지(Status Page) 구축
+## 6. 커스텀 공개 상태 페이지(Status Page) 구축
 
-Uptime Kuma의 가장 강력한 기능 중 하나는 사내 동료나 외부 사용자에게 보여줄 수 있는 **공개 상태 페이지(Status Page)**를 몇 번의 클릭만으로 생성할 수 있다는 점입니다.
+Uptime Kuma의 가장 실용적인 기능 중 하나는 사내 동료나 외부 사용자에게 보여줄 수 있는 **공개 상태 페이지(Status Page)**를 몇 번의 클릭만으로 생성할 수 있다는 점입니다.
 
 ```mermaid
-flowchart LR
+flowchart TD
     Admin["관리자 콘솔<br/>(비공개 관리자 영역)"] -->|"모니터 그룹핑"| Page["Status Page 생성<br/>(/status/homelab)"]
-    Page --> GroupA["Core Infrastructure\n(DNS, Traefik, Docker Engine)"]
-    Page --> GroupB["Web Applications\n(Blog, API, Nextcloud)"]
-    Page --> GroupC["Automation Services\n(n8n, Stirling-PDF)"]
+    Page --> GroupA["Core Infrastructure<br/>(DNS, Proxy, Docker Engine)"]
+    Page --> GroupB["Web Applications<br/>(Blog, API, Nextcloud)"]
+    Page --> GroupC["Automation Services<br/>(n8n, Stirling-PDF)"]
 ```
 
 ### 상태 페이지 구성 단계
@@ -200,12 +214,26 @@ flowchart LR
    - `Applications`: Blog, Uptime Kuma, n8n
 6. **Custom CSS / Footer**: 회사 로고나 개인 블로그 링크(`https://namju.kim`)를 푸터에 등록합니다.
 
-완성된 상태 페이지는 로그인 세션 없이도 누구나 열람할 수 있으며, 90일간의 서비스 업타임 퍼센트(예: 99.98%)와 일자별 가동 기록을 미려한 바 차트로 투명하게 공개할 수 있습니다.
+완성된 상태 페이지는 로그인 세션 없이도 누구나 열람할 수 있으며, 90일간의 서비스 업타임 퍼센트(예: 99.98%)와 일자별 가동 기록을 바 차트로 투명하게 공개할 수 있습니다.
 
 ---
 
-## 8. 마치며
+## 7. 운영 함정 및 마무리 체크리스트
 
-Uptime Kuma는 복잡한 시계열 메트릭 설정 없이도 서비스의 생존 여부(Liveness)와 응답 지연을 가장 효과적으로 감시할 수 있는 최적의 모니터링 솔루션입니다.
+Uptime Kuma는 설정이 단순한 만큼 운영 중 놓치기 쉬운 함정 몇 가지를 미리 짚어 두어야 합니다.
 
-도커 소켓 읽기 전용 마운트와 텔레그램 봇, 그리고 NPM 웹소켓 프록시를 적절히 구성해 두면, 홈서버에 장애가 발생하는 즉시 모바일 알림을 받아 신속하게 대처할 수 있습니다. 
+> **운영 함정 주의:** Uptime Kuma가 감시 대상 서비스와 동일한 물리 홈서버에서 돌아가면, 정전·공유기 장애·호스트 커널 패닉이 발생했을 때 모니터링 컨테이너도 함께 내려가 알림 자체가 발송되지 않습니다. 외부 접속이 중요한 서비스라면 저가형 외부 VPS나 클라우드 무료 티어에서 별도 외부 핑 체크를 병행해야 합니다. 또한 **Settings > Monitor History**에서 SQLite 보관 기간(예: 90~180일)을 제한하지 않으면 `kuma.db` 파일이 계속 커져 디스크 I/O와 백업 시간이 늘어납니다.
+{: .prompt-warning }
+
+운영 투입 전 아래 4가지 항목을 최종 점검합니다.
+
+- [ ] **도커 소켓 최소 권한 적용**: `/var/run/docker.sock`을 `:ro`로 마운트하고 `no-new-privileges:true` 옵션을 적용했는가? (외부 노출 시 v2 + Socket Proxy 전환 검토)
+- [ ] **NPM WebSocket 지원 확인**: 리버스 프록시에서 `Websockets Support`가 켜져 있고 대시보드에 소켓 연결 경고가 없는가?
+- [ ] **오탐 방지 및 SSL 만료 알림**: HTTP 모니터에 `Retries: 2` 이상을 지정하고 HTTPS 엔드포인트의 인증서 만료 사전 알림을 켰는가?
+- [ ] **알림 발송 테스트 및 이력 보관 제한**: 텔레그램 테스트 알림 수신을 확인하고, `kuma.db` 히스토리 보관 주기를 설정했는가?
+
+### 참고 자료
+
+{% linkpreview "https://github.com/louislam/uptime-kuma" %}
+
+{% linkpreview "https://github.com/prometheus/blackbox_exporter" %}

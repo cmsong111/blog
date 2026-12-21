@@ -157,6 +157,8 @@ docker rm "$lab-bind"
 
 The last write command produced a `Read-only file system` error in the lab. Mount an empty host directory at the same path and the files from the image are hidden under the mount. With this Nginx configuration, the document root had zero entries and `GET /` returned HTTP 403. For permission errors on a mounted path, check the file ownership and the UID and GID of the process. [UID and GID permissions for volumes and bind mounts](/en/posts/docker-volume-bind-mount-permission/)
 
+**When not to use each storage option**: Never leave database files or persistent uploads in the container's writable layer, because replacing the container wipes that layer permanently. Avoid bind mounts for production database storage or I/O-heavy workloads on Docker Desktop for macOS/Windows, where host path coupling, UID/GID mismatches, and virtualized filesystem overhead cause subtle failures. Keep bind mounts for local source code and read-only config files you edit on the host, and use named volumes for durable application state.
+
 ```bash
 docker run -d --name "$lab-empty" -p 127.0.0.1::80 \
   --mount "type=bind,src=$PWD/empty,dst=$doc_root,readonly" "$image"
@@ -192,12 +194,15 @@ Dockerfile `EXPOSE` documents which port the image uses. Pass `-p` at runtime to
 
 ```mermaid
 flowchart TD
-    Host["Host (curl 127.0.0.1:<port>)"] -->|"-p 127.0.0.1::80"| C["Container (web:80)"]
+    Host["Host (curl 127.0.0.1:PORT)"] -->|"-p 127.0.0.1::80"| C["Container (web:80)"]
     Peer["Peer on same bridge"] -->|"DNS alias http://web:80"| C
-    C --- WL["Writable layer (lost on rm)"]
-    C --- NV["Named volume (Docker-managed)"]
-    C --- BM["Bind mount (host directory)"]
+    C -->|"Ephemeral (lost on rm)"| WL["Writable layer"]
+    C -->|"Docker-managed state"| NV["Named volume"]
+    C -->|"Direct host path"| BM["Bind mount"]
 ```
+
+> **Port exposure and bind-mount masking pitfalls**: Omitting the host IP in `-p 8080:80` binds the port on `0.0.0.0`, which can bypass host firewall rules (such as UFW) on Linux and expose internal services to the network. Bind local-only ports explicitly to `127.0.0.1`, and omit `-p` altogether for backend containers that only need to talk over a user-defined bridge. Also remember that bind-mounting an empty host directory hides any files baked into the image at that path, causing HTTP 403 responses or missing binaries—use a named volume when you need Docker to seed initial image contents.
+{: .prompt-warning }
 
 In day-to-day workflows, treat these three storage choices as distinct tools rather than interchangeable flags: keep the container writable layer strictly for ephemeral runtime files, store database state in named volumes so container replacements never wipe data, and reserve bind mounts for local source files or read-only configuration (`:ro`). Likewise, publish host ports only for entry points that external clients or host tools must reach, and leave backend dependencies reachable exclusively over a user-defined bridge.
 
@@ -221,8 +226,17 @@ cd "$lab_dir/.."
 rmdir -- "$lab_dir"
 ```
 
+Before applying these storage and networking patterns to real services, check these four items:
+
+- [ ] Persistent application and database data live in named volumes rather than the container writable layer
+- [ ] Host configuration files and static assets mounted via bind mounts use `readonly` whenever the container doesn't need write access
+- [ ] Internal backend containers omit `-p` host publishing and communicate strictly over a user-defined bridge via DNS names or aliases
+- [ ] Local-only published ports bind explicitly to `127.0.0.1:` on Docker Engine 28.0.0 or later
+
 ## References
 
+{% linkpreview "https://docs.docker.com/engine/storage/" %}
+
+{% linkpreview "https://docs.docker.com/engine/network/drivers/bridge/" %}
+
 - [Docker Docs — `docker container run` reference](https://docs.docker.com/reference/cli/docker/container/run/)
-- [Docker Docs — Manage data in Docker](https://docs.docker.com/engine/storage/)
-- [Docker Docs — Bridge network driver](https://docs.docker.com/engine/network/drivers/bridge/)

@@ -148,7 +148,18 @@ Status=exited ExitCode=1 OOMKilled=false
 - **케이스 1 (`ExitCode=137`, `OOMKilled=true`)**: Direct Memory가 104MB를 넘겨 컨테이너 전체 RSS가 128MB에 닿자 커널이 즉시 `SIGKILL`(128 + 9 = 137)로 종료했습니다. JVM이 힙 덤프(`-XX:+HeapDumpOnOutOfMemoryError`)를 남길 기회조차 없습니다.
 - **케이스 2 (`ExitCode=1`, `OOMKilled=false`)**: 힙 상한을 컨테이너 메모리의 여유분 아래로 묶어 두면, 누수가 발생하더라도 커널이 죽이기 전에 JVM이 `OutOfMemoryError`를 먼저 발생시켜 스택 트레이스와 힙 덤프를 확보할 수 있습니다.
 
-## Compose 리소스 제한 설정과 운영 체크리스트
+## 트레이드오프와 Compose 리소스 제한 설정
+
+리소스 제한을 적용할 때도 모든 워크로드에 동일한 비율이나 하드 CPU 상한을 일괄 적용하면 오히려 지연시간이 나빠질 수 있습니다. 특히 다음 두 가지는 실무에서 신중하게 판단해야 합니다.
+
+- **지연시간에 민감한 API에 과도하게 낮은 CPU 상한(`cpus`)을 거는 경우**: Linux cgroup v2의 `cpu.max`는 100ms 주기(period) 단위로 CPU 할당량을 강제합니다. Spring Boot 기동 직후 JIT 컴파일러가 폭주하거나 요청이 순간 몰릴 때 할당량을 소진하면, 호스트에 유휴 코어가 남아 있어도 다음 주기가 올 때까지 스레드가 통째로 멈추는 **CPU 스로틀링(Throttling)**이 발생해 p99 지연시간이 튑니다. 단독 서비스나 버스트 트래픽이 큰 API라면 `cpus` 상한을 넉넉히 두거나 `cpu_shares`(상대 가중치) 중심으로 제어하는 편이 낫습니다.
+- **소용량 컨테이너(512MB 미만)나 비힙 비중이 큰 앱에 `MaxRAMPercentage=75.0`을 그대로 쓰는 경우**: 256MB 컨테이너에 75%를 적용하면 비힙 여유분이 64MB뿐이라 Metaspace와 스레드 스택만으로도 금세 `OOMKilled`에 닿습니다. 반대로 16GB 이상 대용량 컨테이너에서는 25%가 4GB나 되어 메모리가 과도하게 남습니다.
+
+| 힙 설정 전략 | 동작 방식 | 장점 | 피해야 할 상황 |
+| :--- | :--- | :--- | :--- |
+| **기본값 (미지정)** | 1GB 이상에서 25%, 소용량에서 `MinRAMPercentage` 50% | 별도 설정 불필요 | 1GB 이상 프로덕션 컨테이너 (RAM 75% 유휴) |
+| **`-XX:MaxRAMPercentage=65~75`** | cgroup `memory.max` 비율로 자동 계산 | 컨테이너 메모리 증설 시 Dockerfile 수정 불필요 | 512MB 미만 소용량 컨테이너, 16GB+ 대용량 |
+| **고정 `-Xms` / `-Xmx`** | 절대값으로 힙 상한 고정 | 비힙 여유분을 바이트 단위로 정확히 통제 | 컨테이너 스펙이 자주 바뀌는 오토스케일링 환경 |
 
 Docker Compose에서는 `deploy.resources` 블록으로 CPU·메모리 상한을 선언합니다. `docker compose` CLI는 Swarm 모드가 아닌 단일 호스트에서도 `limits`와 `reservations`를 컨테이너 cgroup에 적용합니다.
 
@@ -177,13 +188,13 @@ services:
 
 운영 적용 전 아래 네 가지를 점검합니다.
 
-- **비힙 여유분 25~35% 확보**: Netty·WebFlux·gRPC처럼 Direct Memory 사용량이 큰 서비스는 `MaxRAMPercentage`를 60~65%로 낮추고 `-XX:MaxDirectMemorySize`를 명시적으로 제한합니다.
-- **스왑 비활성화**: `memswap_limit`을 `memory`와 동일하게 맞춰 GC 중 디스크 스왑으로 인한 장시간 멈춤을 방지합니다.
-- **`ExitCode=137` 원인 분리**: Exit 137은 커널 OOM Killer뿐 아니라 `docker stop` 타임아웃 후 `SIGKILL`에서도 발생합니다. 반드시 `docker inspect --format '{{.State.OOMKilled}}'`로 OOM 여부를 먼저 구분합니다.
-- **Kubernetes 전환 시 일관성 유지**: Kubernetes에서는 `requests`와 `limits` 조합에 따라 QoS 클래스(`Guaranteed`/`Burstable`)와 OOM 우선순위가 결정됩니다. 상세 설정은 [Kubernetes Probe와 리소스 제한, preStop 무중단 종료 설정](/posts/kubernetes-probes-resource-limits-prestop-shutdown/)에서 확인할 수 있습니다.
+- [ ] Netty·WebFlux·gRPC처럼 Direct Memory 사용량이 큰 서비스는 `MaxRAMPercentage`를 60~65%로 낮추고 `-XX:MaxDirectMemorySize`를 명시적으로 제한했는가?
+- [ ] `memswap_limit`을 `memory`와 동일하게 맞춰 GC 중 디스크 스왑으로 인한 장시간 멈춤을 차단했는가?
+- [ ] `ExitCode=137` 발생 시 `docker stop` 타임아웃 `SIGKILL`과 혼동하지 않도록 `docker inspect --format '{{.State.OOMKilled}}'`로 OOM 여부를 먼저 분리해 확인하는가?
+- [ ] Kubernetes 전환 시 `requests`·`limits` 조합에 따른 QoS 클래스(`Guaranteed`/`Burstable`)와 OOM 우선순위를 [Kubernetes Probe와 리소스 제한, preStop 무중단 종료 설정](/posts/kubernetes-probes-resource-limits-prestop-shutdown/) 기준으로 맞췄는가?
 
 ## 참고 자료
 
-- [Docker 공식 문서 — Runtime options with Memory, CPUs, and GPUs](https://docs.docker.com/engine/containers/resource_constraints/)
-- [Docker 공식 문서 — Compose `deploy.resources` 스펙](https://docs.docker.com/reference/compose-file/deploy/#resources)
-- [Linux Kernel Documentation — Control Group v2 (`memory.max`, `cpu.max`)](https://docs.kernel.org/admin-guide/cgroup-v2.html)
+{% linkpreview "https://docs.docker.com/engine/containers/resource_constraints/" %}
+{% linkpreview "https://docs.docker.com/reference/compose-file/deploy/#resources" %}
+{% linkpreview "https://docs.kernel.org/admin-guide/cgroup-v2.html" %}

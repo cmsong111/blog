@@ -81,6 +81,18 @@ Buildx는 다른 아키텍처의 `RUN` 명령을 실행할 때 QEMU 사용자 �
 
 Spring Boot 프로젝트라면 빌더 스테이지에 `--platform=$BUILDPLATFORM` 한 줄만 붙여도 QEMU 에뮬레이션 없이 `amd64`/`arm64` 양쪽 이미지를 단 한 번의 Gradle 빌드로 패키징할 수 있습니다.
 
+### QEMU 에뮬레이션 vs 원격 네이티브 빌더 트레이드오프
+
+멀티 아키텍처 CI를 설계할 때는 **QEMU 에뮬레이션**, **`$BUILDPLATFORM` 교차 빌드**, **원격·매트릭스 네이티브 빌더** 중 어디까지 투자할지 판단해야 합니다.
+
+| 빌드 전략 | 구성 복잡도 | 빌드 속도 | 적합한 상황 |
+| :--- | :---: | :---: | :--- |
+| **QEMU 단일 러너** | 낮음 | 느림 (에뮬레이션 대상이 클수록 지연) | 셸 스크립트·단순 복사 위주의 경량 이미지 |
+| **`$BUILDPLATFORM` 교차 빌드** | 낮음 | 빠름 (네이티브 컴파일) | Java/Kotlin, Go, 정적 프론트엔드 번들 |
+| **네이티브 빌더 매트릭스 / 원격 Buildx 노드** | 중간~높음 | 가장 빠름 (양쪽 네이티브) | C/C++, Rust, 네이티브 확장이 많은 Python/Node 이미지 |
+
+**QEMU 기반 멀티 아키텍처 빌드를 쓰지 말아야 하는 경우**도 명확합니다. 첫째, 로컬 개발·테스트 환경과 운영 서버가 모두 단일 아키텍처(`linux/amd64`)로 완전히 통일되어 있고 Graviton이나 ARM 개발 머신을 쓸 계획이 없다면, 불필요하게 양쪽 플랫폼을 빌드해 CI 시간과 레지스트리 저장 공간을 두 배로 늘릴 필요가 없습니다. 둘째, C/C++이나 Rust처럼 네이티브 컴파일 비용이 큰 프로젝트는 QEMU 위에서 돌리면 타임아웃과 메모리 부족이 잦아지므로, GitHub Actions의 ARM 네이티브 러너(`ubuntu-24.04-arm`)나 원격 Buildx 빌더 노드로 네이티브 빌드 후 `imagetools create`로 인덱스를 합치는 편이 안정적입니다.
+
 ## GitHub Actions 멀티 아키텍처 CI 파이프라인
 
 GitHub Actions에서 `docker/setup-qemu-action`과 `docker/setup-buildx-action`을 조합해 멀티 아키텍처 이미지를 자동 푸시하는 표준 구성입니다.
@@ -106,12 +118,15 @@ GitHub Actions에서 `docker/setup-qemu-action`과 `docker/setup-buildx-action`�
 
 ## 운영 점검 체크리스트
 
-- **베이스 이미지의 멀티 아키텍처 지원 확인**: `docker buildx imagetools inspect eclipse-temurin:21-jre-alpine`으로 사용할 베이스 이미지가 `linux/amd64`와 `linux/arm64`를 모두 제공하는지 사전 확인합니다.
-- **빌더 스테이지 `$BUILDPLATFORM` 고정**: Java/Kotlin·Go·프론트엔드 정적 빌드는 반드시 `FROM --platform=$BUILDPLATFORM`을 붙여 QEMU 병목을 없앱니다.
-- **레지스트리 푸시 후 인덱스 검증**: 배포 전 `docker buildx imagetools inspect <image>:<tag>`로 양쪽 플랫폼 다이제스트가 모두 등록되었는지 확인합니다.
+멀티 아키텍처 파이프라인을 배포 경로에 올리기 전에 아래 네 가지를 순서대로 확인합니다.
+
+- [ ] **베이스 이미지의 멀티 아키텍처 지원 확인**: `docker buildx imagetools inspect eclipse-temurin:21-jre-alpine`으로 사용할 베이스 이미지가 `linux/amd64`와 `linux/arm64`를 모두 제공하는지 사전 확인합니다.
+- [ ] **빌더 스테이지 `$BUILDPLATFORM` 고정**: Java/Kotlin·Go·프론트엔드 정적 빌드는 반드시 `FROM --platform=$BUILDPLATFORM`을 붙여 QEMU 병목을 없앱니다.
+- [ ] **레지스트리 푸시 후 인덱스 검증**: 배포 전 `docker buildx imagetools inspect <image>:<tag>`로 양쪽 플랫폼 다이제스트가 모두 등록되었는지 확인합니다.
+- [ ] **네이티브 확장 의존성 분리 검토**: C/C++·Rust·네이티브 Python/Node 패키지가 포함된 서비스는 QEMU 대신 네이티브 러너 매트릭스와 `imagetools create` 병합 전략으로 전환합니다.
 
 ## 참고 자료
 
-- [Docker 공식 문서 — Multi-platform builds](https://docs.docker.com/build/building/multi-platform/)
-- [Docker 공식 문서 — `docker buildx build` 레퍼런스](https://docs.docker.com/reference/cli/docker/buildx/build/)
-- [Docker 공식 문서 — containerd image store](https://docs.docker.com/engine/storage/containerd/)
+{% linkpreview "https://docs.docker.com/build/building/multi-platform/" %}
+{% linkpreview "https://docs.docker.com/reference/cli/docker/buildx/build/" %}
+{% linkpreview "https://docs.docker.com/engine/storage/containerd/" %}

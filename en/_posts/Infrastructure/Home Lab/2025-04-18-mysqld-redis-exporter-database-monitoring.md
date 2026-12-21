@@ -44,7 +44,21 @@ flowchart TD
 
 Each exporter translates internal status commands (`SHOW GLOBAL STATUS` for MariaDB, `INFO ALL` for Redis) into Prometheus text format on `/metrics`.
 
-When should you skip dedicated exporters? If you only run a single low-traffic dev database that gets reset weekly, `docker stats` and slow query logs are usually enough. Dedicated exporters become worth the extra containers once multiple services share the same database instance and you need historical connection, query, and cache trends.
+### Comparing `mysqld_exporter` and `redis_exporter`
+
+Both exporters follow the Prometheus pull model, but they query their engines differently and carry different operational risks:
+
+| Dimension | `mysqld_exporter` (MariaDB/MySQL) | `redis_exporter` (Redis) |
+| :--- | :--- | :--- |
+| **Default port / path** | `:9104/metrics` | `:9121/metrics` |
+| **Underlying commands** | `SHOW GLOBAL STATUS`, `information_schema` queries | `INFO ALL`, `CONFIG GET` |
+| **Authentication** | Dedicated DB user (`DATA_SOURCE_NAME` or `.my.cnf`) | `REDIS_PASSWORD` (or Redis ACL user/password) |
+| **Primary signals** | Connection saturation, QPS, InnoDB buffer pool & lock waits | Cache hit ratio, memory fragmentation, `evicted_keys`, blocked clients |
+| **Scrape overhead risk** | `--collect.info_schema.tables` slows down on thousands of tables | Key-scanning flags like `check-keys` can stall the single-threaded event loop |
+
+### When not to run dedicated exporters
+
+When should you skip dedicated exporters? If you only run a single low-traffic dev database that gets reset weekly, `docker stats` and slow query logs are usually enough. Running two extra containers, rotating monitoring passwords, and storing hundreds of time series adds maintenance overhead that doesn't pay off on disposable sandboxes. Dedicated exporters become worth the extra containers once multiple services share the same database instance and you need historical connection, query, and cache trends to diagnose intermittent latency spikes.
 
 ## Creating a least-privilege MariaDB monitoring user
 
@@ -84,7 +98,9 @@ Four groups of metrics matter most in day-to-day operation:
 3. **Throughput**: `instantaneous_ops_per_sec` tracks commands per second so you can correlate traffic surges with backend latency.
 4. **Cache hit ratio**: Derived from `keyspace_hits` and `keyspace_misses`. For a typical read-through cache, I want this staying above 90%.
 
-If your Redis instance enforces `requirepass`, pass the password to `redis_exporter` via the `REDIS_PASSWORD` environment variable.
+If your Redis instance enforces `requirepass`, pass the password to `redis_exporter` via the `REDIS_PASSWORD` environment variable. Keep the default collector set without key-pattern scanning (`--check-keys`) on busy instances, because scanning large keyspaces competes directly with application traffic on Redis's single-threaded event loop.
+
+Also note how `redis_memory_max_bytes` behaves when `maxmemory` is unset (`0`): the saturation query `redis_memory_used_bytes / redis_memory_max_bytes` divides by zero and returns no series. Setting an explicit `maxmemory` policy in Redis before graphing saturation avoids silent gaps in your alerts.
 
 ## Docker Compose and network isolation
 
@@ -290,7 +306,18 @@ Once samples start flowing, these four PromQL queries cover the most common data
 
 A few operational details are easy to overlook when wiring up database exporters:
 
-- **Watch `mysqld_exporter` collector overhead**: Enabling `--collect.info_schema.tables` is fine on a homelab with dozens of tables, but on servers with thousands of tables it can slow down scrapes. Turn off heavy collectors if scrape duration climbs.
-- **Avoid `root` credentials**: Always isolate MariaDB monitoring behind a dedicated user with `PROCESS`, `REPLICATION CLIENT`, `SELECT`, and `MAX_USER_CONNECTIONS 3`.
-- **Keep exporter ports private**: Omit host `ports:` bindings and route scrapes strictly over the internal Docker bridge network.
-- **Visualize and alert**: Raw PromQL is great for debugging, but for daily visibility and threshold alerts, wire this Prometheus instance into [Grafana dashboards and Unified Alerting](/en/posts/grafana-homelab-dashboard-alerting-setup/).
+> **Operational pitfall:** Enabling `--collect.info_schema.tables` on `mysqld_exporter` works fine on a homelab with dozens of tables, but on servers with thousands of tables it can trigger slow metadata scans on every 15-second scrape. Watch `scrape_duration_seconds` in the Prometheus Targets page and disable heavy collectors if scrape times climb toward `scrape_timeout`. In addition, passing `DATA_SOURCE_NAME` via container environment variables exposes the password to anyone who can run `docker inspect` on the host; for stricter isolation, mount a read-only `.my.cnf` file or use Docker Secrets instead.
+{: .prompt-warning }
+
+Before calling the database monitoring pipeline done, verify these four items:
+
+- [ ] **Least-privilege MariaDB account**: Did you create a dedicated `exporter` user limited to `PROCESS`, `REPLICATION CLIENT`, `SELECT`, and `WITH MAX_USER_CONNECTIONS 3` instead of reusing `root`?
+- [ ] **Private exporter ports**: Are host `ports:` bindings omitted from `mysqld-exporter` (`9104`) and `redis-exporter` (`9121`) so only Prometheus can reach them over `monitoring-net`?
+- [ ] **End-to-end scrape and PromQL check**: Do both `mysql_up 1` and `redis_up 1` return cleanly, and do your connection saturation, QPS, cache hit ratio, and memory saturation queries return live series?
+- [ ] **Scrape overhead and alerting**: Is `scrape_duration_seconds` well below your 10-second timeout, and have you wired this Prometheus instance into [Grafana dashboards and Unified Alerting](/en/posts/grafana-homelab-dashboard-alerting-setup/) for threshold notifications?
+
+### References
+
+{% linkpreview "https://github.com/prometheus/mysqld_exporter" %}
+
+{% linkpreview "https://github.com/oliver006/redis_exporter" %}

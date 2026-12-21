@@ -11,78 +11,53 @@ mermaid: true
 
 ---
 
-## 1. 개별 DB 컨테이너 남발의 한계와 중앙 공용 계층 도입 이유
+## 1. 공유 DB 컨테이너 vs 앱별 독립 DB 비교와 도입 기준
 
-홈서버(Mac mini 또는 저전력 미니 PC)를 운영하면서 n8n(워크플로우 자동화), Vaultwarden(비밀번호 관리자), 개인 위키(Wiki.js), Uptime Kuma, 그리고 토이 프로젝트용 Spring Boot/Node.js 웹 서비스 등 다양한 컨테이너를 하나씩 추가하다 보면 흔히 마주치는 안티패턴이 있습니다.
+홈서버(Mac mini 또는 저전력 미니 PC)를 운영하면서 [n8n](/posts/n8n-self-hosted-workflow-automation/)(워크플로우 자동화), Vaultwarden(비밀번호 관리자), 개인 위키(Wiki.js), [Uptime Kuma](/posts/uptime-kuma-service-monitoring-status-page/), 그리고 토이 프로젝트용 Spring Boot/Node.js 웹 서비스 등 다양한 컨테이너를 하나씩 추가하다 보면 흔히 마주치는 안티패턴이 있습니다.
 
 바로 각 서비스의 `docker-compose.yml`마다 MySQL, PostgreSQL, Redis 컨테이너를 서비스별로 개별 실행하는 방식입니다.
 
-이러한 개별 DB 운영 방식은 세 가지 치명적인 문제를 야기합니다:
+이러한 개별 DB 운영 방식은 세 가지 현실적인 문제를 야기합니다:
 
 1. **극심한 메모리 및 CPU 자원 낭비**: 일반적인 홈서버 하드웨어는 RAM이 16GB에서 32GB 내외로 한정되어 있습니다. DB 인스턴스마다 기본적으로 점유하는 InnoDB 버퍼 풀, 커넥션 풀 메모리, 캐시 영역이 중복 할당되어 유휴 상태에서도 수 기가바이트의 메모리가 낭비됩니다.
 2. **백업 및 유지보수의 파편화**: 서비스마다 서로 다른 데이터 볼륨 디렉터리가 생성되어 백업 스크립트가 파편화되고, 주기적인 스냅샷이나 버전 업그레이드 시 일관된 유지보수가 불가능해집니다.
 3. **포트 충돌 및 관리 복잡성**: 호스트 포트 번호(`3306`, `3307`, `3308`...)가 난립하여 어떤 포트가 어떤 애플리케이션의 DB인지 추적하기 어려워집니다.
 
-이를 해결하기 위해 홈서버 내에 **중앙 공용 데이터베이스(MariaDB)**와 **중앙 캐시 계층(Redis)**을 전용 컨테이너 인프라로 통합합니다. 
+홈서버 환경에서 공유 DB 컨테이너 방식과 앱별 독립 DB 방식의 차이를 정리하면 다음과 같습니다.
 
-단일 MariaDB 인스턴스 내에서 서비스별로 독립된 논리적 데이터베이스(`db_n8n`, `db_wiki`, `db_app`)와 권한이 격리된 전용 사용자 계정(`user_n8n`, `user_wiki`, `user_app`)을 분리하고, Redis 역시 키 접두사(Key Prefix)나 데이터베이스 인덱스를 활용해 공유하면 메모리 사용량을 최소화하면서 엔터프라이즈급의 체계적인 관리가 가능해집니다.
+| 비교 항목 | 중앙 공유 DB 컨테이너 (권장 기본값) | 앱별 독립 DB 컨테이너 |
+| :--- | :--- | :--- |
+| **메모리 사용량** | 단일 InnoDB 버퍼 풀 공유로 RAM 절감 | 컨테이너마다 버퍼 풀·프로세스 중복 점유 |
+| **백업·모니터링 관리** | 단일 스크립트·단일 Exporter로 일괄 관리 | 스택별 백업 스크립트 및 볼륨 파편화 |
+| **버전 업그레이드 영향** | 연결된 모든 앱이 같은 엔진 버전을 공유 | 앱별 독립적인 메이저 버전 고정·업그레이드 가능 |
+| **장애·부하 격리** | 한 앱의 대량 쓰기·락이 다른 앱에 영향 가능 | 워크로드별 I/O·메모리·장애 완전 격리 |
+| **적합한 상황** | 16~32GB RAM 홈서버, 소규모 개인 서비스 다수 | 특정 메이저 버전 요구, 대량 배치·고부하 쓰기 앱 |
+
+단일 MariaDB 인스턴스 내에서 서비스별로 독립된 논리적 데이터베이스(`n8n_db`, `wiki_db`, `dev_app_db`)와 권한이 격리된 전용 사용자 계정(`n8n_user`, `wiki_user`, `dev_user`)을 분리하고, Redis 역시 키 접두사(Key Prefix)나 데이터베이스 인덱스를 활용해 공유하면 메모리 사용량을 최소화하면서 체계적인 관리가 가능해집니다.
+
+**언제 공유 DB 컨테이너를 쓰지 말아야 하는가**: 특정 애플리케이션이 서로 다른 DB 메이저 버전을 강제하거나, 한 서비스의 대량 쓰기·배치 작업이 다른 서비스의 쿼리 응답을 지연시키는 노이지 네이버(Noisy Neighbor) 문제가 예상된다면 해당 서비스만 독립 컨테이너로 분리해야 합니다. 반대로 일반적인 홈랩 스택(또는 이후 [PostgreSQL·Redis v2 스택](/posts/homelab-v2-postgresql-redis-database-stack/)으로 전환하는 경우)에서는 중앙 공유 계층이 훨씬 관리하기 수월합니다.
 
 ---
 
-## 2. 전체 네트워크 아키텍처 및 보안 격리 구조
+## 2. 네트워크 격리 아키텍처 및 트래픽 흐름
 
 공용 데이터베이스와 캐시 계층은 홈서버의 핵심 데이터가 모이는 곳이므로 네트워크 보안 격리가 무엇보다 중요합니다. 외부 인터넷에 3306이나 6379 포트를 직접 노출해서는 안 되며, 도커 내부 브릿지 네트워크(`homelab-db-net`)를 통해 인가된 컨테이너만 접근하도록 제한해야 합니다.
 
 ```mermaid
 flowchart TD
-    subgraph External["외부 인터넷 및 관리자"]
-        AdminBrowser["관리자 웹 브라우저<br/>(https://db.namju.kim)"]
-    end
+    Apps["애플리케이션 스택 (n8n / Wiki.js / Spring Boot)"]
+    NPM["Nginx Proxy Manager (db.namju.kim / Access List)"]
+    Adminer["Adminer 웹 DB UI (:80)"]
+    MariaDB["MariaDB 11.4 (:3306 / 논리 DB 격리)"]
+    Redis["Redis 7.4 (:6379 / AOF 및 RDB)"]
+    Storage[("호스트 영속 볼륨 (data/mariadb, data/redis)")]
 
-    subgraph ReverseProxy["Nginx Proxy Manager 인그레스"]
-        NPM["NPM Reverse Proxy<br/>(SSL 종료 / 사설망 IP만 허용)"]
-    end
-
-    subgraph ServiceLayer["홈서버 애플리케이션 계층"]
-        SVC_n8n["n8n 워크플로우 컨테이너"]
-        SVC_Wiki["Wiki.js 문서 컨테이너"]
-        SVC_Dev["Spring Boot 백엔드 컨테이너"]
-    end
-
-    subgraph DatabaseTier["공용 데이터베이스 계층 (homelab-db-net)"]
-        Adminer["Adminer 웹 DB 매니저 (포트 8080)"]
-        MDB_Engine["MariaDB 서버 엔진 (포트 3306)"]
-        DB1[("db_n8n DB")]
-        DB2[("db_wiki DB")]
-        DB3[("db_dev DB")]
-    end
-
-    subgraph CacheTier["공용 캐시 계층"]
-        RDS_Engine["Redis 서버 엔진 (포트 6379)"]
-        RDS_Mem[("인메모리 캐시 & 세션/큐")]
-    end
-
-    subgraph Storage["영속화 볼륨 스토리지"]
-        Vol_MDB[("MariaDB 데이터 볼륨<br/>(/var/lib/mysql)")]
-        Vol_RDS[("Redis AOF/RDB 볼륨<br/>(/data)")]
-    end
-
-    AdminBrowser -->|"HTTPS 443"| NPM
-    NPM -->|"내부 프록시 라우팅"| Adminer
-    Adminer -->|"MySQL 프로토콜"| MDB_Engine
-
-    SVC_n8n -->|"mariadb:3306"| MDB_Engine
-    SVC_Wiki -->|"mariadb:3306"| MDB_Engine
-    SVC_Dev -->|"mariadb:3306"| MDB_Engine
-    SVC_Dev -->|"redis:6379"| RDS_Engine
-
-    MDB_Engine --> DB1
-    MDB_Engine --> DB2
-    MDB_Engine --> DB3
-    RDS_Engine --> RDS_Mem
-
-    MDB_Engine --> Vol_MDB
-    RDS_Engine --> Vol_RDS
+    NPM -->|"HTTPS 프록시"| Adminer
+    Adminer -->|"MySQL 프로토콜"| MariaDB
+    Apps -->|"mariadb:3306"| MariaDB
+    Apps -->|"redis:6379"| Redis
+    MariaDB --> Storage
+    Redis --> Storage
 ```
 
 핵심 아키텍처 원칙은 다음과 같습니다:
@@ -92,7 +67,7 @@ flowchart TD
 
 ---
 
-## 3. MariaDB utf8mb4 다국어 인코딩 및 my.cnf 커스텀 설정
+## 3. MariaDB `utf8mb4` 인코딩 및 초기화 설정
 
 MySQL 및 MariaDB의 기본 설정이나 과거 `utf8` 인코딩은 가변 3바이트만을 지원하여 최신 웹 환경에서 이모지(Emoji, 😀🎉)나 특수 한자, 고대어 문자가 입력될 경우 `Incorrect string value` 예외를 발생시키며 저장이 실패합니다.
 
@@ -411,7 +386,7 @@ networks:
 
 ---
 
-## 7. 자동 데이터 백업 파이프라인 및 복구 전략
+## 7. 자동 백업 파이프라인, 운영 함정 및 정리
 
 중앙 공용 데이터베이스로 모든 서비스의 데이터가 통합되었으므로, 백업 파이프라인 역시 단 하나의 스크립트로 일괄 관리할 수 있습니다.
 
@@ -482,15 +457,21 @@ gunzip < /home/user/homelab/backups/mariadb/n8n_db_20261020_040000.sql.gz | \
   docker exec -i mariadb mariadb -u root -p${MARIADB_ROOT_PASSWORD} n8n_db
 ```
 
----
+### 7.4 운영 시 자주 마주치는 함정
 
-## 8. 정리
+> **초기화 스크립트와 `lower_case_table_names` 주의사항**: `/docker-entrypoint-initdb.d/`에 마운트한 SQL 파일은 `./data/mariadb` 디렉터리가 완전히 비어 있는 최초 부팅 시에만 1회 실행됩니다. 이미 데이터가 초기화된 뒤에 새 서비스용 DB와 계정을 추가할 때는 Adminer나 `mariadb` CLI로 직접 `CREATE DATABASE` / `CREATE USER`를 실행해야 합니다. 또한 `lower_case_table_names = 1` 설정은 데이터 디렉터리 생성 이후 변경하면 테이블 메타데이터 불일치로 기동에 실패할 수 있으므로 반드시 최초 초기화 전에 확정해야 합니다.
+{: .prompt-warning }
 
-MariaDB와 Redis를 홈서버의 중앙 공용 인프라로 격리·통합함으로써 다음과 같은 운영상의 이점을 얻었습니다:
+Redis에서 `maxmemory-policy allkeys-lru`를 사용할 때도 주의가 필요합니다. 단순 조회 캐시만 담는다면 LRU 축출이 자연스럽지만, 작업 큐(BullMQ 등)나 분산 락 키를 같은 Redis 인스턴스에 함께 저장하면 메모리 상한(512MB) 도달 시 큐 메타데이터까지 조용히 축출될 수 있습니다. 큐나 세션 저장소로 Redis를 겸용한다면 `noeviction` 정책의 별도 인스턴스로 분리하거나 충분한 `maxmemory` 여유를 확보해야 합니다.
 
-1. **메모리 및 연산 자원 극대화**: 서비스마다 개별 DB를 띄우던 메모리 낭비를 제거하여 16GB RAM 홈서버에서도 여유로운 리소스를 확보했습니다.
-2. **다국어 및 이모지 무결성 보장**: `utf8mb4` 전역 설정을 통해 다양한 웹 애플리케이션의 유니코드 입력을 오류 없이 지원합니다.
-3. **하이브리드 영속화와 보안**: 강력한 패스워드 인증과 AOF/RDB 영속화로 데이터 유실 위험을 차단했습니다.
-4. **중앙 집중식 백업 체계**: 하나의 자동화 스크립트로 모든 서비스의 데이터베이스를 일괄 덤프하고 버전 관리할 수 있게 되었습니다.
+### 7.5 적용 전 점검 체크리스트
 
-다음 포스트에서는 이렇게 구축된 홈서버 인프라의 CPU, 메모리, 스토리지 I/O 메트릭을 실시간으로 수집하고 모니터링하기 위한 **Prometheus와 Node Exporter** 파이프라인 구축을 살펴보겠습니다.
+- [ ] MariaDB와 Redis 호스트 포트가 `127.0.0.1`에만 바인딩되어 있고, 앱 컨테이너는 `homelab-db-net` 내부 DNS로만 통신하는가?
+- [ ] `my.cnf`의 `utf8mb4` 설정과 `redis.conf`의 `requirepass`·AOF/RDB 영속화가 최초 기동 시 정상 적용되었는가?
+- [ ] Adminer(`db.namju.kim`)에 NPM Access List(사설 IP 대역 허용 + HTTP Basic Auth)를 적용해 외부 접근을 차단했는가?
+- [ ] `mariadb-dump --single-transaction` 및 Redis `bgsave` 백업 크론을 등록하고, [Prometheus·Node Exporter 시스템 모니터링](/posts/prometheus-node-exporter-homelab-system-metrics/) 또는 [mysqld·Redis Exporter](/posts/mysqld-redis-exporter-database-monitoring/)로 메모리와 쿼리 지연을 추적하고 있는가?
+
+### 7.6 참고 자료
+
+{% linkpreview "https://mariadb.com/kb/en/installing-and-using-mariadb-via-docker/" %}
+{% linkpreview "https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/" %}

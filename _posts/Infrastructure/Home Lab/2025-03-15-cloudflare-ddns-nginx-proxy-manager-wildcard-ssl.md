@@ -31,40 +31,20 @@ mermaid: true
 
 ```mermaid
 flowchart TD
-    Client["외부 사용자 / 브라우저<br/>(https://*.namju.kim)"]
+    Client["외부 브라우저 (HTTPS 443)"]
+    CF["Cloudflare DNS 및 API"]
+    Router["가정용 공유기 (80/443 포워딩)"]
+    DDNS["Cloudflare DDNS (5분 주기 IP 갱신)"]
+    NPM["Nginx Proxy Manager (SSL 종단 및 DNS-01)"]
+    Apps["내부 서비스 컨테이너 (npm-network)"]
 
-    subgraph Cloudflare["Cloudflare (DNS & Edge)"]
-        CF_DNS["Authoritative DNS<br/>(*.namju.kim / namju.kim)"]
-        CF_API["Cloudflare API<br/>(Zone:DNS:Edit)"]
-    end
-
-    subgraph HomeRouter["가정용 공유기 (Router)"]
-        PF["단 2개 포트만 포트포워딩<br/>(외부 80/443 ➔ 홈서버 80/443)"]
-    end
-
-    subgraph ReverseProxy["Nginx Proxy Manager 인프라"]
-        DDNS["Cloudflare DDNS 컨테이너<br/>(공인 IP 변경 감지 및 API 갱신)"]
-        NPM["NPM 코어 엔진<br/>(SSL Termination *.namju.kim)"]
-        Certbot["Certbot DNS-01 플러그인<br/>(Cloudflare API 토큰 인증)"]
-    end
-
-    subgraph BackendContainers["내부 격리 서비스 컨테이너"]
-        SVC1["Portainer (포트 9000)"]
-        SVC2["Vaultwarden (포트 80)"]
-        SVC3["Dev API Server (포트 8080)"]
-    end
-
-    Client -->|"1. 도메인 질의"| CF_DNS
-    CF_DNS -.->|"2. 최신 공인 IP 응답"| Client
-    Client -->|"3. HTTPS 443 접속"| PF
-    PF -->|"4. 트래픽 전달"| NPM
-
-    DDNS -->|"주기적 공인 IP 갱신"| CF_API
-    Certbot -->|"DNS TXT 레코드 자동 주입"| CF_API
-
-    NPM -->|"5. 내부 프록시 라우팅"| SVC1
-    NPM -->|"5. 내부 프록시 라우팅"| SVC2
-    NPM -->|"5. 내부 프록시 라우팅"| SVC3
+    Client -->|"1. DNS 질의"| CF
+    CF -.->|"2. 최신 공인 IP 응답"| Client
+    Client -->|"3. HTTPS 443 요청"| Router
+    Router -->|"4. 포트포워딩"| NPM
+    NPM -->|"5. 내부 프록시 라우팅"| Apps
+    DDNS -->|"A 레코드 갱신"| CF
+    NPM -.->|"DNS-01 TXT 검증"| CF
 ```
 
 핵심 동작 원리는 다음과 같습니다.
@@ -75,7 +55,7 @@ flowchart TD
 
 ---
 
-## 3. 1단계: Cloudflare API 토큰 발급 및 보안 스코프 설정
+## 3. Cloudflare API 토큰 발급 및 보안 스코프 설정
 
 DNS-01 챌린지와 DDNS 갱신을 수행하려면 Cloudflare 계정에서 최소 권한 원칙(Principle of Least Privilege)을 적용한 전용 API 토큰(API Token)을 발급받아야 합니다.
 
@@ -96,7 +76,7 @@ DNS-01 챌린지와 DDNS 갱신을 수행하려면 Cloudflare 계정에서 최�
 
 ---
 
-## 4. 2단계: DDNS 및 Nginx Proxy Manager 통합 배포 (`compose.yaml`)
+## 4. DDNS 및 Nginx Proxy Manager 통합 배포 (`compose.yaml`)
 
 홈서버 인프라를 일관되게 관리하기 위해 Cloudflare DDNS와 NPM을 단일 `compose.yaml`로 정의합니다. 공통 프록시 네트워크(`npm-network`)를 생성하여 향후 추가될 다른 컨테이너들도 손쉽게 프록시에 연결할 수 있도록 설계합니다.
 
@@ -196,7 +176,7 @@ INFO: Successfully updated DNS records.
 
 ---
 
-## 5. 3단계: DNS-01 챌린지를 통한 와일드카드 SSL 인증서 발급
+## 5. DNS-01 챌린지를 통한 와일드카드 SSL 인증서 발급
 
 공유기 설정 페이지에서 **외부 80/443 포트가 홈서버의 내부 IP(예: 192.168.0.50)의 80/443 포트로 포워딩**되도록 규칙을 등록한 뒤, NPM 웹 콘솔에서 인증서를 발급합니다.
 
@@ -222,9 +202,9 @@ INFO: Successfully updated DNS records.
 
 ---
 
-## 6. 4단계: 서브도메인 Proxy Host 라우팅 및 실무 필수 옵션
+## 6. 서브도메인 Proxy Host 라우팅 및 실무 필수 옵션
 
-이제 프록시 호스트를 생성하여 서브도메인별로 내부 서비스를 연결합니다. 예를 들어 동일한 도커 호스트에서 구동 중인 Portainer 컨테이너(`portainer:9000`)를 `portainer.namju.kim`으로 연결하는 과정입니다.
+이제 프록시 호스트를 생성하여 서브도메인별로 내부 서비스를 연결합니다. 예를 들어 동일한 도커 호스트에서 구동 중인 [Portainer](/posts/portainer-business-docker-container-git-stacks/) 컨테이너(`portainer:9000`)를 `portainer.namju.kim`으로 연결하는 과정입니다.
 
 ### 6.1 같은 Docker 네트워크(`npm-network`)에 서비스 참여시키기
 
@@ -261,10 +241,7 @@ networks:
    - **Forward Port**: `9000`
    - **Cache Assets**: OFF
    - **Block Common Exploits**: ON (기본적인 SQL Injection, XSS 패턴 차단)
-   - **Websockets Support**: **ON (필수!)**
-     > [!IMPORTANT]
-     > Portainer의 웹 셸(Exec 콘솔)이나 로그 실시간 스트리밍, Nextcloud의 파일 동기화 등 실시간 양방향 통신을 사용하는 서비스는 반드시 **Websockets Support**를 켜야 세션 끊김 현상이 발생하지 않습니다.
-     {: .prompt-important }
+   - **Websockets Support**: **ON (필수)**
 3. **SSL** 탭 설정:
    - **SSL Certificate**: 이전 단계에서 발급받은 `*.namju.kim, namju.kim` 와일드카드 인증서 선택
    - **Force SSL**: ON (모든 HTTP 80 요청을 HTTPS 443으로 301 리다이렉트)
@@ -272,11 +249,14 @@ networks:
    - **HSTS Enabled**: ON (브라우저 수준의 강력한 보안 강제)
 4. **Save**를 누르면 설정이 즉시 Nginx 설정 파일로 컴파일되어 반영됩니다.
 
+> Portainer의 웹 셸(Exec 콘솔)이나 로그 실시간 스트리밍, Nextcloud의 파일 동기화처럼 실시간 양방향 통신을 사용하는 서비스는 반드시 **Websockets Support**를 켜야 세션 끊김 현상이 발생하지 않습니다.
+{: .prompt-warning }
+
 이제 외부 브라우저에서 `https://portainer.namju.kim`으로 접속하면, 녹색 자물쇠와 함께 유효한 Let's Encrypt SSL 인증서가 적용된 Portainer 대시보드가 열리는 것을 확인할 수 있습니다.
 
 ---
 
-## 7. 운영 및 보안 트러블슈팅 가이드
+## 7. 운영 트레이드오프, 점검 체크리스트 및 참고 자료
 
 ### 7.1 Cloudflare Proxy(주황색 구름)와 DNS Only(회색 구름) 선택 기준
 
@@ -291,27 +271,26 @@ Cloudflare DDNS 설정 시 `PROXIED` 플래그는 기본적으로 `false`(회색
 
 홈서버에서 대용량 파일 전송(Nextcloud)이나 영상 스트리밍(Jellyfin/Plex)을 운용한다면 Cloudflare의 100MB 업로드 한계와 약관 위반을 방지하기 위해 **DNS Only**로 운영하거나, 해당 도메인만 서브도메인별로 분리하는 것이 좋습니다.
 
-### 7.2 인증서 자동 갱신 주기와 주기적 헬스체크
+**언제 이 구성을 쓰지 말아야 하는가**: 통신사가 CGNAT(사설 IP 이중 NAT)를 할당해 공유기 포트포워딩 자체가 불가능하거나, 홈 네트워크의 공인 IP 노출과 80/443 포트 개방을 아예 피하고 싶다면 DDNS + 포트포워딩 대신 **Cloudflare Tunnel**이나 **Tailscale** 같은 아웃바운드 터널 방식을 선택하는 편이 안전합니다.
 
-NPM 내부에는 Certbot 데몬이 백그라운드 크론으로 상주하며, 만료 30일 전부터 매일 DNS-01 챌린지를 시도하여 인증서를 자동 갱신합니다.
+### 7.2 인증서 자동 갱신 검증
 
-인증서 상태가 의심스럽다면 컨테이너 내부에서 직접 테스트 갱신 명령을 실행해 볼 수 있습니다:
+NPM 내부에는 Certbot 데몬이 백그라운드 크론으로 상주하며, 만료 30일 전부터 매일 DNS-01 챌린지를 시도하여 인증서를 자동 갱신합니다. 인증서 상태가 의심스럽다면 컨테이너 내부에서 직접 테스트 갱신 명령을 실행해 볼 수 있습니다.
 
 ```bash
 docker exec -it nginx-proxy-manager certbot renew --dry-run
 ```
 
-`--dry-run` 테스트에서 에러가 발생하지 않는다면, 3개월마다 인증서 만료를 걱정할 필요 없이 100% 무중단으로 홈서버의 와일드카드 SSL 환경이 유지됩니다.
+`--dry-run` 테스트에서 에러가 발생하지 않는다면 3개월 주기의 와일드카드 인증서 갱신이 정상적으로 유지됩니다.
 
----
+### 7.3 적용 전 점검 체크리스트
 
-## 8. 마치며
+- [ ] Cloudflare API 토큰 권한이 단일 도메인(Zone)의 `Zone:DNS:Edit`, `Zone:Zone:Read`로만 제한되어 있는가?
+- [ ] 공유기 포트포워딩은 `80`/`443`만 개방하고, NPM 관리자 포트(`81`)는 로컬 LAN 또는 VPN으로만 격리했는가?
+- [ ] `docker logs cloudflare-ddns`에서 루트 도메인과 와일드카드(`*.namju.kim`) A 레코드 갱신 성공 로그를 확인했는가?
+- [ ] `docker exec -it nginx-proxy-manager certbot renew --dry-run` 테스트가 오류 없이 통과하는가?
 
-Cloudflare DDNS와 Nginx Proxy Manager를 결합한 홈서버 게이트웨이는 다음과 같은 강력한 이점을 제공합니다.
+### 7.4 참고 자료
 
-- ISP의 유동 IP 변경에도 5분 이내로 자동 복구되어 안정적인 접속 보장
-- 공유기에서 단 2개의 포트(80, 443)만 개방하여 홈 네트워크 공격 표면(Attack Surface) 최소화
-- 단 한 번의 DNS-01 챌린지로 서브도메인 개수 제한 없는 와일드카드 SSL 발급 및 자동 갱신
-- 향후 신규 서비스 추가 시 `compose.yaml`에서 `npm-network`만 연결하고 NPM 웹 콘솔에서 도메인을 매핑하는 극도의 운영 편의성
-
-다음 포스트에서는 이 게이트웨이 위에 올라가는 다양한 홈서버 컨테이너들을 웹 UI에서 한눈에 관리하고, Git 저장소(GitOps)와 연동하여 자동으로 배포하는 **Portainer CE 운영 전략**을 다루겠습니다.
+{% linkpreview "https://nginxproxymanager.com/guide/" %}
+{% linkpreview "https://github.com/favonia/cloudflare-ddns" %}

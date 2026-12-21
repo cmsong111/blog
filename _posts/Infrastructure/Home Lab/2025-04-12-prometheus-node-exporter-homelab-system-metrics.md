@@ -11,46 +11,41 @@ mermaid: true
 
 ---
 
-## 1. 홈서버 모니터링의 필요성과 풀(Pull) 기반 아키텍처
+## 1. 홈서버 모니터링 도구 비교와 Pull 기반 아키텍처
 
 개인 프로젝트와 토이 서비스를 24시간 가동하는 홈서버(Mac mini 또는 저전력 x86 서버)를 운영하다 보면 다양한 돌발 상황과 마주하게 됩니다. 특정 컨테이너의 메모리 누수로 호스트 스왑(Swap)이 급증하거나, 로그 파일 누적으로 디스크 용량이 고갈되어 전체 Docker 데몬이 멈추는 현상이 대표적입니다.
 
-안정적인 서비스 운영을 위해서는 장애가 발생한 이후 대응하는 것이 아니라, 시스템 지표의 추세를 지속해서 관측하고 이상 징후를 조기에 감지할 수 있는 모니터링 시스템이 필수적입니다.
+안정적인 서비스 운영을 위해서는 장애가 발생한 이후 대응하는 것이 아니라, 시스템 지표의 추세를 지속해서 관측하고 이상 징후를 조기에 감지할 수 있는 모니터링 시스템이 필수적입니다. 홈서버에서 자주 비교되는 대표 메트릭 수집 도구 세 가지는 다음과 같습니다.
 
-이를 위해 클라우드 네이티브 환경의 표준 메트릭 수집 엔진인 **Prometheus**와 하드웨어 및 OS 지표를 노출하는 **Node Exporter**를 조합한 풀(Pull) 기반 수집 아키텍처를 구성합니다.
+| 비교 항목 | Prometheus + Node Exporter | Netdata | cAdvisor |
+| :--- | :--- | :--- | :--- |
+| **주요 수집 대상** | 호스트 OS + 다양한 Exporter(DB, 앱 등) | 호스트 OS·프로세스·컨테이너 전반 | Docker 컨테이너별 CPU·메모리·네트워크 |
+| **수집 주기 및 해상도** | 보통 15초 단위 (설정 가능) | 초 단위(1s) 실시간 고해상도 | 초 단위 컨테이너 리소스 지표 |
+| **장기 보관 및 쿼리** | TSDB 장기 보관(30일+) 및 PromQL 분석 | 단기 실시간 조회 강점 (장기 보관은 설정 필요) | 자체 장기 저장소 없음 (Prometheus 연동 전제) |
+| **대시보드 구성** | Grafana 연동으로 커스텀 대시보드 구축 | 설치 즉시 완성형 웹 대시보드 제공 | 기본 웹 UI 제공 (주로 Exporter 역할) |
+| **적합한 용도** | 장기 추세 분석, 알림, DB·앱 지표 통합 | 즉시 실시간 병목 확인, 제로 설정 모니터링 | 컨테이너 단위 리소스 점유 추적 |
+
+이를 바탕으로 장기 시계열 추세 분석과 향후 데이터베이스·애플리케이션 Exporter 확장을 염두에 두고 **Prometheus**와 **Node Exporter** 조합을 선택했습니다.
 
 ```mermaid
-flowchart LR
-    subgraph Host["맥미니 홈서버 호스트 (Host OS)"]
-        CPU["CPU 코어 / 로드"]
-        MEM["메모리 / 스왑"]
-        DISK["디스크 I/O / 스토리지"]
-        NET["네트워크 인터페이스"]
-    end
+flowchart TD
+    Host["홈서버 호스트 OS (/proc, /sys, /)"]
+    NE["Node Exporter (:9100/metrics)"]
+    PROM["Prometheus (:9090 / 15s Scrape)"]
+    TSDB[("TSDB 스토리지 (30d / 20GB)")]
+    NPM["Nginx Proxy Manager (SSL / Basic Auth)"]
+    Browser["관리자 브라우저 (prometheus.namju.kim)"]
 
-    subgraph Monitoring["모니터링 네트워크 (monitoring-net)"]
-        NE["node-exporter (:9100/metrics)"]
-        PROM["prometheus (:9090)"]
-        TSDB[("TSDB 시계열 스토리지")]
-    end
-
-    subgraph Ingress["외부 접근 게이트웨이"]
-        NPM["Nginx Proxy Manager<br/>(SSL / Basic Auth)"]
-        DEV["엔지니어 브라우저<br/>(prometheus.namju.kim)"]
-    end
-
-    CPU -->|"커널 메트릭 읽기"| NE
-    MEM --> NE
-    DISK --> NE
-    NET --> NE
-
-    PROM -->|"15s 주기 Scrape"| NE
-    PROM -->|"시계열 저장"| TSDB
+    Host -->|"커널 메트릭 읽기 (:ro)"| NE
+    PROM -->|"15초 주기 Pull"| NE
+    PROM -->|"시계열 블록 저장"| TSDB
+    Browser -->|"HTTPS 및 인증"| NPM
     NPM -->|"리버스 프록시"| PROM
-    DEV -->|"HTTPS + 인증"| NPM
 ```
 
 Prometheus는 에이전트가 중앙 서버로 지표를 밀어 넣는 푸시(Push) 방식 대신, 중앙의 Prometheus 서버가 주기적으로 각 Exporter의 HTTP 엔드포인트(`/metrics`)를 호출하여 지표를 긁어오는 **풀(Pull) 방식**으로 동작합니다. 수집 주기를 중앙에서 통제할 수 있어 타깃 시스템에 과도한 부하를 주지 않으며, 타깃이 다운되었을 때 즉각 수집 실패(`UP == 0`)로 감지할 수 있는 장점이 있습니다.
+
+**언제 Prometheus 스택을 쓰지 말아야 하는가**: 컨테이너 2~3개만 가볍게 띄워 두고 서비스 생존 여부만 빠르게 확인하려는 목적이라면 Prometheus + Node Exporter + Grafana 구성은 과합니다. 그런 경우에는 설치가 5분이면 끝나고 디스크를 거의 차지하지 않는 [Uptime Kuma v2](/posts/uptime-kuma-v2-homelab-service-monitoring/)나, 별도 대시보드 구성 없이 즉시 실시간 CPU·디스크 병목을 보여 주는 Netdata가 더 실용적입니다. Prometheus는 장기 추세 보관, PromQL 분석, 여러 Exporter 통합이 필요할 때 비로소 가치가 커집니다.
 
 ---
 
@@ -73,7 +68,7 @@ Node Exporter를 Docker 컨테이너로 구동할 때 가장 흔히 범하는 �
 
 ---
 
-## 3. Prometheus 타깃 설정 및 홈서버 최적화 Retention 정책
+## 3. 홈서버 스토리지를 위한 Prometheus TSDB Retention 정책
 
 Prometheus는 수집한 메트릭을 메모리에 버퍼링한 뒤 2시간 단위의 불변 블록(Block)으로 디스크(TSDB)에 기록합니다. 대규모 엔터프라이즈 서버와 달리 스토리지 용량이 한정된 홈서버에서는 무제한으로 데이터를 쌓아둘 경우 디스크 풀(Full) 장애로 이어집니다.
 
@@ -89,7 +84,7 @@ Prometheus는 수집한 메트릭을 메모리에 버퍼링한 뒤 2시간 단�
 
 ---
 
-## 4. 완성형 `docker-compose.yml` 및 환경 설정
+## 4. 완성형 `docker-compose.yml` 및 스크랩 설정
 
 프로젝트를 체계적으로 관리하기 위해 홈 디렉터리 하위에 모니터링 전용 디렉터리를 구성합니다.
 
@@ -204,9 +199,9 @@ docker compose up -d
 
 ---
 
-## 5. NPM(Nginx Proxy Manager) 리버스 프록시 연동 및 보안 강화
+## 5. Nginx Proxy Manager 리버스 프록시 연동 및 보안 강화
 
-Prometheus 웹 콘솔(`:9090`)을 외부에서 접속하거나 모바일 브라우저로 열어보기 위해 Nginx Proxy Manager를 통해 도메인(`prometheus.namju.kim`)을 연결합니다.
+Prometheus 웹 콘솔(`:9090`)을 외부에서 접속하거나 모바일 브라우저로 열어보기 위해 [Cloudflare DDNS와 Nginx Proxy Manager 와일드카드 SSL 환경](/posts/cloudflare-ddns-nginx-proxy-manager-wildcard-ssl/)을 통해 도메인(`prometheus.namju.kim`)을 연결합니다.
 
 > **보안 주의:** Prometheus 자체는 기본적으로 사용자 로그인이나 인증 기능을 내장하고 있지 않습니다. 공인 IP나 도메인으로 포트를 그대로 외부에 노출하면 홈서버의 상세 메트릭(IP 대역, 실행 중인 프로세스, 스토리지 구조)이 전 세계에 무방비로 공개됩니다.
 {: .prompt-danger }
@@ -300,12 +295,16 @@ Prometheus **Graph** 탭에서 실행할 수 있는 핵심 시스템 PromQL 쿼�
 
 ---
 
-## 정리
+## 7. 운영 함정, 점검 체크리스트 및 참고 자료
 
-홈서버 환경에서 시스템 메트릭을 수집하기 위한 핵심 포인트를 정리하면 다음과 같습니다.
+호스트 메트릭 수집 파이프라인을 안정적으로 유지하고 이후 데이터베이스·대시보드 계층으로 확장하기 전에 아래 점검 항목을 확인합니다.
 
-1. **호스트 파일시스템 마운트**: 컨테이너 격리를 뚫고 호스트 자원을 수집하려면 `/proc`, `/sys`, `/` 경로를 읽기 전용(`:ro`)으로 마운트하고 커맨드 플래그를 정확히 매핑해야 합니다.
-2. **스토리지 용량 관리**: `--storage.tsdb.retention.time`과 `--storage.tsdb.retention.size`를 동시에 지정하여 디스크 풀 장애를 사전에 방지해야 합니다.
-3. **보안 게이트웨이 적용**: Prometheus는 기본 인증이 없으므로 NPM을 통해 SSL을 적용하고 Basic Auth(Access List)로 외부 접근을 엄격히 통제해야 합니다.
+- [ ] `/proc`, `/sys`, `/` 호스트 파일시스템을 모두 읽기 전용(`:ro`)으로 마운트하고 `--path.procfs`, `--path.sysfs`, `--path.rootfs` 플래그를 정확히 매핑했는가?
+- [ ] `--storage.tsdb.retention.time`과 `--storage.tsdb.retention.size`를 동시에 설정해 카디널리티 급증 시에도 홈서버 SSD가 가득 차지 않도록 막았는가?
+- [ ] Prometheus(`:9090`)에 NPM Basic Auth(또는 [Authelia SSO](/posts/authelia-nginx-proxy-manager-sso-forward-auth/))를 적용했거나, 외부 접근이 불필요하다면 `127.0.0.1:9090:9090`으로 로컬 바인딩했는가?
+- [ ] `Status > Targets`에서 `node-exporter`가 `UP` 상태인지 확인하고, 이후 [mysqld·Redis Exporter 데이터베이스 모니터링](/posts/mysqld-redis-exporter-database-monitoring/)과 [Grafana 대시보드 및 알림 구성](/posts/grafana-homelab-dashboard-alerting-setup/)으로 확장할 준비가 되었는가?
 
-다음 포스트에서는 시스템 지표에 이어 홈서버에서 구동 중인 핵심 백엔드 데이터베이스인 **MariaDB**와 **Redis**의 내부 동작 상태를 수집하기 위해 `mysqld_exporter`와 `redis_exporter`를 연동하는 방법을 살펴보겠습니다.
+### 7.1 참고 자료
+
+{% linkpreview "https://prometheus.io/docs/prometheus/latest/storage/" %}
+{% linkpreview "https://github.com/prometheus/node_exporter" %}

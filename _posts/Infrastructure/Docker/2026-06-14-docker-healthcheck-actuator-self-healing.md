@@ -233,13 +233,13 @@ Kubernetes 환경으로 넘어가면 Dockerfile의 `HEALTHCHECK` 자체를 생�
 
 ## 운영 함정과 점검 체크리스트
 
-- **Docker 소켓(`/var/run/docker.sock`) 마운트 보안**: `autoheal`은 컨테이너 재시작을 위해 호스트 Docker 소켓에 쓰기 권한으로 접근합니다. 소켓이 탈취되면 호스트 루트 권한과 동일한 영향이 생기므로, `autoheal` 이미지 버전을 고정(pinning)하고 외부 네트워크에 노출하지 않아야 합니다. 더 엄격한 격리가 필요하면 Docker Socket Proxy(예: `tecnativa/docker-socket-proxy`)를 앞단에 두어 `CONTAINERS`와 `POST` 재시작 경로만 허용합니다.
-- **Actuator 포트 외부 노출 차단**: `/actuator/health` 외의 `env`, `heapdump` 같은 관리 엔드포인트는 노출 목록에서 제외하고, 가능하면 `management.server.port`를 별도 내부 포트로 분리해 리버스 프록시 외부에서 접근할 수 없게 막습니다.
-- **헬스체크 로그 노이즈**: `HEALTHCHECK`가 10초마다 HTTP 요청을 보내므로 액세스 로그 필터에서 `/actuator/health/**` 경로를 제외하지 않으면 디스크가 헬스체크 로그로 채워집니다.
-- **재시작 반복(Crash Loop) 관측**: `autoheal`은 외부 API 재시작을 수행하므로 `RestartCount`만 모니터링하면 반복 복구 장애를 놓칠 수 있습니다. 컨테이너 `StartedAt` 변경이나 `docker events --filter event=health_status` 이벤트를 모니터링 알람에 연결해 두는 것이 안전합니다.
+- [ ] **Docker 소켓(`/var/run/docker.sock`) 마운트 보안**: `autoheal`은 컨테이너 재시작을 위해 호스트 Docker 소켓에 쓰기 권한으로 접근합니다. 소켓이 탈취되면 호스트 루트 권한과 동일한 영향이 생기므로, `autoheal` 이미지 버전을 고정(pinning)하고 외부 네트워크에 노출하지 않아야 합니다. 더 엄격한 격리가 필요하면 Docker Socket Proxy(예: `tecnativa/docker-socket-proxy`)를 앞단에 두어 `CONTAINERS`와 `POST` 재시작 경로만 허용합니다.
+- [ ] **Actuator 포트 외부 노출 차단**: `/actuator/health` 외의 `env`, `heapdump` 같은 관리 엔드포인트는 노출 목록에서 제외하고, 가능하면 `management.server.port`를 별도 내부 포트로 분리해 리버스 프록시 외부에서 접근할 수 없게 막습니다.
+- [ ] **헬스체크 로그 노이즈**: `HEALTHCHECK`가 10초마다 HTTP 요청을 보내므로 액세스 로그 필터에서 `/actuator/health/**` 경로를 제외하지 않으면 디스크가 헬스체크 로그로 채워집니다.
+- [ ] **재시작 반복(Crash Loop) 관측**: `autoheal`은 외부 API 재시작을 수행하므로 `RestartCount`만 모니터링하면 반복 복구 장애를 놓칠 수 있습니다. 컨테이너 `StartedAt` 변경이나 `docker events --filter event=health_status` 이벤트를 모니터링 알람에 연결해 두는 것이 안전합니다.
 
 ## 참고 자료
 
-- [Docker 공식 문서 — Dockerfile HEALTHCHECK 레퍼런스](https://docs.docker.com/reference/dockerfile/#healthcheck)
-- [Docker 공식 문서 — Compose `healthcheck` 스펙](https://docs.docker.com/reference/compose-file/services/#healthcheck)
-- [Spring Boot 공식 문서 — Actuator Kubernetes Probes (Liveness & Readiness)](https://docs.spring.io/spring-boot/reference/actuator/endpoints.html#actuator.endpoints.kubernetes-probes)
+{% linkpreview "https://docs.docker.com/reference/dockerfile/#healthcheck" %}
+{% linkpreview "https://docs.docker.com/reference/compose-file/services/#healthcheck" %}
+{% linkpreview "https://docs.spring.io/spring-boot/reference/actuator/endpoints.html#actuator.endpoints.kubernetes-probes" %}

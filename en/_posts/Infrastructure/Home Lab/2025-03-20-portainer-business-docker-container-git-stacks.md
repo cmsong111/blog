@@ -9,7 +9,7 @@ mermaid: true
 
 > Managing a growing homelab over SSH and manual `docker compose up -d` commands gets tedious fast. Using Portainer's **Take 3 Nodes Free** license, you can run **Portainer Business Edition (EE)** at zero cost and wire a private GitHub repository (`macmini-gitops-infra`) to webhook-driven GitOps stack deployments.
 
-## Why Portainer Business Edition over CE
+## 1. Why Portainer Business Edition over CE and when not to use it
 
 Most people default to Portainer Community Edition (CE) on a homelab because it's open source. What many miss is that Portainer offers its commercial **Business Edition (EE)** permanently free for up to three nodes under the **Take 3 Nodes Free** program for personal homelabs, students, and small setups.
 
@@ -26,49 +26,27 @@ A personal Mac mini or small homelab cluster rarely exceeds three nodes, so you 
 
 **When not to use Portainer**: If you already manage your entire server declaratively with Ansible, NixOS, or Kubernetes (k3s + ArgoCD), adding Portainer introduces a second control plane that can drift from your IaC state. It shines when you want Docker Compose simplicity with a visual UI and lightweight GitOps.
 
-## GitOps deployment architecture
+## 2. GitOps deployment architecture
 
 When I commit a change to `compose.yaml` and push to GitHub, a webhook hits Portainer through Nginx Proxy Manager, and Portainer pulls the latest commit and reconciles the stack over the host Docker socket:
 
 ```mermaid
 flowchart TD
-    subgraph LocalDev["Developer Workflow"]
-        Dev["Local Machine<br/>(MacBook / PC)"]
-        GitRepo["Private GitHub Repo<br/>(macmini-gitops-infra)"]
-    end
+    Dev["Local Machine (git push)"]
+    GitRepo["Private GitHub Repo (macmini-gitops-infra)"]
+    NPM["Nginx Proxy Manager (HTTPS / WebSocket)"]
+    Portainer["Portainer Business EE (9000 / portainer_data)"]
+    DockerSock["Docker Engine (/var/run/docker.sock)"]
+    Stacks["GitOps Stacks (Monitoring / Storage)"]
 
-    subgraph HomelabHost["Homelab Host (Mac mini / Linux)"]
-        DockerSock["Docker UNIX Socket<br/>(/var/run/docker.sock)"]
-
-        subgraph Management["Management Layer"]
-            Portainer["Portainer Business EE<br/>(HTTP: 9000 / HTTPS: 9443)"]
-            PortainerVol[("portainer_data Volume")]
-            Portainer --- PortainerVol
-        end
-
-        subgraph Ingress["Ingress Proxy"]
-            NPM["Nginx Proxy Manager<br/>(portainer.namju.kim)"]
-        end
-
-        subgraph Stacks["GitOps-Managed Stacks"]
-            Stack1["Monitoring (Prometheus, Grafana)"]
-            Stack2["Storage (MinIO, MariaDB, Redis)"]
-            Stack3["Automation (n8n, Uptime Kuma)"]
-        end
-    end
-
-    Browser["Admin Browser"] -->|"HTTPS UI"| NPM
-    NPM -->|"Proxy + WebSocket"| Portainer
-
-    Dev -->|"1. git push"| GitRepo
+    Dev -->|"1. Push compose.yaml"| GitRepo
     GitRepo -->|"2. Webhook POST"| NPM
-    Portainer -->|"3. Pull & reconcile"| DockerSock
-    DockerSock -->|"4. Rolling update"| Stack1
-    DockerSock --> Stack2
-    DockerSock --> Stack3
+    NPM -->|"3. Proxy pass"| Portainer
+    Portainer -->|"4. Pull and reconcile"| DockerSock
+    DockerSock -->|"5. Recreate containers"| Stacks
 ```
 
-## Step 1: Claim the 3 Nodes Free license
+## 3. Claiming the 3 Nodes Free license
 
 Grab your license key before spinning up the container—it takes about a minute:
 
@@ -76,7 +54,7 @@ Grab your license key before spinning up the container—it takes about a minute
 2. Submit your name and email address.
 3. Copy the 25-character license key (`XXXX-XXXX-XXXX-...`) from your inbox and store it in your password manager.
 
-## Step 2: Deploy Portainer Business with Docker Compose
+## 4. Deploying Portainer Business with Docker Compose
 
 Start directly with the `portainer/portainer-ee:latest` image rather than migrating from CE later.
 
@@ -130,7 +108,7 @@ docker compose up -d
 2. Create the `admin` account with a strong password.
 3. On the **Submit License** screen, paste your **3 Nodes Free** key to unlock all Business Edition features immediately.
 
-## Step 3: Put Portainer behind Nginx Proxy Manager
+## 5. Putting Portainer behind Nginx Proxy Manager
 
 If you already followed my [Cloudflare DDNS and Nginx Proxy Manager wildcard SSL setup](/en/posts/cloudflare-ddns-nginx-proxy-manager-wildcard-ssl/), exposing Portainer at `https://portainer.namju.kim` takes less than two minutes.
 
@@ -152,7 +130,7 @@ In the NPM admin UI (`http://<homelab-ip>:81`), click **Hosts** -> **Proxy Hosts
 > Portainer's container exec terminal (`docker exec`) and live log streaming run over WebSockets. If **Websockets Support** is off, opening a container shell drops the connection immediately.
 {: .prompt-warning }
 
-## Step 4: Connect a private GitHub repo and webhook
+## 6. Connecting a private GitHub repo and webhook
 
 With Portainer running behind HTTPS, you can move your stack definitions into a private Git repository so every infrastructure change is versioned and auditable.
 
@@ -194,7 +172,7 @@ Create a read-only token scoped strictly to your homelab repository:
 
 Now, whenever you edit `compose.yaml` locally and run `git push origin main`, GitHub fires a POST request to Portainer, which pulls the commit and redeploys the affected containers in roughly 5 seconds.
 
-## Hardening the Docker socket and checklist
+## 7. Hardening the Docker socket, checklist, and references
 
 Mounting `/var/run/docker.sock` gives Portainer root-equivalent control over the Docker host, so treat the UI like SSH root access.
 
@@ -204,12 +182,19 @@ Open **Activity Logs** in Portainer Business's sidebar to inspect every stack de
 
 ### Restrict UI access with NPM Access Lists
 
-You don't need the Portainer web UI open to the entire public internet. Use **Access Lists** in Nginx Proxy Manager to restrict `portainer.namju.kim` to your home LAN (`192.168.0.0/16`) and private VPN subnet (such as Tailscale's `100.64.0.0/10`). Note that if you lock down the whole domain with an IP allowlist, GitHub's webhook IPs will also be blocked—either allowlist GitHub's webhook CIDR ranges for `/api/stacks/webhooks/` in NPM's Custom Nginx Configuration or fall back to polling if you prefer zero public ingress.
+You don't need the Portainer web UI open to the entire public internet. Use **Access Lists** in Nginx Proxy Manager to restrict `portainer.namju.kim` to your home LAN (`192.168.0.0/16`) and private VPN subnet (such as Tailscale's `100.64.0.0/10`).
+
+> If you lock down the entire domain with a private IP allowlist, GitHub's webhook POST requests will be blocked as well. Either allowlist GitHub's webhook CIDR ranges for `/api/stacks/webhooks/` in NPM's Custom Nginx Configuration, or switch the stack auto-update mechanism to polling if you prefer zero public ingress.
+{: .prompt-warning }
 
 ### Pre-flight checklist
 
 - [ ] Portainer runs `portainer/portainer-ee:latest` with the **3 Nodes Free** license active and `no-new-privileges:true` set.
-- [ ] Ports `9000` and `9443` bind to `127.0.0.1` only; external traffic goes through NPM with WebSockets enabled.
+- [ ] Ports `9000` and `9443` bind to `127.0.0.1` only; external traffic goes through NPM with **Websockets Support** enabled.
 - [ ] GitHub fine-grained PAT is restricted to one repo with `Contents: Read-only`.
-- [ ] A test `git push` triggers a `200 OK` delivery in GitHub Webhooks and updates the stack in Portainer.
-- [ ] Admin UI access is restricted via NPM Access Lists or VPN, while webhook delivery paths are verified.
+- [ ] A test `git push` triggers a `200 OK` delivery in GitHub Webhooks, and stacks using floating tags are clearly separated from [Watchtower auto-updates](/en/posts/watchtower-automated-docker-container-updates/) to avoid GitOps drift.
+
+### References
+
+{% linkpreview "https://www.portainer.io/take-3" %}
+{% linkpreview "https://docs.portainer.io/user/docker/stacks/add" %}

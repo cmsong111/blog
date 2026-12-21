@@ -31,13 +31,28 @@ docker run --rm eclipse-temurin:21-jre-alpine id
 uid=0(root) gid=0(root) groups=0(root),1(bin),2(daemon),3(sys),4(adm),6(disk),10(wheel),11(floppy),20(dialout),26(tape),27(video)
 ```
 
-컨테이너 격리는 방어 계층 중 하나일 뿐이므로, **이미지 빌드 단계(Non-root `USER`)**, **실행 단계(`--read-only`, `--cap-drop=ALL`)**, **배포 전 게이트(Trivy CVE 스캔)** 세 계층을 함께 적용해야 합니다.
+컨테이너 격리는 방어 계층 중 하나일 뿐이므로, **이미지 빌드 단계(Non-root `USER`)**, **배포 전 CI 게이트(Trivy CVE 스캔)**, **런타임 최소 권한(`--read-only`, `--cap-drop=ALL`)** 세 계층을 함께 적용해야 합니다.
 
 ```mermaid
-flowchart LR
-    B["1. 이미지 빌드<br/>USER appuser · COPY --chown"] --> S["2. CI 보안 게이트<br/>Trivy CVE 스캔 (exit-code 1)"]
-    S --> R["3. 런타임 최소 권한<br/>--read-only · --cap-drop=ALL"]
+flowchart TD
+    A["1. 이미지 빌드 단계<br/>USER 10001:10001 · COPY --chown"] --> B["2. CI 보안 게이트<br/>Trivy CVE 스캔 (--exit-code 1)"]
+    B -->|"취약점 기준 통과"| C["3. 런타임 최소 권한 실행<br/>--read-only · --cap-drop=ALL"]
+    B -->|"패치 가능한 CRITICAL 발견"| D["빌드 차단 및 베이스 이미지 갱신"]
 ```
+
+## 격리 수준 비교: root vs Non-root vs Distroless·Rootless
+
+모든 서비스에 동일한 보안 강도를 일괄 적용하기보다, 공격 표면 감소 효과와 운영·디버깅 비용을 비교해 단계적으로 선택하는 편이 현실적입니다.
+
+| 구분 | 기본 `root` 컨테이너 | 일반 베이스 + Non-root (`USER 10001`) | Distroless / Rootless Docker |
+| :--- | :--- | :--- | :--- |
+| **컨테이너 프로세스 UID** | `0` (`root`) | 고정 비루트 UID (예: `10001`) | 비루트 UID + 셸·패키지 관리자 제거(Distroless) 또는 데몬 비루트(Rootless) |
+| **호스트 탈출 시 피해 반경** | 호스트 root 권한 직결 | 호스트 일반 사용자 권한으로 제한 | 최소 (셸 부재로 내부 정찰·도구 실행까지 차단) |
+| **디버깅 편의성** | `docker exec sh` 가능 | `docker exec sh` 가능 | 낮음 (`kubectl debug` 임시 컨테이너 필요) |
+| **도입 난이도** | 기본값 | **낮음** (Dockerfile 몇 줄 수정) | 중간 (호스트 설정·네트워크·포트 제약 검토 필요) |
+| **권장 적용 대상** | 로컬 일회성 테스트 외 비권장 | 대부분의 Spring Boot·백엔드 프로덕션 서비스 | 대외 노출 금융·인증 서비스, 고보안 멀티테넌트 환경 |
+
+**언제 Distroless나 `--read-only`를 무리하게 강제하지 말아야 하는가**도 미리 고려해야 합니다. 첫째, 셸과 기본 유틸리티가 전혀 없는 Distroless 이미지는 장애 시 `docker exec`로 즉시 들어가 상태 파일이나 DNS 응답을 확인하기 어렵습니다. 운영 환경에 `kubectl debug` 같은 임시 디버그 워크플로나 외부 APM·메트릭 수집 체계가 아직 없다면, Alpine/Debian slim + 고정 Non-root `USER` + `--cap-drop=ALL` 조합으로 먼저 안정화하는 편이 안전합니다. 둘째, `--read-only`를 켤 때 JVM 임시 디렉터리(`/tmp`), 로그 디렉터리, 업로드 캐시 경로를 `--tmpfs`나 별도 볼륨으로 분리하지 않으면 애플리케이션 기동 직후 `Read-only file system` 예외로 장애가 나므로 반드시 쓰기 경로 목록을 먼저 파악해야 합니다.
 
 ## Non-root 전환과 COPY --chown 레이어 크기 실측
 
@@ -122,8 +137,9 @@ CapEff: 0000000000000000
 
 `/app` 경로 쓰기는 커널이 `Read-only file system`으로 차단했고, `/tmp`만 `appuser` 소유로 임시 쓰기가 허용되었으며, 유효 Capability(`CapEff`)가 `0000000000000000`으로 완전히 비워진 것을 확인했습니다.
 
-> Non-root 컨테이너는 1024 미만 특권 포트(80, 443)를 기본으로 바인딩할 수 없습니다. 애플리케이션은 8080 같은 비특권 포트에서 리스닝하고, 외부 80/443 포트는 호스트의 `-p 80:8080` 매핑이나 앞단 리버스 프록시(Nginx, Envoy)에서 처리합니다.
-{: .prompt-info }
+> **주의: Non-root 컨테이너의 1024 미만 특권 포트 제한과 `tmpfs` 쓰기 경로**
+> Non-root 프로세스는 `--cap-drop=ALL` 상태에서 1024 미만 특권 포트(80, 443)를 바인딩할 수 없습니다. 애플리케이션은 `8080` 같은 비특권 포트에서 리스닝하고, 외부 80/443 포트는 호스트의 `-p 80:8080` 매핑이나 앞단 리버스 프록시(Nginx, Envoy)에서 처리해야 합니다. 또한 `--read-only`를 적용할 때 `/tmp`에 `noexec`를 걸면 네이티브 라이브러리(`.so`)를 `/tmp`에 풀어 실행하는 일부 JNI 라이브러리(예: Netty native transport, RocksDB)가 실패할 수 있으므로 사전 기동 테스트가 필수입니다.
+{: .prompt-warning }
 
 ## Trivy로 이미지 CVE 스캔 및 CI 게이트 실측
 
@@ -179,13 +195,15 @@ GitHub Actions 파이프라인에는 `aquasecurity/trivy-action`으로 동일 �
 
 ## 운영 적용 체크리스트
 
-- **고정 숫자 UID/GID 사용**: `USER 10001:10001`처럼 숫자로 선언해 Docker와 Kubernetes `SecurityContext`([Kubernetes NetworkPolicy와 RBAC·SecurityContext 최소 권한 격리](/posts/kubernetes-networkpolicy-rbac-securitycontext-isolation/)) 양쪽에서 비루트 검증을 통과시킵니다.
-- **`RUN chown -R` 대신 `COPY --chown`**: OverlayFS 중복 레이어 생성으로 인한 이미지 용량 증가를 막습니다.
-- **`read_only: true` + `tmpfs` + `cap_drop: [ALL]`**: Compose나 Kubernetes 배포 매니페스트에서 루트 파일시스템 쓰기와 불필요한 커널 권한을 기본 차단합니다.
-- **Trivy 게이트는 `--ignore-unfixed`와 함께 단계적 적용**: 업스트림 패치가 아직 없는 취약점 때문에 긴급 핫픽스 배포가 막히지 않도록 정책을 분리합니다.
+Docker 레벨의 비루트 격리와 런타임 최소 권한은 Kubernetes 환경의 `SecurityContext` 설정([Kubernetes NetworkPolicy와 RBAC·SecurityContext 최소 권한 격리](/posts/kubernetes-networkpolicy-rbac-securitycontext-isolation/))으로 그대로 이어집니다.
 
-## 참고 자료
+프로덕션 이미지와 CI 파이프라인을 배포하기 전 아래 네 가지를 점검합니다.
 
-- [Docker 공식 문서 — Dockerfile `USER` 및 `COPY --chown` 레퍼런스](https://docs.docker.com/reference/dockerfile/#copy---chown---chmod)
-- [Docker 공식 문서 — Security best practices](https://docs.docker.com/build/building/best-practices/#user)
-- [Aqua Security Trivy 공식 문서 — Container Image Scanning](https://trivy.dev/latest/docs/target/container_image/)
+- [ ] Dockerfile에서 고정 숫자 UID/GID(`USER 10001:10001`)로 Non-root 사용자를 선언해 Docker와 Kubernetes `runAsNonRoot: true` 검증을 모두 통과하는가?
+- [ ] `COPY` 후 별도 `RUN chown -R` 대신 `COPY --chown=10001:10001`을 사용해 OverlayFS 레이어 중복과 이미지 비대화를 막았는가?
+- [ ] Compose나 Kubernetes 매니페스트에 `read_only: true`, 필요한 `/tmp` `tmpfs` 마운트, `cap_drop: [ALL]`을 적용하고 실제 기동·요청 테스트를 통과했는가?
+- [ ] CI 파이프라인에 Trivy 스캔(`--ignore-unfixed --exit-code 1`)을 단계적으로 연결해 업스트림 패치가 없는 CVE 때문에 긴급 핫픽스가 막히지 않도록 정책을 분리했는가?
+
+{% linkpreview "https://docs.docker.com/reference/dockerfile/#copy---chown---chmod" %}
+{% linkpreview "https://docs.docker.com/build/building/best-practices/#user" %}
+{% linkpreview "https://trivy.dev/latest/docs/target/container_image/" %}

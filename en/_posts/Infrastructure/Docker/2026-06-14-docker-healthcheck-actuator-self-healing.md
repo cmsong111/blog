@@ -227,13 +227,13 @@ When migrating to Kubernetes, drop Dockerfile `HEALTHCHECK` instructions and def
 
 ## Production pitfalls and checklist
 
-- **Protect `/var/run/docker.sock`**: Mounting the Docker socket gives a container effective root control over the host. Pin `willfarrell/autoheal` to a specific digest or tag, never expose it on public networks, and consider placing a socket proxy (such as `tecnativa/docker-socket-proxy`) in front of it to restrict API access to container restarts.
-- **Isolate Actuator endpoints**: Expose only `health` externally, keep sensitive endpoints (`env`, `heapdump`) disabled, or bind Actuator to a dedicated internal port via `management.server.port`.
-- **Filter healthcheck access logs**: Polling every 10 seconds generates 8,640 requests per day per container. Exclude `/actuator/health/**` from verbose HTTP access logs so they do not bloat disk usage.
-- **Monitor `health_status` events, not only `RestartCount`**: Because `autoheal` issues explicit Docker API restarts, `RestartCount` stays `0` even during repeated recovery cycles. Alert on `docker events --filter event=health_status` or container uptime drops.
+- [ ] **Protect `/var/run/docker.sock`**: Mounting the Docker socket gives a container effective root control over the host. Pin `willfarrell/autoheal` to a specific digest or tag, never expose it on public networks, and consider placing a socket proxy (such as `tecnativa/docker-socket-proxy`) in front of it to restrict API access to container restarts.
+- [ ] **Isolate Actuator endpoints**: Expose only `health` externally, keep sensitive endpoints (`env`, `heapdump`) disabled, or bind Actuator to a dedicated internal port via `management.server.port`.
+- [ ] **Filter healthcheck access logs**: Polling every 10 seconds generates 8,640 requests per day per container. Exclude `/actuator/health/**` from verbose HTTP access logs so they do not bloat disk usage.
+- [ ] **Monitor `health_status` events, not only `RestartCount`**: Because `autoheal` issues explicit Docker API restarts, `RestartCount` stays `0` even during repeated recovery cycles. Alert on `docker events --filter event=health_status` or container uptime drops.
 
 ## References
 
-- [Docker Docs — Dockerfile HEALTHCHECK reference](https://docs.docker.com/reference/dockerfile/#healthcheck)
-- [Docker Docs — Compose `healthcheck` specification](https://docs.docker.com/reference/compose-file/services/#healthcheck)
-- [Spring Boot Reference — Actuator Kubernetes Probes (Liveness and Readiness)](https://docs.spring.io/spring-boot/reference/actuator/endpoints.html#actuator.endpoints.kubernetes-probes)
+{% linkpreview "https://docs.docker.com/reference/dockerfile/#healthcheck" %}
+{% linkpreview "https://docs.docker.com/reference/compose-file/services/#healthcheck" %}
+{% linkpreview "https://docs.spring.io/spring-boot/reference/actuator/endpoints.html#actuator.endpoints.kubernetes-probes" %}

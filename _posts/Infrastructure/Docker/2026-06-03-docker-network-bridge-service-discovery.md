@@ -41,8 +41,8 @@ flowchart TD
     end
     A1 -->|"1. DNS 질의 (web-api)"| DNS
     DNS -->|"2. 172.26.0.2 응답"| A1
-    A1 <-->|"3. veth pair L2 통신"| BR
-    BR <-->|"veth pair"| B1
+    A1 -->|"3. veth pair L2 전달"| BR
+    BR -->|"4. veth pair 수신"| B1
 ```
 
 같은 브리지에 묶인 두 컨테이너가 통신할 때는 호스트의 외부 NIC를 거치지 않고 커널 메모리 안의 브리지 스위치에서 바로 프레임이 전달됩니다. 서로 다른 브리지에 속한 컨테이너는 브리지 계층에서 격리되므로, 같은 호스트에 있더라도 의도치 않은 크로스 프로젝트 접근을 차단할 수 있습니다.
@@ -147,14 +147,22 @@ Docker Compose는 별도 설정이 없어도 프로젝트마다 기본 사용자
 - **서로 다른 Compose 프로젝트 간 DNS 실패**: 프로젝트 A와 프로젝트 B는 각각 별도의 기본 브리지를 가지므로 서비스명이 해석되지 않습니다. 멀티 스택 간 연결과 DB 격리는 [Docker Compose internal 네트워크 격리와 멀티 스택 external 연결](/posts/docker-compose-internal-external-network-isolation/)에서 다룬 `external: true` / `internal: true` 패턴을 사용합니다.
 - **JVM DNS 캐시 TTL**: 과거 Java 버전이나 보안 매니저 환경에서는 DNS 결과를 오래 캐싱해 컨테이너가 재생성되어 IP가 바뀐 뒤에도 옛 IP로 접속을 시도할 수 있습니다. 최신 OpenJDK 기본값은 `networkaddress.cache.ttl=30`초이지만, 컨테이너 IP가 자주 바뀌는 환경에서는 애플리케이션 기동 옵션으로 TTL을 짧게(`-Dsun.net.inetaddr.ttl=5` 또는 `java.security` 설정) 점검해 두는 편이 안전합니다.
 
+> 주의: Docker 사용자 정의 브리지는 기본적으로 `172.17.0.0/16`~`172.31.0.0/16` 대역에서 서브넷을 자동 할당합니다. 사내 VPN이나 AWS VPC CIDR과 대역이 겹치면 컨테이너에서 사내망 서버로 나가는 라우팅이 브리지로 빨려 들어가 통신이 끊기므로, `daemon.json`의 `default-address-pools`나 `--subnet`으로 겹치지 않는 대역을 명시해야 합니다.
+{: .prompt-warning }
+
+사용자 정의 브리지는 단일 호스트에서 가장 기본이 되는 선택이지만, 모든 상황에 맞는 것은 아닙니다. 서로 다른 물리 호스트의 컨테이너끼리 통신해야 한다면 브리지 대신 Swarm `overlay` 네트워크나 Kubernetes CNI가 필요합니다. 또한 초당 패킷 수가 극단적으로 높아 커널 NAT(iptables/nftables) 오버헤드를 없애야 하거나 호스트 인터페이스를 직접 모니터링하는 에이전트라면 `host` 네트워크를 검토해야 합니다.
+
 ## 운영 점검 체크리스트
 
-- **기본 브리지(`docker0`) 운영 사용 금지**: 단일 호스트라도 `docker run` 시 항상 사용자 정의 브리지를 명시하거나 Compose로 관리합니다.
-- **`--link` 옵션 제거**: 레거시 `--link`는 정적 `/etc/hosts` 주입 방식이라 대상 컨테이너가 재시작되면 IP가 어긋납니다.
-- **내부 통신에는 포트 게시(`-p`) 생략**: 같은 사용자 정의 브리지 안의 컨테이너끼리는 호스트에 `-p`로 포트를 열지 않아도 컨테이너 내부 포트로 직접 통신할 수 있습니다. 호스트 바인딩과 포트 노출 경계는 [Docker EXPOSE와 -p 포트 매핑 차이 및 호스트 네트워크 설정](/posts/docker-port-mapping-expose-host-network/)에서 이어서 정리합니다.
+운영 환경에 브리지 네트워크를 적용하기 전 아래 네 가지를 점검합니다.
+
+- [ ] 단일 호스트라도 `docker run` 시 기본 브리지(`docker0`)를 쓰지 않고 명시적인 사용자 정의 브리지나 Compose 기본 네트워크에 연결했는가?
+- [ ] 컨테이너 재생성 시 `/etc/hosts` IP가 어긋나는 레거시 `--link` 옵션을 모두 제거했는가?
+- [ ] 같은 사용자 정의 브리지 내부 통신만 필요한 DB·캐시 컨테이너에서 불필요한 호스트 포트 게시(`-p`)를 생략했는가? (호스트 바인딩과 포트 노출 경계는 [Docker EXPOSE와 -p 포트 매핑 차이 및 호스트 네트워크 설정](/posts/docker-port-mapping-expose-host-network/)에서 이어서 정리합니다.)
+- [ ] 사내 VPN·VPC CIDR과 충돌하지 않도록 `default-address-pools` 또는 커스텀 `--subnet`을 점검하고, 컨테이너 교체에 대비해 JVM·프록시의 DNS 캐시 TTL을 확인했는가?
 
 ## 참고 자료
 
-- [Docker 공식 문서 — Bridge network driver](https://docs.docker.com/engine/network/drivers/bridge/)
-- [Docker 공식 문서 — Embedded DNS server (`127.0.0.11`)](https://docs.docker.com/engine/network/#dns-services)
-- [Docker 공식 문서 — Networking in Compose](https://docs.docker.com/compose/how-tos/networking/)
+{% linkpreview "https://docs.docker.com/engine/network/drivers/bridge/" %}
+{% linkpreview "https://docs.docker.com/engine/network/#dns-services" %}
+{% linkpreview "https://docs.docker.com/compose/how-tos/networking/" %}

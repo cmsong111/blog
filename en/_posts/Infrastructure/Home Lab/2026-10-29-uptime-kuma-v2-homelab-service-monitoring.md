@@ -16,27 +16,31 @@ mermaid: true
 
 ## Why Uptime Kuma v2 fits as a homelab control plane
 
-In a multi-stack homelab, services depend tightly on each other:
+In a multi-stack homelab, core infrastructure containers sit directly beneath everything else:
 
 - If PostgreSQL or Redis goes down, Authelia, Gitea, and Outline all break together.
 - If LLDAP stalls, every SSO login across the domain fails.
 - If Nginx Proxy Manager fails to renew a TLS certificate, external access drops across every subdomain.
 
-You want a lightweight monitor that catches both container exits and internal port failures within seconds. **Uptime Kuma v2 (`louislam/uptime-kuma:2`)** improves on v1 (which I covered in my earlier [Uptime Kuma v1 guide](/en/posts/uptime-kuma-service-monitoring-status-page/)) with a faster backend engine, cleaner notification pipelines, and better tag and status-page management—all in roughly 100 MB of RAM.
+You want a lightweight monitor that catches both container exits and internal port failures quickly. **Uptime Kuma v2 (`louislam/uptime-kuma:2`)** builds on v1 (which I covered in my earlier [Uptime Kuma v1 guide](/en/posts/uptime-kuma-service-monitoring-status-page/)) with a faster backend engine, cleaner notification pipelines, and improved tag and status-page management—while staying light enough to run continuously on a small server.
 
 | Tool | Primary strength | Resource cost | Best fit |
 | :--- | :--- | :--- | :--- |
-| **Uptime Kuma v2** | HTTP/TCP/Docker container probes + instant alerts + status pages | ~100 MB RAM | Fast up/down health checks and push notifications for homelabs |
-| **Prometheus + Grafana** | Time-series metrics, CPU/RAM graphs, PromQL alerting | ~400–800 MB RAM | Deep resource trends, latency histograms, and long-term observability |
-| **Docker `HEALTHCHECK` only** | Local container restart triggers | 0 MB extra | Self-healing single containers without external alerting |
+| **Uptime Kuma v2** | HTTP/TCP/Docker container probes + instant alerts + status pages | Lightweight (single container) | Fast up/down health checks and push notifications for homelabs |
+| **Prometheus + Grafana** | Time-series metrics, CPU/RAM graphs, PromQL alerting | Moderate (exporters + TSDB + UI) | Deep resource trends, latency histograms, and long-term observability |
+| **Docker `HEALTHCHECK` only** | Local container restart triggers | Zero extra containers | Self-healing single containers without external alerting |
 
-**When Uptime Kuma isn't enough**: Uptime Kuma tells you *that* a service is down or slow to respond, not *why* its heap or connection pool filled up. Pair it with [Prometheus and Grafana](/en/posts/grafana-homelab-dashboard-alerting-setup/) if you also need historical resource metrics.
+**When Uptime Kuma isn't enough**: Uptime Kuma tells you *that* a service is down or slow to respond, not *why* its heap or database connection pool filled up. Pair it with [Prometheus and Grafana](/en/posts/grafana-homelab-dashboard-alerting-setup/) if you also need historical resource metrics and bottleneck analysis.
+
+### v1 to v2 migration notes
+
+If you are upgrading from Uptime Kuma v1 (`louislam/uptime-kuma:1`), **back up the entire `uptime_kuma_data` (`/app/data`) volume before switching the image tag to `:2`**. On first boot, v2 runs an automatic SQLite schema migration that cannot be rolled back cleanly to v1. Uptime Kuma v2 also introduces an external MariaDB backend option for large installations, though for a homelab with a few dozen monitors, sticking with the built-in SQLite store keeps your monitoring stack independent from the database it monitors.
 
 ---
 
 ## Multi-network topology and socket isolation
 
-Because Uptime Kuma needs to probe internal database ports, CI services, and web endpoints without exposing those internal ports to the host or internet, I attach it to three isolated Docker networks:
+Because Uptime Kuma needs to probe internal database ports, CI services, and web endpoints without publishing those internal ports to the host or internet, I attach it to three isolated Docker networks:
 
 - **`proxy_network`**: Serves the dashboard at `health.namju.kim` through Nginx Proxy Manager and lets Uptime Kuma reach web apps on the proxy tier.
 - **`database_network`**: Runs direct TCP checks against `postgres:5432` and `redis:6379` over internal Docker DNS.
@@ -44,38 +48,21 @@ Because Uptime Kuma needs to probe internal database ports, CI services, and web
 
 ```mermaid
 flowchart TD
-    subgraph Ingress["External ingress"]
-        Admin["Admin browser"] -->|"health.namju.kim"| NPM["Nginx Proxy Manager"]
-        NPM -->|"Forward Auth (group:admin)"| Auth["Authelia"]
-    end
-
-    subgraph Monitoring["Monitoring stack (Docker Compose)"]
-        NPM -->|"Authorized proxy"| UK["Uptime Kuma v2<br/>(port 3001)"]
-        VolKuma[("uptime_kuma_data<br/>/app/data")]
-        UK --- VolKuma
-    end
-
-    subgraph HostDocker["Host Docker daemon"]
-        Sock["/var/run/docker.sock<br/>(:ro mount)"]
-    end
-
-    subgraph Targets["Monitored Docker networks"]
-        NetDB["database_network<br/>(PostgreSQL, Redis)"]
-        NetMon["monitoring_network<br/>(Gitea, Runner)"]
-        NetProxy["proxy_network<br/>(NPM, Authelia, Outline)"]
-    end
-
-    UK -->|"Inspect container states"| Sock
-    UK --> NetDB
-    UK --> NetMon
-    UK --> NetProxy
+    Admin["Admin Browser"] -->|"health.namju.kim"| NPM["Nginx Proxy Manager"]
+    NPM -->|"Forward Auth (group:admin)"| Auth["Authelia SSO"]
+    NPM -->|"proxy_network (3001)"| UK["Uptime Kuma v2"]
+    UK -->|"Inspect container states"| Sock["/var/run/docker.sock (:ro)"]
+    UK -->|"TCP 5432 / 6379"| NetDB["database_network (PG, Redis)"]
+    UK -->|"Internal service checks"| NetMon["monitoring_network (Gitea, Runner)"]
 ```
+
+To inspect container lifecycle states (`running`, `restarting`, `exited`) directly, the container mounts `/var/run/docker.sock` with `:ro`. Keep in mind that on Linux, `:ro` on a Unix domain socket does not block Docker API write requests—I cover that exact security boundary and the socket-proxy alternative in the caveats section below.
 
 ---
 
 ## Uptime Kuma v2 Docker Compose configuration
 
-Here is `monitoring/docker-compose.yaml`. It mounts the host Docker socket with `:ro` so Uptime Kuma can query container status directly, and joins all three external networks.
+Here is `monitoring/docker-compose.yaml`. Omitting a `ports:` block ensures port `3001` is only reachable through Nginx Proxy Manager over `proxy_network`, never directly on the host interface.
 
 ```yaml
 # monitoring/docker-compose.yaml
@@ -109,6 +96,8 @@ networks:
     external: true
 ```
 
+All monitor definitions, notification channels, and SQLite heartbeat history live inside `uptime_kuma_data`, so container upgrades and recreations preserve your setup automatically.
+
 ---
 
 ## Gating the dashboard with Authelia Forward Auth
@@ -128,20 +117,20 @@ access_control:
       policy: one_factor
 ```
 
-Then, in Nginx Proxy Manager, create the `health.namju.kim` proxy host pointing to `uptime-kuma:3001` (with **Websockets Support** enabled—Uptime Kuma's UI relies on Socket.IO) and paste the two Authelia snippets into the **Advanced** tab:
+Then, in Nginx Proxy Manager, create the `health.namju.kim` proxy host pointing to `uptime-kuma:3001` with **Websockets Support** enabled (Uptime Kuma's UI relies on Socket.IO for live updates), and paste the two Authelia snippets into the **Advanced** tab:
 
 ```nginx
 include /snippets/authelia-location.conf;
 include /snippets/authelia-authrequest.conf;
 ```
 
-Unauthenticated users hitting `health.namju.kim` now get redirected straight to Authelia before a single byte reaches Uptime Kuma.
+Unauthenticated visitors hitting `health.namju.kim` now get redirected straight to Authelia before a single byte reaches Uptime Kuma.
 
 ---
 
 ## Core monitors and instant alerts
 
-Once signed in, configure a layered set of monitors so you catch both dead containers and broken HTTP/TCP layers:
+Checking only whether a container is running misses cases where a process stays alive while returning HTTP `502` or serving an expired TLS certificate. Combining container probes, HTTPS endpoint checks, and internal TCP handshakes closes those blind spots:
 
 | Monitor type | Target | Check method | What it catches |
 | :--- | :--- | :--- | :--- |
@@ -154,13 +143,13 @@ Once signed in, configure a layered set of monitors so you catch both dead conta
 
 ### Wiring up Telegram or Discord alerts
 
-Under **Settings → Notifications**, add a Telegram bot token + chat ID (or a Discord webhook URL) and enable **Default enabled on all new monitors**. That way every new probe automatically sends push alerts within 1–2 seconds of a failure without having to remember to attach a notification channel each time.
+Under **Settings → Notifications**, add a Telegram bot token and chat ID (or a Discord webhook URL) and enable **Default enabled on all new monitors**. That way every new probe automatically sends push alerts on failure without having to remember to attach a notification channel each time.
 
 ---
 
 ## Starting the stack and verifying network bindings
 
-Create `monitoring_network` if it doesn't exist yet, start Uptime Kuma, and verify all three network attachments:
+Create `monitoring_network` if it doesn't exist yet, start Uptime Kuma v2, and confirm all three network attachments:
 
 ```bash
 # 1. Create the shared monitoring network (if missing)
@@ -174,21 +163,25 @@ docker inspect uptime-kuma --format='{% raw %}{{range $net, $conf := .NetworkSet
 # Output: proxy_network monitoring_network database_network
 ```
 
-Open `https://health.namju.kim`, sign in through Authelia, and confirm that every Docker container and HTTP/TCP monitor reports **UP**.
+Open `https://health.namju.kim`, sign in through Authelia, and confirm that every Docker container, HTTP, and TCP monitor reports **UP**. Beyond clicking the **Test** button in notification settings, briefly stopping and restarting a non-critical test container confirms that both down and recovery alerts actually reach your phone.
 
 ---
 
 ## Production caveats and checklist
 
-> **Important caveat about `/var/run/docker.sock:ro`**: On Linux, mounting a Unix domain socket read-only (`:ro`) only prevents unlinking or modifying the socket file itself—it does **not** stop a process from sending write HTTP requests (`POST`/`DELETE`) to the Docker daemon over that socket. It is fine as a baseline in a single-admin homelab behind Authelia, but if you want true read-only API enforcement, put a proxy like `tecnativa/docker-socket-proxy` in front of the socket and expose only `CONTAINERS=1`.
+Before leaving the monitoring stack unattended, keep two operational boundaries in mind.
+
+> **Reality of `/var/run/docker.sock:ro` and v1-to-v2 backups**: On Linux, mounting a Unix domain socket read-only (`:ro`) only prevents unlinking or modifying the socket file itself—it does **not** stop a process from sending write HTTP requests (`POST`/`DELETE`) to the Docker daemon over that socket. It is practical as a baseline in a single-admin homelab behind Authelia, but if you want true read-only API enforcement, place `tecnativa/docker-socket-proxy` in front of the socket and expose only `CONTAINERS=1`. Also remember to back up `uptime_kuma_data` before upgrading from v1 to v2 since the schema migration is one-way.
 {: .prompt-warning }
 
-> **Socket.IO and public status pages**: If you expose a public status page on a separate URL later, remember that Authelia Forward Auth on the entire `health.namju.kim` domain will block anonymous visitors. Either add an Authelia `bypass` rule for `/status/*` and `/assets/*`, or keep status pages internal.
+> **Socket.IO and public status pages**: If you expose a public status page later, remember that Authelia Forward Auth on `health.namju.kim` blocks anonymous visitors. Either add an Authelia `bypass` rule for `/status/*` and `/assets/*`, or serve public status pages on a separate host.
 {: .prompt-info }
 
-Before finishing your monitoring setup, check:
+Before wrapping up your monitoring setup, check these four items:
 
-- **Websockets Support** is enabled in Nginx Proxy Manager for `health.namju.kim` so live status updates don't disconnect.
-- `uptime_kuma_data` is backed up alongside your other persistent volumes (it holds your SQLite database and monitor history).
-- Notification delivery is tested with the **Test** button in Uptime Kuma—and ideally verified by briefly stopping a non-critical test container.
-- All three external networks (`proxy_network`, `monitoring_network`, `database_network`) appear in `docker inspect uptime-kuma`.
+- [ ] **Websockets Support** is enabled in Nginx Proxy Manager for `health.namju.kim` so live Socket.IO updates don't disconnect
+- [ ] `uptime_kuma_data` (SQLite DB and monitor history) is backed up regularly, including a pre-upgrade snapshot before moving from v1 to v2
+- [ ] Alert delivery is verified with both the **Test** button and a brief stop/start of a non-critical test container
+- [ ] All three external networks (`proxy_network`, `monitoring_network`, `database_network`) appear in `docker inspect uptime-kuma`
+
+{% linkpreview "https://github.com/louislam/uptime-kuma" %}

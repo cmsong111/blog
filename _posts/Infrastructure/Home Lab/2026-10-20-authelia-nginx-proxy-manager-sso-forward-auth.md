@@ -9,55 +9,67 @@ mermaid: true
 
 > 관리자 대시보드나 내부 웹 서비스가 외부에 무방비로 노출되는 위험을 방어하기 위해, Nginx Proxy Manager와 Authelia를 결합하여 웹 요청 직전 관문을 가로막는 Forward Auth 및 OIDC 기반 중앙 통합 로그인(SSO) 시스템을 구축합니다.
 
----
-
-## 1. 셀프 호스팅 웹 서비스의 보안 딜레마
-
-홈랩에 서비스가 늘어날 때 가장 큰 보안 위협은 **인증 체계가 없거나 취약한 관리자 대시보드(Portainer, Uptime Kuma 등)가 외부 인터넷에 직접 노출되는 것**입니다.
-
-- 서비스 자체의 패스워드 무차별 대입(Brute-force) 공격 방어 기능 부재
-- 오래된 웹 프레임워크 취약점(CVE)으로 인한 인증 우회 가능성
-- 서비스마다 로그인 세션 만료 정책이 달라 발생하는 세션 하이재킹 위험
-
-이를 완벽히 차단하는 방법은 **역방향 프록시(Reverse Proxy) 계층에서 애플리케이션으로 패킷이 도달하기 전에 먼저 중앙 인증 서버의 승인을 강제하는 Forward Auth**를 구현하는 것입니다.
-
-**Authelia**는 오픈소스 인증 및 권한 부여 서버로, 다음 두 가지 강력한 인증 방식을 모두 지원합니다:
-1. **Forward Auth (Reverse Proxy Subrequest)**: 자체 로그인 기능이 없는 서비스 앞단에 Nginx의 `auth_request`를 걸어 Authelia 로그인 세션이 유효할 때만 트래픽을 통과시킵니다.
-2. **OIDC (OpenID Connect) Provider**: Gitea, Outline과 같은 현대적인 웹 애플리케이션에 표준 OAuth2/OIDC 인증 토큰을 발급하여 단일 계정 로그인을 지원합니다.
+> 이 글은 Authelia v4.38+, Nginx Proxy Manager, LLDAP, PostgreSQL, Redis 기반 Docker Compose 환경을 기준으로 작성되었습니다.
+{: .prompt-info }
 
 ---
 
-## 2. Forward Auth 트래픽 흐름 및 아키텍처
+## 1. 셀프 호스팅 웹 서비스의 보안 딜레마와 인증 방식 비교
 
-사용자가 보호된 도메인(`health.namju.kim`)에 접근할 때의 인증 검증 파이프라인입니다.
+홈랩에 컨테이너 서비스가 늘어나면 가장 먼저 취약해지는 지점이 인증입니다. Portainer나 Uptime Kuma 같은 관리자 대시보드는 서비스마다 로그인 폼과 세션 만료 정책이 제각각이고, 무차별 대입(Brute-force) 방어 기능이 아예 없거나 약한 경우가 많습니다. 만약 특정 웹 앱의 인증 핸들러에 취약점(CVE)이 발견되면, 역방향 프록시가 패킷을 그대로 통과시키는 구조에서는 공격자가 애플리케이션 내부까지 바로 도달할 수 있습니다.
+
+**Forward Auth**는 이 방어선을 역방향 프록시 계층으로 끌어올립니다. 요청이 백엔드 컨테이너에 닿기 전에 Nginx가 먼저 중앙 인증 서버에 세션 유효성을 물어보고, 승인을 받은 요청만 업스트림으로 넘기는 구조입니다.
+
+**Authelia**는 단일 경량 바이너리로 홈랩 인증 스택의 두 축을 모두 처리합니다.
+
+1. **Forward Auth (`auth_request`)**: 자체 OIDC를 지원하지 않거나 이중 방어선이 필요한 관리자 대시보드 앞단에서 미인증 HTTP 요청을 Nginx 단계에서 차단합니다.
+2. **OIDC(OpenID Connect) Provider**: [Gitea](/posts/gitea-rootless-docker-actions-runner-cicd/)나 [Outline Wiki](/posts/outline-wiki-self-hosted-oidc-sso-setup/)처럼 표준 OAuth2/OIDC를 지원하는 앱에 토큰을 발급해 중앙 디렉터리 기반 단일 로그인을 제공합니다.
+
+| 인증 방식 | 적합한 서비스 | 장점 | 한계 및 운영 트레이드오프 |
+| :--- | :--- | :--- | :--- |
+| **Forward Auth** | OIDC 미지원 대시보드, 내부 관리자 패널 | 앱 수정 없이 프록시 앞단에서 즉시 보호 가능 | 호스트별 Nginx 스니펫 필요, 비브라우저 API·웹훅 클라이언트와 충돌 가능 |
+| **OIDC Provider** | Gitea, Outline, Portainer BE 등 최신 웹 앱 | 앱 내부 역할·그룹 매핑과 네이티브 세션 연동 | 클라이언트별 해시 시크릿과 Redirect URI를 개별 등록해야 함 |
+| **앱별 자체 인증** | 외부 공개형 단일 서비스, 독립 API 서버 | 프록시 장애와 무관하게 독립 동작 | 계정·비밀번호 파편화, 일괄 2FA 및 브루트포스 방어 불가 |
+
+**언제 Forward Auth를 쓰지 말아야 하는가**: 외부 웹훅(Webhook) 수신 엔드포인트, 모바일 앱 동기화 API, `git push`/`pull` 같은 Git over HTTPS 경로 앞단에는 Forward Auth를 무작정 걸면 안 됩니다. 이런 비브라우저 클라이언트는 HTML 로그인 페이지로 보내는 `302` 리다이렉트를 처리하지 못해 조용히 실패하거나 `401` 오류를 냅니다. 해당 경로는 Authelia ACL에서 명시적으로 `bypass` 규칙을 두거나, Forward Auth 대신 OIDC·토큰 기반 인증을 적용해야 합니다.
+
+---
+
+## 2. Forward Auth 트래픽 흐름 및 내부 동작 원리
+
+사용자가 보호된 도메인(`health.namju.kim`)에 접속할 때 Nginx Proxy Manager와 Authelia 사이에서 일어나는 검증 파이프라인은 다음과 같습니다.
 
 ```mermaid
 sequenceDiagram
     autonumber
-    actor User as 사용자 (브라우저)
+    actor User as 사용자 브라우저
     participant NPM as Nginx Proxy Manager
-    participant Auth as Authelia Engine
+    participant Auth as Authelia
     participant App as 백엔드 (Uptime Kuma)
 
-    User->>NPM: 1. GET https://health.namju.kim
-    NPM->>Auth: 2. auth_request (내부 세션 쿠키 검증)
-    alt 미인증 상태 (401 Unauthorized)
-        Auth-->>NPM: 401 반환 (Location: https://auth.namju.kim)
-        NPM-->>User: 302 Redirect to Authelia 로그인 페이지
-        User->>Auth: 아이디/비밀번호 인증 수행
-        Auth-->>User: 세션 쿠키 발급 및 원래 URL로 복귀
-    else 인증 통과 (200 OK)
-        Auth-->>NPM: 200 OK 및 사용자 헤더(Remote-User, Groups) 전달
-        NPM->>App: 3. 백엔드 서비스로 프록시 전달
-        App-->>User: 4. 정상 웹 페이지 렌더링
+    User->>NPM: GET https://health.namju.kim
+    NPM->>Auth: auth_request (세션 쿠키 검증)
+    alt 미인증 (401)
+        Auth-->>NPM: 401 + Location (auth.namju.kim)
+        NPM-->>User: 302 로그인 페이지 리다이렉트
+        User->>Auth: 아이디/비밀번호 인증 (LLDAP)
+        Auth-->>User: 세션 쿠키 발급 후 원본 URL 복귀
+    else 인증 통과 (200)
+        Auth-->>NPM: 200 OK + Remote-User, Groups
+        NPM->>App: 원본 요청 프록시 전달
+        App-->>User: 대시보드 렌더링
     end
 ```
+
+내부 동작을 한 단계 더 살펴보면, Nginx의 `ngx_http_auth_request_module`은 클라이언트의 원본 요청을 업스트림으로 보내기 전에 `/internal/authelia/authz`로 내부 서브요청(subrequest)을 먼저 발생시킵니다. 이때 요청 본문(body)은 보내지 않고 원본 메서드(`X-Original-Method`), 전체 URL(`X-Original-URL`), 브라우저의 세션 쿠키만 전달합니다.
+
+미인증 상태라면 Authelia가 HTTP `401`과 함께 원래 가려던 URL(`?rd=...`)이 담긴 `Location` 헤더를 돌려줍니다. Nginx는 `error_page 401 =302 $redirection_url;` 지시어로 이 `401`을 `302` 브라우저 리다이렉트로 변환합니다. 사용자가 [LLDAP](/posts/lldap-lightweight-directory-service-homelab/) 계정으로 로그인을 마치면, Authelia는 활성 세션을 Redis에 기록하고 상위 도메인(`.namju.kim`) 범위의 세션 쿠키를 발급한 뒤 원래 주소로 돌려보냅니다.
 
 ---
 
 ## 3. Authelia 서비스 및 설정 정의
 
-`identity/docker-compose.yaml`에서 Authelia 컨테이너는 LLDAP 헬스체크가 정상 통과한 후 기동되도록 `depends_on`을 구성합니다.
+`identity/docker-compose.yaml`에서 Authelia 컨테이너는 LLDAP 헬스체크가 `healthy`를 통과한 뒤에 기동되도록 `depends_on`을 지정합니다. 또한 `X_AUTHELIA_CONFIG_FILTERS: template` 환경 변수를 켜 두면 `configuration.yml` 안에서 OIDC RSA 개인키 같은 외부 시크릿 파일을 템플릿 함수로 안전하게 읽어 들일 수 있습니다.
 
 ```yaml
 # identity/docker-compose.yaml (Authelia 발췌)
@@ -86,7 +98,7 @@ sequenceDiagram
 
 ### Authelia 핵심 구성 (`authelia/configuration.yml`)
 
-Authelia 설정 파일에서는 LLDAP 백엔드, Redis 세션 저장소, PostgreSQL 스토리지, 세부 도메인별 접근 제어 규칙(ACL), OIDC 클라이언트를 선언합니다.
+설정 파일은 크게 네 영역으로 나뉩니다. 사용자·그룹 조회를 맡는 LLDAP 백엔드, 도메인별 접근 제어(ACL), 활성 세션을 빠르게 검증하는 Redis, 그리고 TOTP 시크릿·감사 로그·영속 데이터를 보관하는 PostgreSQL입니다. `access_control.default_policy: deny`를 기본값으로 두어 명시적으로 허용 규칙을 선언하지 않은 서브도메인은 모두 차단되도록 설계합니다.
 
 ```yaml
 # identity/authelia/configuration.yml
@@ -188,7 +200,8 @@ identity_providers:
 ```
 
 ### OIDC 클라이언트 시크릿 생성 팁
-Authelia v4.38+ 에서는 평문 클라이언트 시크릿을 허용하지 않습니다. 반드시 컨테이너 CLI를 통해 PBKDF2 다이제스트 해시를 생성하여 등록해야 합니다:
+
+Authelia v4.38 이상에서는 `configuration.yml`에 평문 `client_secret`을 넣으면 기동 시 오류를 내며 거부합니다. 반드시 실행 중인 컨테이너 CLI로 무작위 시크릿과 PBKDF2-SHA512 다이제스트 해시를 함께 생성해, 해시값은 `configuration.yml`에 넣고 원문 시크릿만 클라이언트 앱(Portainer, Gitea, Outline 등)에 등록합니다.
 
 ```bash
 docker exec authelia \
@@ -203,9 +216,11 @@ docker exec authelia \
 
 ## 4. Nginx Proxy Manager 스니펫 연동
 
-Nginx Proxy Manager(NPM) 컨테이너에 snippets 디렉터리를 볼륨으로 마운트(`- ./npm/snippets:/snippets`)하고 다음 두 스니펫 파일을 배치합니다.
+프록시 호스트마다 30줄이 넘는 Nginx 지시어를 반복해서 붙여 넣으면 유지보수가 어려워집니다. Nginx Proxy Manager(NPM) 컨테이너에 로컬 스니펫 디렉터리를 볼륨으로 마운트(`- ./npm/snippets:/snippets`)하고, 역할별로 나눈 두 파일을 배치해 재사용합니다.
 
 ### 1) 내부 인증 검증 엔드포인트 (`authelia-location.conf`)
+
+`internal;` 지시어를 선언해 외부 브라우저가 `/internal/authelia/authz` 경로로 직접 요청을 보내지 못하도록 막고, `proxy_pass_request_body off;`와 빈 `Content-Length`로 파일 업로드 같은 큰 POST 요청의 본문이 Authelia로 복제되는 오버헤드를 차단합니다.
 
 ```nginx
 # /snippets/authelia-location.conf
@@ -239,6 +254,8 @@ location /internal/authelia/authz {
 
 ### 2) 서브리퀘스트 및 리다이렉트 처리 (`authelia-authrequest.conf`)
 
+두 번째 스니펫은 실제 요청마다 `auth_request`를 실행하고, 인증에 성공했을 때 Authelia가 돌려준 `Remote-User`, `Remote-Groups`, `Remote-Email`, `Remote-Name` 헤더를 업스트림 백엔드로 전달합니다. 반대로 `401`이 돌아오면 `Location` 헤더를 읽어 `302` 리다이렉트로 전환합니다.
+
 ```nginx
 # /snippets/authelia-authrequest.conf
 auth_request /internal/authelia/authz;
@@ -259,9 +276,9 @@ error_page 401 =302 $redirection_url;
 
 ---
 
-## 5. NPM 대시보드 적용 및 검증
+## 5. NPM 대시보드 적용 및 인증 흐름 검증
 
-이제 보호하고자 하는 웹 호스트(예: `health.namju.kim`)의 NPM 프록시 호스트 설정 화면에서 **Advanced** 탭으로 이동한 뒤 아래 두 줄을 삽입합니다:
+보호하려는 웹 호스트(예: `health.namju.kim`)의 NPM 프록시 호스트 설정 화면에서 **Advanced** 탭을 열고 아래 두 줄을 추가합니다.
 
 ```nginx
 include /snippets/authelia-location.conf;
@@ -269,13 +286,32 @@ include /snippets/authelia-authrequest.conf;
 ```
 
 ```mermaid
-flowchart LR
-    Browser["사용자 브라우저<br/>(비로그인 상태)"] -->|"접속 시도"| NPM["NPM: health.namju.kim"]
-    NPM -->|"401 Unauthorized"| NPM
-    NPM -->|"302 리다이렉트"| Auth["Authelia 로그인 화면<br/>auth.namju.kim"]
-    Auth -->|"로그인 성공 후 원본 복귀"| App["Uptime Kuma 대시보드"]
+flowchart TD
+    Browser["브라우저 (미로그인)"] -->|"GET health.namju.kim"| NPM["Nginx Proxy Manager"]
+    NPM -->|"서브요청 401 응답"| Redirect["302 auth.namju.kim 이동"]
+    Redirect -->|"LLDAP 인증 성공"| Cookie["세션 쿠키 발급 (.namju.kim)"]
+    Cookie -->|"원본 URL 재요청"| App["Uptime Kuma 대시보드"]
 ```
 
-설정 저장 후 시크릿 모드 브라우저에서 `https://health.namju.kim`에 접속하면, Uptime Kuma 화면 대신 **Authelia 포털(`https://auth.namju.kim`)로 즉시 리다이렉트**됩니다. LLDAP에 등록된 계정으로 로그인하면 세션 쿠키가 발급되며, ACL 정책(`group:admin`) 검증을 거쳐 원본 서비스로 매끄럽게 통과합니다.
+설정을 저장한 뒤 시크릿 모드 브라우저에서 `https://health.namju.kim`에 접속합니다. Uptime Kuma 화면 대신 **Authelia 로그인 포털(`https://auth.namju.kim`)로 즉시 리다이렉트**되면 Forward Auth가 정상 작동하는 것입니다. LLDAP의 `group:admin`에 속한 계정으로 로그인하면 `.namju.kim` 세션 쿠키가 발급되고 원래 요청했던 대시보드로 자연스럽게 복귀합니다. 이어서 `docker logs authelia`를 확인해 LDAP 바인드 오류나 Redis 연결 실패 로그가 없는지 함께 점검합니다.
 
-이로써 홈랩 내 모든 민감한 관리자 페이지는 브라우저 단계에서부터 강력한 다단계 방어선을 갖추게 되었습니다.
+---
+
+## 6. 운영 함정과 배포 전 체크리스트
+
+Forward Auth와 OIDC를 홈랩 전체에 확장하기 전에 운영 환경에서 자주 마주치는 두 가지 함정을 미리 막아 두어야 합니다.
+
+> **Docker DNS 캐시 만료와 백엔드 직접 노출 차단**: `set $upstream_authelia http://authelia:9091/...` 설정은 NPM과 Authelia가 같은 `proxy_network`에 있을 때 컨테이너 이름으로 통신합니다. Authelia 컨테이너를 재생성해 내부 IP가 바뀌었을 때 Nginx가 이전 IP를 캐시하고 있으면 502 오류가 날 수 있으므로, 필요 시 location 블록에 `resolver 127.0.0.11 valid=30s;`를 추가해 Docker 내장 DNS를 주기적으로 재조회하게 합니다. 또한 백엔드 앱이 `Remote-User` 헤더를 신뢰하도록 구성했다면, 해당 백엔드 포트를 호스트 외부에 직접 열지 않아야 헤더 위조(Spoofing)를 막을 수 있습니다.
+{: .prompt-warning }
+
+> **쿠키 스코프와 HTTPS 강제**: Authelia는 평문 HTTP 환경에서 세션 쿠키 발급을 거부합니다. `auth.namju.kim`과 보호 대상 서브도메인 모두가 NPM에서 동일한 루트 도메인(`namju.kim`) 아래 HTTPS로 종단(TLS Termination)되고 있는지 확인해야 합니다.
+{: .prompt-info }
+
+전체 호스트에 적용하기 전 아래 4가지 항목을 점검합니다.
+
+- [ ] `access_control.default_policy: deny`가 설정되어 있고, 보호할 모든 서브도메인에 그룹 기반 규칙이 명시되어 있는가
+- [ ] OIDC `client_secret`이 평문이 아니라 `authelia crypto hash generate pbkdf2`로 생성한 해시값으로 등록되어 있는가
+- [ ] `configuration.yml`에서 `{% raw %}{{ secret "..." }}{% endraw %}` 템플릿을 쓸 때 `X_AUTHELIA_CONFIG_FILTERS: template` 환경 변수가 활성화되어 있는가
+- [ ] 웹훅·API·Git HTTPS처럼 브라우저 리다이렉트를 따라갈 수 없는 경로는 `bypass` 규칙이나 OIDC/토큰 인증으로 분리했는가
+
+{% linkpreview "https://www.authelia.com/overview/prologue/introduction/" %}

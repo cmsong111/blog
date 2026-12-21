@@ -14,14 +14,14 @@ mermaid: true
 
 ## Why running as root inside a container is still dangerous
 
-Docker isolates containers with Linux namespaces (PID, Mount, Network), but without user namespace remapping the container shares the **same UID table as the host kernel**. A JVM process running as `uid=0` inside a container is UID `0` from the host kernel's perspective.
+Docker isolates containers with Linux namespaces (PID, Mount, Network), yet under the default configuration (without user namespace remapping) a container shares the **exact same UID space as the host kernel**. A JVM process running as `uid=0(root)` inside a container is UID `0` from the host kernel's point of view.
 
-That default creates two real escalation paths:
+Leaving containers at UID `0` opens two direct escalation paths when something goes wrong:
 
-1. **Host volume and socket exposure**: If a host path or `/var/run/docker.sock` is mounted into the container, an in-container root process can read or overwrite host root-owned files.
-2. **Container escape blast radius**: If a runtime or kernel vulnerability allows a process to break out of its namespace, a non-root UID (such as `10001`) lands on the host as an unprivileged user, whereas UID `0` lands with full root privileges.
+1. **Host volume and Docker socket exposure**: If a host directory or `/var/run/docker.sock` is mounted into the container, an in-container root process can read, modify, or overwrite host root-owned files with no additional privileges required.
+2. **Container escape blast radius**: If a runtime or kernel vulnerability allows a process to break out of its namespace, a non-root UID (such as `10001`) lands on the host as an unprivileged account. UID `0` lands on the host with full root control.
 
-Running `id` on `eclipse-temurin:21-jre-alpine` confirms the default root posture:
+Running `id` on the official `eclipse-temurin:21-jre-alpine` image confirms that it starts as root out of the box:
 
 ```bash
 docker run --rm eclipse-temurin:21-jre-alpine id
@@ -31,19 +31,34 @@ docker run --rm eclipse-temurin:21-jre-alpine id
 uid=0(root) gid=0(root) groups=0(root),1(bin),2(daemon),3(sys),4(adm),6(disk),10(wheel),11(floppy),20(dialout),26(tape),27(video)
 ```
 
-Treating container hardening as three layers—**build-time non-root user**, **CI vulnerability scanning**, and **runtime least privilege**—shrinks the attack surface without slowing down deployment.
+Because container namespaces are only one layer of defense, effective hardening combines three controls: **build-time non-root `USER`**, **pre-deploy CI CVE scanning with Trivy**, and **runtime least privilege (`--read-only`, `--cap-drop=ALL`)**.
 
 ```mermaid
-flowchart LR
-    B["1. Build time<br/>USER appuser · COPY --chown"] --> S["2. CI gate<br/>Trivy CVE scan (exit-code 1)"]
-    S --> R["3. Runtime isolation<br/>--read-only · --cap-drop=ALL"]
+flowchart TD
+    A["1. Build time<br/>USER 10001:10001 · COPY --chown"] --> B["2. CI security gate<br/>Trivy CVE scan (--exit-code 1)"]
+    B -->|"Passes severity policy"| C["3. Runtime least privilege<br/>--read-only · --cap-drop=ALL"]
+    B -->|"Fixable CRITICAL found"| D["Fail build & update base image"]
 ```
+
+## Comparing isolation levels: root vs. non-root vs. distroless and rootless
+
+You don't need to jump straight to the most restrictive setup for every service on day one. Comparing attack surface reduction against debugging and operational overhead helps you pick the right baseline for each workload.
+
+| Dimension | Default `root` container | Slim base + non-root (`USER 10001`) | Distroless / Rootless Docker |
+| :--- | :--- | :--- | :--- |
+| **Container process UID** | `0` (`root`) | Fixed non-root UID (e.g., `10001`) | Non-root UID + no shell/pkg manager (Distroless) or unprivileged daemon (Rootless) |
+| **Host escape blast radius** | Direct host root access | Limited to unprivileged host UID | Minimal (missing shell blocks post-exploitation tooling) |
+| **Interactive debugging** | `docker exec sh` works | `docker exec sh` works | Harder (requires ephemeral debug containers like `kubectl debug`) |
+| **Adoption effort** | Default | **Low** (a few Dockerfile lines) | Medium (requires host, port, and debugging workflow changes) |
+| **Best fit** | Throwaway local tests only | Most production Spring Boot and backend APIs | Internet-facing auth/payment services and multi-tenant clusters |
+
+Knowing **when not to force distroless or `--read-only` prematurely** saves hours of incident response pain. First, a distroless image strips out `/bin/sh`, `curl`, and standard OS tools—if your team doesn't yet have `kubectl debug` workflows or solid external metrics and tracing in place, start with Alpine or Debian slim plus a fixed numeric `USER` and `--cap-drop=ALL` before removing the shell. Second, turning on `--read-only` without first mapping every path the runtime writes to (`/tmp`, log buffers, upload caches) into `--tmpfs` or dedicated volumes causes immediate startup crashes; audit write paths in staging before enforcing it in production.
 
 ## Non-root user setup and COPY --chown layer size measurement
 
-A common mistake when switching to a non-root user is copying application artifacts first and running `RUN chown -R` in a subsequent layer. Because OverlayFS uses copy-on-write, modifying file ownership metadata forces Docker to **duplicate the entire artifact into the new layer**, bloating image size.
+A classic mistake when switching a Dockerfile to a non-root user is running `COPY` first and then fixing file ownership in a separate `RUN chown -R` instruction. Because Docker's OverlayFS uses copy-on-write, modifying file metadata in a subsequent layer forces Docker to **copy the entire artifact into the new layer**, doubling its footprint inside the image.
 
-Testing a 20MB dummy artifact (`app.bin`) against both Dockerfiles shows the exact difference:
+To measure the exact impact, I built two Dockerfiles containing a 20MB dummy artifact (`app.bin`) and compared their image sizes and layer histories:
 
 ```dockerfile
 # Dockerfile.bad-chown (anti-pattern: COPY followed by RUN chown -R)
@@ -66,7 +81,7 @@ USER appuser
 CMD ["id"]
 ```
 
-Comparing `docker image ls`, `docker history`, and `id` output:
+Inspecting the built images with `docker image ls`, `docker history`, and `docker run`:
 
 ```bash
 docker image ls --format '{{.Repository}}:{{.Tag}} -> {{.Size}}' | grep -E 'w1-5-(bad|good)'
@@ -92,13 +107,15 @@ w1-5-bad:latest  -> 379MB
 uid=100(appuser) gid=101(appgroup) groups=101(appgroup)
 ```
 
-Even with a single 20MB file, `RUN chown -R` added 42MB to the stored image footprint. For an 80MB Spring Boot JAR, always use `COPY --chown`. In production images, assign explicit numeric IDs (`addgroup -g 10001 -S appgroup && adduser -u 10001 -S appuser -G appgroup` and `USER 10001:10001`) so Kubernetes `runAsNonRoot: true` checks pass without ambiguity.
+Even for a single 20MB file, `RUN chown -R` inflated the stored image by 42MB (`379MB` vs. `337MB`, reflecting containerd's compressed and uncompressed layer storage). On an 80MB Spring Boot fat JAR, the waste is much larger—always pass `--chown` directly to `COPY`.
+
+In production Dockerfiles, pin **explicit numeric UIDs and GIDs** (`addgroup -g 10001 -S appgroup && adduser -u 10001 -S appuser -G appgroup` followed by `USER 10001:10001`). Kubernetes `runAsNonRoot: true` checks reject string usernames like `USER appuser` when it can't verify the numeric UID from the image metadata, whereas `USER 10001:10001` passes without extra overrides.
 
 ## Runtime hardening with --read-only and --cap-drop=ALL
 
-Even as a non-root user, a writable root filesystem and default Linux capabilities (`CAP_NET_RAW`, `CAP_CHOWN`) give an attacker unnecessary room to drop scripts or tamper with binaries.
+Running as a non-root user still leaves unnecessary attack surface if the container's root filesystem stays writable and default Linux capabilities (`CAP_NET_RAW`, `CAP_CHOWN`, and others) remain enabled.
 
-Locking the root filesystem with `--read-only`, mounting a memory-backed `--tmpfs` at `/tmp` for JVM temp files, and dropping all kernel capabilities with `--cap-drop=ALL` verifies cleanly:
+Locking the root filesystem with `--read-only`, mounting a memory-backed `--tmpfs` at `/tmp` for JVM temporary files, and stripping every kernel capability with `--cap-drop=ALL` verifies cleanly:
 
 ```bash
 docker run --rm \
@@ -118,14 +135,15 @@ touch: cannot touch '/app/test': Read-only file system
 CapEff: 0000000000000000
 ```
 
-Writes to `/app` fail immediately with `Read-only file system`, `/tmp` remains writable by `appuser`, and effective capabilities (`CapEff`) drop to zero (`0000000000000000`).
+Writes to `/app` fail immediately with `Read-only file system`, `/tmp` accepts temporary files owned by `appuser`, and the process's effective capability mask (`CapEff`) drops to all zeros (`0000000000000000`).
 
-> Non-root processes cannot bind privileged ports below 1024 (such as 80 or 443) by default. Listen on an unprivileged port like `8080` inside the container and publish `-p 80:8080` or terminate TLS at a reverse proxy.
-{: .prompt-info }
+> **Watch out for privileged ports (< 1024) and `noexec` on `/tmp`.**
+> Non-root containers with `--cap-drop=ALL` can't bind privileged ports below 1024 (such as `80` or `443`). Configure your app to listen on an unprivileged port like `8080` and terminate external `80`/`443` traffic via host port mapping (`-p 80:8080`) or a reverse proxy (Nginx, Envoy). Also test `--tmpfs /tmp:rw,noexec,nosuid` carefully with JVM workloads: native libraries (such as Netty native transport or RocksDB) that extract `.so` binaries into `/tmp` and execute them will fail if `noexec` is set on `/tmp`.
+{: .prompt-warning }
 
 ## Scanning images for CVEs with Trivy in CI
 
-Build-time user isolation does not remove known vulnerabilities in base OS packages (`musl`, `openssl`, `busybox`) or application dependencies. Scanning an older image (`nginx:1.25-alpine`) and a current runtime (`eclipse-temurin:21-jre-alpine`) with `Trivy 0.77.0` demonstrates why policy thresholds matter:
+Build-time user isolation doesn't patch known CVEs inside base OS packages (`musl`, `openssl`, `busybox`) or application JAR dependencies. Scanning both an older base image (`nginx:1.25-alpine`) and a current runtime (`eclipse-temurin:21-jre-alpine`) with `Trivy 0.77.0` highlights why CI gate thresholds need a phased rollout:
 
 ```bash
 # 1) Older base image (fail on HIGH or CRITICAL)
@@ -155,13 +173,13 @@ Total: 0
 exit_code=0
 ```
 
-Notice that even a current `eclipse-temurin:21-jre-alpine` image reported 19 `HIGH` vulnerabilities. Enabling `--severity HIGH,CRITICAL --exit-code 1` on day one often blocks routine hotfixes for upstream packages that have no fix yet. A phased rollout works better in production CI:
+Even a current official `eclipse-temurin:21-jre-alpine` image reported 19 `HIGH` vulnerabilities. Turning on `--severity HIGH,CRITICAL --exit-code 1` on day one will break routine hotfixes over upstream vulnerabilities that don't have a patch yet. A three-phase rollout keeps pipelines moving while tightening security steadily:
 
-- **Phase 1**: Block builds on `--severity CRITICAL --ignore-unfixed --exit-code 1` so only actionable critical CVEs break the pipeline.
-- **Phase 2**: Upload `HIGH` findings as SARIF reports to GitHub Security and schedule regular base-image rebuilds.
-- **Phase 3**: Tighten the gate to `--severity HIGH,CRITICAL --ignore-unfixed --exit-code 1` once your base images stay clean.
+- **Phase 1**: Fail builds only on `--severity CRITICAL --ignore-unfixed --exit-code 1` so actionable critical vulnerabilities never reach production.
+- **Phase 2**: Upload `HIGH` findings as SARIF reports to GitHub Security and schedule weekly base-image and dependency rebuilds.
+- **Phase 3**: Raise the blocking gate to `--severity HIGH,CRITICAL --ignore-unfixed --exit-code 1` once your base images stay consistently clean.
 
-In GitHub Actions, enforce the gate with `aquasecurity/trivy-action`:
+In GitHub Actions, enforce the Phase 1 gate using `aquasecurity/trivy-action`:
 
 ```yaml
 # .github/workflows/ci-security.yml (excerpt)
@@ -177,13 +195,15 @@ In GitHub Actions, enforce the gate with `aquasecurity/trivy-action`:
 
 ## Production hardening checklist
 
-- **Pin numeric UIDs and GIDs**: Declare `USER 10001:10001` so both Docker and Kubernetes `SecurityContext` ([Enforcing least-privilege isolation with Kubernetes NetworkPolicy, RBAC, and SecurityContext](/en/posts/kubernetes-networkpolicy-rbac-securitycontext-isolation/)) validate non-root execution cleanly.
-- **Replace `RUN chown -R` with `COPY --chown`**: Avoid duplicating large JAR layers in OverlayFS.
-- **Apply `read_only: true`, `tmpfs`, and `cap_drop: [ALL]`**: Lock down container writes and kernel capabilities at runtime.
-- **Combine Trivy `--exit-code 1` with `--ignore-unfixed`**: Prevent unfixable upstream CVEs from stalling emergency releases while still blocking patchable critical risks.
+Non-root image design and runtime least privilege carry straight into Kubernetes `SecurityContext` policies—see [Enforcing least-privilege isolation with Kubernetes NetworkPolicy, RBAC, and SecurityContext](/en/posts/kubernetes-networkpolicy-rbac-securitycontext-isolation/) for the cluster-side controls.
 
-## References
+Before shipping hardened container images to production, check these four items:
 
-- [Docker Docs — Dockerfile `USER` and `COPY --chown` reference](https://docs.docker.com/reference/dockerfile/#copy---chown---chmod)
-- [Docker Docs — Dockerfile security best practices](https://docs.docker.com/build/building/best-practices/#user)
-- [Aqua Security Trivy Docs — Container Image Scanning](https://trivy.dev/latest/docs/target/container_image/)
+- [ ] Does your Dockerfile declare a pinned numeric `USER 10001:10001` so both Docker and Kubernetes `runAsNonRoot: true` validate cleanly?
+- [ ] Did you replace `RUN chown -R` with `COPY --chown=10001:10001` to avoid duplicating large JAR layers in OverlayFS?
+- [ ] Are `read_only: true`, required `/tmp` `tmpfs` mounts, and `cap_drop: [ALL]` configured and verified against a real startup test?
+- [ ] Is Trivy wired into CI with `--ignore-unfixed --exit-code 1` so patchable critical CVEs fail the build without blocking urgent hotfixes on unfixed upstream advisories?
+
+{% linkpreview "https://docs.docker.com/reference/dockerfile/#copy---chown---chmod" %}
+{% linkpreview "https://docs.docker.com/build/building/best-practices/#user" %}
+{% linkpreview "https://trivy.dev/latest/docs/target/container_image/" %}

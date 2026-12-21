@@ -56,27 +56,14 @@ Spring Boot 애플리케이션에서도 같은 시점에 HikariCP가 `postgres:5
 
 ## 시작(Started)과 준비(Healthy)의 시간차 구조
 
-컨테이너 생성 직후와 애플리케이션 준비 완료 사이의 간극은 다음과 같은 흐름으로 발생합니다.
+컨테이너 생성 직후와 애플리케이션 준비 완료 사이의 간극은 긴 형식 `depends_on`의 `condition`으로 메울 수 있습니다. 아래 흐름처럼 각 단계가 이전 단계의 실제 완료 신호를 기다리게 묶으면 기동 레이스 컨디션이 사라집니다.
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    participant Compose as Docker Compose
-    participant DB as PostgreSQL
-    participant Flyway as Flyway (1회성)
-    participant App as Application
-
-    Compose->>DB: 컨테이너 시작 (initdb 진행 중)
-    loop interval마다 pg_isready 점검
-        Compose->>DB: pg_isready -U appuser -d appdb
-        DB-->>Compose: 실패 (starting)
-    end
-    DB-->>Compose: 성공 (healthy)
-    Compose->>Flyway: service_healthy 충족 → migrate 실행
-    Flyway->>DB: V1__init.sql 적용
-    Flyway-->>Compose: 정상 종료 (exit 0)
-    Compose->>App: service_completed_successfully 충족 → 앱 기동
-    App->>DB: SELECT / 서비스 요청 처리
+flowchart TD
+    A["1. PostgreSQL 시작 (initdb 수행)"] --> B["2. pg_isready 헬스체크 통과 (healthy)"]
+    B -->|"service_healthy"| C["3. Flyway 1회성 마이그레이션 실행"]
+    C -->|"service_completed_successfully (exit 0)"| D["4. 애플리케이션 컨테이너 기동"]
+    D --> E["5. 스키마 조회 및 정상 서비스 시작"]
 ```
 
 Compose의 긴 형식 `depends_on`은 세 가지 조건(`condition`)을 지원합니다.
@@ -86,6 +73,8 @@ Compose의 긴 형식 `depends_on`은 세 가지 조건(`condition`)을 지원�
 | `service_started` (기본값) | 컨테이너 프로세스 시작 | 순서 제약이 약한 보조 서비스 |
 | `service_healthy` | 대상 `healthcheck` 성공(`healthy`) | PostgreSQL, Redis, Kafka 등 상주 인프라 |
 | `service_completed_successfully` | 대상 컨테이너가 종료 코드 `0`으로 완료 | Flyway, Liquibase, 초기 시드 스크립트 같은 1회성 작업 |
+
+**언제 `depends_on` 체이닝에 의존하지 말아야 하는가**도 미리 구분해야 합니다. 첫째, `depends_on`은 초기 기동(`docker compose up`) 시점의 순서만 제어할 뿐 런타임 중 DB가 재시작되거나 네트워크가 일시 단절되는 상황은 복구해 주지 않습니다. 둘째, 여러 마이크로서비스를 `service_healthy`로 길게 사슬처럼 엮으면 한 서비스의 느린 기동이나 일시 오류가 전체 로컬 스택 기동을 막아 개발 생산성이 떨어집니다. 상주 인프라(DB·브로커)와 1회성 마이그레이션까지만 `depends_on`으로 묶고, 서비스 간 통신과 런타임 복구는 애플리케이션의 커넥션 풀 재시도와 헬스 엔드포인트로 처리하는 편이 맞습니다.
 
 ## PostgreSQL과 Redis 헬스체크 정의 기준
 
@@ -120,6 +109,11 @@ services:
 ```
 
 `CMD-SHELL`은 셸을 거쳐 환경변수 치환(`$$POSTGRES_USER` 등)이 필요할 때 쓰고, 고정 인자만 넘길 때는 `CMD` 배열 형식을 써도 됩니다.
+
+헬스체크 타이머 네 가지(`interval`, `timeout`, `retries`, `start_period`)는 Docker Engine의 상태 머신(`starting` → `healthy` 또는 `unhealthy`)을 직접 제어합니다.
+
+- `start_period: 5s` 구간 안에서는 `pg_isready`가 실패해도 실패 횟수(`retries`)에 누적되지 않습니다. 반대로 `start_period`가 끝나기 전이라도 프로브가 한 번 성공하면 즉시 `healthy`로 전환되어 불필요한 대기를 줄입니다.
+- `interval: 2s`와 `retries: 10`을 조합하면 `start_period` 이후 최대 20초 동안 연속 실패해야 `unhealthy`로 판정합니다. 초기 `initdb`나 대용량 디스크 복구 시간이 긴 환경에서는 `retries`보다 `start_period`를 넉넉하게 늘려 두는 편이 의도를 명확히 드러냅니다.
 
 ## Flyway 1회성 마이그레이션과 3단계 체이닝 실측
 
@@ -207,16 +201,26 @@ postgres   running   Up 8 seconds (healthy)
 
 `postgres`가 5.2초 시점에 `Healthy`로 전환된 뒤 `flyway`가 1초 만에 `V1__init.sql`을 적용하고 종료 코드 0으로 끝났으며, 그 직후 `app`이 시작되어 `orders` 테이블에서 `sample-order` 행을 오류 없이 읽어 들였습니다.
 
-## CI와 운영에서 자주 밟는 함정
+구성에서 눈에 띄지 않지만 중요한 세부 옵션이 두 가지 있습니다. 첫째, `flyway` 명령에 `-connectRetries=5`를 함께 남겨 두어 `pg_isready` 통과 직후 순간적인 커넥션 거부에도 방어적으로 재시도하게 했고, 마이그레이션 SQL 디렉터리는 `./sql:/flyway/sql:ro`로 읽기 전용 마운트해 컨테이너가 호스트 SQL 파일을 변조하지 못하게 막았습니다. 둘째, 1회성 마이그레이션 서비스에는 `restart: always`를 절대 붙이지 않습니다. SQL 문법 오류나 체크섬 불일치로 Flyway가 0이 아닌 코드로 종료되면 Compose가 즉시 `app` 기동을 멈추고 오류를 드러내야 하기 때문입니다.
 
-실습 과정에서 확인한 대표 함정 세 가지를 정리합니다.
+## CI와 운영에서 자주 밟는 함정 및 체크리스트
 
-- **`--exit-code-from`과 1회성 마이그레이션 충돌**: CI 스크립트에서 `docker compose up --exit-code-from app`을 실행하면 Compose가 암묵적으로 `--abort-on-container-exit`를 활성화합니다. 이때 1회성 `flyway` 컨테이너가 정상 종료(`exit 0`)하는 순간 Compose가 전체 스택(`postgres` 포함)을 중단시켜 버려, 직후 실행되는 `app`이 `could not translate host name "postgres"` 오류로 실패합니다. 1회성 마이그레이션이 포함된 스택을 CI에서 검증할 때는 `docker compose up -d`로 먼저 띄운 뒤 테스트 컨테이너를 `docker compose run --rm`으로 실행하거나 `docker wait`으로 종료 코드를 회수해야 합니다.
+> **주의: CI에서 `--exit-code-from`과 1회성 마이그레이션 컨테이너 충돌**
+> CI 스크립트에서 `docker compose up --exit-code-from app`을 실행하면 Compose가 암묵적으로 `--abort-on-container-exit`를 활성화합니다. 이때 1회성 `flyway` 컨테이너가 정상 종료(`exit 0`)하는 순간 Compose가 전체 스택(`postgres` 포함)을 중단시켜 버려, 직후 실행되는 `app`이 `could not translate host name "postgres"` 오류로 실패합니다. 1회성 마이그레이션이 포함된 스택을 CI에서 검증할 때는 `docker compose up -d`로 먼저 띄운 뒤 테스트 컨테이너를 `docker compose run --rm`으로 실행하거나 `docker wait`으로 종료 코드를 회수해야 합니다.
+{: .prompt-warning }
+
+추가로 두 가지 경계 조건을 함께 챙겨야 합니다.
+
 - **초기화 중 임시 서버가 `pg_isready`에 응답하는 경계**: PostgreSQL 공식 이미지는 초기 `initdb` 과정에서 임시 서버를 유닉스 소켓으로 잠시 띄웁니다. `pg_isready -h 127.0.0.1 -U appuser -d appdb`처럼 TCP 루프백과 대상 DB를 함께 지정하면 임시 초기화 단계의 조기 통과 가능성을 더 확실히 줄일 수 있습니다.
-- **재시작 시점의 한계**: `depends_on` 조건은 초기 기동(`up`) 순서만 제어합니다. 런타임 중에 DB가 재시작되거나 네트워크가 일시적으로 끊기는 상황은 Compose가 해결해 주지 않으므로, Spring Boot 애플리케이션 자체의 커넥션 풀 설정(HikariCP `initialization-fail-timeout`, `connection-timeout`) 및 재시도 로직(Spring Retry 등)과 함께 설계해야 합니다.
+- **런타임 재연결 보완**: Compose `depends_on`은 초기 기동 순서만 제어하므로, Spring Boot 애플리케이션 자체의 커넥션 풀 설정(HikariCP `initialization-fail-timeout`, `connection-timeout`) 및 재시도 로직과 함께 설계해야 합니다.
 
-## 참고 자료
+Docker Compose 기동 순서를 적용하기 전 아래 네 가지를 점검합니다.
 
-- [Docker 공식 문서 — Compose `depends_on` 및 `condition` 스펙](https://docs.docker.com/reference/compose-file/services/#depends_on)
-- [Docker 공식 문서 — Control startup and shutdown order in Compose](https://docs.docker.com/compose/how-tos/startup-order/)
-- [PostgreSQL 공식 문서 — `pg_isready` 레퍼런스](https://www.postgresql.org/docs/current/app-pg-isready.html)
+- [ ] PostgreSQL·Redis 같은 상주 인프라의 `healthcheck`에 대상 DB(`-d`)와 TCP 루프백(`-h 127.0.0.1`) 등 실제 준비 상태를 반영하는 명령을 지정했는가?
+- [ ] Flyway·Liquibase 같은 1회성 마이그레이션 작업은 `condition: service_completed_successfully`로 연결하고, 앱이 DB와 마이그레이션 완료를 모두 기다리게 구성했는가?
+- [ ] CI 파이프라인에서 1회성 컨테이너가 포함된 스택에 `--exit-code-from` 대신 `up -d` + `run --rm` 또는 `docker wait` 패턴을 사용하고 있는가?
+- [ ] 런타임 중 DB 재시작이나 일시적 네트워크 단절을 대비해 애플리케이션 커넥션 풀 타임아웃과 재시도 설정을 별도로 갖췄는가?
+
+{% linkpreview "https://docs.docker.com/reference/compose-file/services/#depends_on" %}
+{% linkpreview "https://docs.docker.com/compose/how-tos/startup-order/" %}
+{% linkpreview "https://www.postgresql.org/docs/current/app-pg-isready.html" %}

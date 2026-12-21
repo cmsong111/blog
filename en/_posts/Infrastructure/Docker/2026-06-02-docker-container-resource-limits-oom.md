@@ -14,15 +14,15 @@ mermaid: true
 
 ## Why unbounded containers destabilize the host
 
-Docker containers share the host Linux kernel directly without a hypervisor boundary. If you omit `--memory` and `--cpus`, a container can consume every CPU core and every megabyte of RAM on the machine.
+Docker containers share the host Linux kernel directly without a hypervisor boundary. If you omit `--memory` and `--cpus`, a container inherits full visibility and access to every CPU core and every megabyte of RAM on the machine.
 
-When multiple backend services, databases, and reverse proxies share a host, a single memory leak or large response buffer creates a classic **noisy neighbor** failure. Once host memory runs dry, the Linux kernel invokes the OOM Killer and sends `SIGKILL` to whichever process scores highest—which may be a healthy database or system daemon rather than the offending container.
+When multiple backend services, databases, and reverse proxies share a single host, one memory leak or an unbounded response buffer creates a classic **noisy neighbor** failure. As the leaking container allocates pages, it pushes the host's available memory toward zero. Once the host runs dry, the Linux kernel invokes the global OOM Killer to reclaim memory and sends `SIGKILL` to whichever process scores highest in `oom_score`—which can easily be a healthy PostgreSQL instance, an ingress proxy, or even the SSH daemon instead of the offending container.
 
-Setting explicit memory limits confines the OOM Killer to that container's cgroup. In production, resource limits are not a micro-optimization; they are the minimum blast-radius boundary that protects the host.
+Setting explicit memory limits confines the OOM Killer to that container's own cgroup. If the service leaks memory, the kernel terminates only the misbehaving container while neighboring workloads keep serving requests. In production, resource limits aren't a micro-optimization; they're the minimum blast-radius boundary that protects the host.
 
 ## How Docker enforces CPU and memory via cgroup v2
 
-Docker translates runtime flags into Linux **cgroup v2** control files under `/sys/fs/cgroup/`.
+Docker translates CLI flags and Compose resource blocks into Linux **cgroup v2** control files under `/sys/fs/cgroup/`. When you inspect those files from inside a running container, you see the exact limits enforced by the kernel scheduler and memory controller.
 
 | Docker CLI flag | Compose (`deploy.resources.limits`) | cgroup v2 file | Kernel enforcement |
 | :--- | :--- | :--- | :--- |
@@ -31,14 +31,14 @@ Docker translates runtime flags into Linux **cgroup v2** control files under `/s
 | `--memory-reservation=512m` | `reservations.memory: 512m` | `memory.low` | Soft protection during host memory contention |
 | `--cpus="1.5"` | `cpus: "1.5"` | `cpu.max` | Throttles CPU (`150ms` per `100ms` period); never kills |
 
-CPU limits throttle execution when exceeded, whereas **memory limits terminate the process immediately with `SIGKILL`**.
+Notice the asymmetry between CPU and memory enforcement. CPU is a compressible resource: when a container burns through its `150ms` quota inside a `100ms` CFS period, the kernel pauses its threads until the next period starts, adding latency without killing the process. Memory is incompressible: the moment a container's RSS plus page cache pressure cannot be reclaimed below `memory.max`, **the kernel terminates the process immediately with `SIGKILL`**.
 
-> If you pass `--memory=1g` without `--memory-swap`, Docker defaults total RAM + swap to `2g` (allowing 1GB of disk swap). Swapping turns JVM garbage collection pauses into multi-second stalls, so set `--memory-swap` equal to `--memory` to disable swap for predictable latency.
+> If you pass `--memory=1g` without `--memory-swap`, Docker defaults total RAM + swap to `2g` (allowing 1GB of disk swap). Swapping turns JVM garbage collection pauses into multi-second stalls as GC threads fault cold pages back from disk, so match `--memory-swap` to `--memory` to disable swap for predictable latency.
 {: .prompt-warning }
 
 ## Measuring JVM heap sizing and MaxRAMPercentage
 
-Giving a 1GB container `-Xmx1g` guarantees an `OOMKilled` crash because the kernel measures total process Resident Set Size (RSS), not just the Java heap.
+Giving a 1GB container `-Xmx1g` guarantees an `OOMKilled` crash right after startup or on the first real traffic spike. The Linux kernel enforces `memory.max` against the container's total Resident Set Size (RSS), not just the Java heap. A running JVM also allocates Metaspace for loaded classes, roughly 1MB of native stack per active thread, off-heap Direct Memory for Netty/NIO buffers, JIT Code Cache, GC internal structures, and native OS libraries.
 
 ```mermaid
 flowchart TD
@@ -50,7 +50,7 @@ flowchart TD
     C --> N["Code Cache, GC overhead, native libs"]
 ```
 
-Modern JVMs enable `+UseContainerSupport` by default and read cgroup memory ceilings automatically, but the default fraction changes depending on container size. Testing `eclipse-temurin:21-jre-alpine` at 256MB and 1GB shows the difference clearly:
+Modern JVMs enable `+UseContainerSupport` by default and read cgroup memory ceilings automatically, but the default heap fraction changes sharply depending on container size. Testing `eclipse-temurin:21-jre-alpine` at 256MB and 1GB shows the heuristic in action:
 
 ```bash
 # 256MB container
@@ -80,13 +80,13 @@ default:             MaxHeapSize = 268435456 (256MB, default MaxRAMPercentage 25
 MaxRAMPercentage=75: MaxHeapSize = 805306368 (768MB)
 ```
 
-In containers of 1GB or larger, the default `MaxRAMPercentage=25.0` leaves 75% of your paid RAM unused by the heap (`256MB` out of `1GB`). Passing `-XX:MaxRAMPercentage=75.0` scales the heap to `768MB` while reserving `256MB` for Metaspace, thread stacks, and direct buffers—and automatically adjusts if you later resize the container to 2GB or 4GB.
+In containers of 1GB or larger, the default `MaxRAMPercentage=25.0` leaves 75% of your paid RAM unused by the heap (`256MB` out of `1GB`). On a Spring Boot service with moderate traffic, that default triggers frequent GC cycles and premature `OutOfMemoryError` failures even though three-quarters of the container's memory budget sits idle. Passing `-XX:MaxRAMPercentage=75.0` scales the heap to `768MB` while reserving `256MB` for Metaspace, thread stacks, and direct buffers—and automatically adjusts if you later resize the container to 2GB or 4GB without editing the Dockerfile.
 
 ## Kernel OOMKilled (137) vs. JVM OutOfMemoryError (1)
 
-Two containers can fail from memory pressure in completely different ways: a **kernel cgroup kill (`ExitCode=137`)** versus a **controlled JVM `OutOfMemoryError` (`ExitCode=1`)**.
+Two containers can crash under memory pressure in completely different ways: a **kernel cgroup kill (`ExitCode=137`)** versus a **controlled JVM `OutOfMemoryError` (`ExitCode=1`)**. Knowing which layer pulled the trigger tells you whether to inspect Java heap retention or native/off-heap allocations.
 
-Compile a small Java allocator (`javac OomTest.java`) and run both modes inside a `128m` container to reproduce the two failure paths:
+Compile a small Java allocator (`javac OomTest.java`) and run both modes inside a `128m` container to reproduce the two failure paths side by side:
 
 ```java
 // OomTest.java (reproduces direct vs. heap memory exhaustion)
@@ -145,9 +145,22 @@ Exception in thread "main" java.lang.OutOfMemoryError: Java heap space
 Status=exited ExitCode=1 OOMKilled=false
 ```
 
-In Case 1, native direct memory pushed total RSS over `128m`, so the kernel killed the process with `SIGKILL` (`128 + 9 = 137`) before the JVM could write a heap dump or stack trace. In Case 2, capping heap below the cgroup ceiling let the JVM throw `OutOfMemoryError` first (`OOMKilled=false`), preserving diagnostic output.
+In Case 1, native direct memory pushed total RSS over `128m` after allocating `104 MB`, so the kernel killed the process instantly with `SIGKILL` (`128 + 9 = 137`). Because `SIGKILL` cannot be caught by user space, the JVM had no chance to flush logs, print a stack trace, or write a heap dump (`-XX:+HeapDumpOnOutOfMemoryError`).
 
-## Compose limits template and production checklist
+In Case 2, capping heap at `64m`—safely below the `128m` cgroup ceiling—let the JVM detect the exhaustion itself and throw `java.lang.OutOfMemoryError` (`OOMKilled=false`). Pairing that cap with `-XX:+ExitOnOutOfMemoryError` ensures the container still exits cleanly so Docker or your orchestrator can restart it, while giving you the exact stack trace and `.hprof` dump needed for root-cause analysis.
+
+## Trade-offs, Compose limits template, and production checklist
+
+Applying the same rigid limits to every service backfires in two common scenarios:
+
+- **Tight CPU `limits` on bursty, latency-sensitive APIs**: Because cgroup v2 `cpu.max` enforces quotas in 100ms slices, a Spring Boot service warming up its JIT compiler or handling a brief traffic spike can burn its quota in 20ms and sit frozen for the remaining 80ms—even while host CPU cores sit idle. For latency-sensitive APIs on dedicated hosts, set generous CPU ceilings or rely on relative CPU weights (`cpu_shares`) instead of aggressive hard caps.
+- **Using `MaxRAMPercentage=75.0` blindly on tiny (`< 512MB`) or very large (`16GB+`) containers**: In a 256MB container, 75% leaves only 64MB for Metaspace, thread stacks, and native buffers—too narrow for most Spring Boot apps. At the other extreme, leaving 25% off-heap on a 16GB container wastes gigabytes of RAM unless your app actually needs massive direct buffers.
+
+| Heap sizing approach | How it works | Strengths | When to avoid it |
+| :--- | :--- | :--- | :--- |
+| **JVM default (unset)** | 25% on `>= 1GB`, 50% `MinRAMPercentage` on small containers | Zero extra flags | Production containers `>= 1GB` (leaves 75% RAM idle) |
+| **`-XX:MaxRAMPercentage=65–75`** | Scales heap automatically from cgroup `memory.max` | Resize container memory without editing Dockerfile | Tiny `< 512MB` or `16GB+` containers |
+| **Fixed `-Xms` / `-Xmx`** | Pins heap ceiling in absolute bytes | Exact off-heap headroom accounting | Autoscaled or frequently resized container tiers |
 
 Docker Compose applies `deploy.resources` directly on standalone hosts as well as Swarm clusters:
 
@@ -176,13 +189,13 @@ services:
 
 Check these four items before rolling limits to production:
 
-- **Leave 25–35% headroom for non-heap memory**: For Netty, WebFlux, or gRPC workloads with heavy direct-buffer usage, lower `MaxRAMPercentage` to 60–65% and bound `-XX:MaxDirectMemorySize` explicitly.
-- **Disable swap**: Match `memswap_limit` to `memory` so GC never thrashes against disk.
-- **Verify `OOMKilled` before assuming memory failure**: Exit code `137` also occurs when `docker stop` times out and sends `SIGKILL`. Always confirm with `docker inspect --format '{{.State.OOMKilled}}'`.
-- **Align with Kubernetes QoS when migrating**: In Kubernetes, `requests` and `limits` determine QoS classes (`Guaranteed`, `Burstable`) and eviction order—see [Configuring Kubernetes probes, resource limits, and preStop graceful shutdown](/en/posts/kubernetes-probes-resource-limits-prestop-shutdown/).
+- [ ] Leave 25–35% headroom for non-heap memory—for Netty, WebFlux, or gRPC workloads with heavy direct-buffer usage, lower `MaxRAMPercentage` to 60–65% and bound `-XX:MaxDirectMemorySize` explicitly.
+- [ ] Match `memswap_limit` to `memory` so JVM garbage collection never thrashes against disk swap.
+- [ ] Verify `docker inspect --format '{{.State.OOMKilled}}'` before assuming `ExitCode=137` is an OOM—`docker stop` timeouts also send `SIGKILL` and exit with code 137.
+- [ ] Align `requests` and `limits` with Kubernetes QoS classes (`Guaranteed` vs. `Burstable`) when migrating—see [Configuring Kubernetes probes, resource limits, and preStop graceful shutdown](/en/posts/kubernetes-probes-resource-limits-prestop-shutdown/).
 
 ## References
 
-- [Docker Docs — Runtime options with Memory, CPUs, and GPUs](https://docs.docker.com/engine/containers/resource_constraints/)
-- [Docker Docs — Compose `deploy.resources` specification](https://docs.docker.com/reference/compose-file/deploy/#resources)
-- [Linux Kernel Documentation — Control Group v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)
+{% linkpreview "https://docs.docker.com/engine/containers/resource_constraints/" %}
+{% linkpreview "https://docs.docker.com/reference/compose-file/deploy/#resources" %}
+{% linkpreview "https://docs.kernel.org/admin-guide/cgroup-v2.html" %}

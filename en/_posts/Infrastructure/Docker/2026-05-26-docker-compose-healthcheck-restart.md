@@ -225,6 +225,9 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/healthz
 
 The probe failed while Nginx's main process kept handling requests. The Engine restart policy responds when the container exits. In this setup, an unhealthy dependency also leaves the already running proxy in place. Restore the readiness file and wait for `web_state` to show `healthy` before continuing. [Engine restart policies](https://docs.docker.com/engine/containers/start-containers-automatically/)
 
+> Standalone Docker Compose does not restart a container when its `healthcheck` flips to `unhealthy`. Engine restart policies (`unless-stopped`, `on-failure`) only fire when PID 1 exits. If a JVM deadlocks or exhausts its connection pool while staying alive, the container remains stuck in `running (unhealthy)` unless an external healer like `autoheal` or an orchestrator intervenes.
+{: .prompt-warning }
+
 ```bash
 lab exec web sh -c 'echo ok > /var/lib/web-health/ready'
 ```
@@ -305,8 +308,30 @@ Compose names each built image `<project>-<service>`. To remove the lab images t
 docker image rm hello-started-web hello-healthy-web hello-restart-web
 ```
 
+## When Compose restarts aren't enough and production checklist
+
+For local development stacks and small single-host services, Compose's `healthcheck` and `restart` policies cover startup ordering and crash recovery with minimal configuration. Don't rely on standalone Compose health checks alone in three situations:
+
+- **Services that need automatic recovery from hangs or deadlocks**: Compose marks a failing container `unhealthy`, but it never restarts or replaces it while PID 1 stays alive.
+- **Zero-downtime rolling updates with automatic traffic draining**: `docker compose up -d` briefly interrupts traffic when recreating a container, and standalone Compose has no built-in routing mesh that pulls `unhealthy` replicas out of rotation.
+- **Host-level high availability**: Docker Engine restart policies only act on the local daemon. If the underlying host or disk fails, the service stays down until you intervene manually.
+
+| Operational need | Standalone Compose | Compose + `autoheal` | Docker Swarm / Kubernetes |
+| :--- | :--- | :--- | :--- |
+| **Startup dependency gating** | Supported via `condition: service_healthy` | Same | Orchestrator probes + init containers |
+| **Recovery after PID 1 exit** | `restart: unless-stopped` / `on-failure` | Same | Automatic task / Pod replacement |
+| **Auto-restart on runtime `unhealthy`** | **Not supported** (status flag only) | Restarts labeled `unhealthy` containers | **Built in** (Swarm task replacement / K8s livenessProbe) |
+| **Remove unhealthy replica from traffic** | Not supported (requires external proxy checks) | Brief downtime during restart | **Built in** (Routing mesh / readinessProbe) |
+
+Check these four items before rolling this pattern into production:
+
+- [ ] Confirm that `start_period` on every dependency using `condition: service_healthy` is longer than its real cold-start time.
+- [ ] Keep `healthcheck` `interval` and `timeout` conservative enough that probe traffic doesn't overload a busy service or cause false-positive `unhealthy` flips.
+- [ ] For reverse proxies like Nginx that resolve upstream names once at startup, pair `depends_on.<service>.restart: true` or a dynamic DNS `resolver` so recreated containers don't leave stale IPs.
+- [ ] Decide up front whether runtime `unhealthy` containers need automatic recovery—and if so, add an `autoheal` sidecar or move the workload to Swarm or Kubernetes.
+
 ## References
 
-- [Docker Docs — Control startup and shutdown order in Compose](https://docs.docker.com/compose/how-tos/startup-order/)
-- [Docker Docs — Start containers automatically (Restart policies)](https://docs.docker.com/engine/containers/start-containers-automatically/)
-- [Docker Docs — Compose `healthcheck` specification](https://docs.docker.com/reference/compose-file/services/#healthcheck)
+{% linkpreview "https://docs.docker.com/compose/how-tos/startup-order/" %}
+{% linkpreview "https://docs.docker.com/engine/containers/start-containers-automatically/" %}
+{% linkpreview "https://docs.docker.com/reference/compose-file/services/#healthcheck" %}

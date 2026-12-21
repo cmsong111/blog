@@ -11,7 +11,7 @@ mermaid: true
 
 ---
 
-## Why consolidate into a shared database and cache tier
+## 1. Shared database containers vs. per-app databases
 
 When you self-host [n8n](/en/posts/n8n-self-hosted-workflow-automation/), Vaultwarden, Wiki.js, [Uptime Kuma](/en/posts/uptime-kuma-service-monitoring-status-page/), and personal Spring Boot or Node.js projects on a Mac mini or mini PC, it's tempting to drop a dedicated database container into each service's `docker-compose.yml`.
 
@@ -21,66 +21,41 @@ That pattern quickly runs into three practical limits:
 2. **Fragmented backups and upgrades**: Separate data volumes across a dozen directories mean separate backup scripts, inconsistent retention policies, and tedious version upgrades.
 3. **Host port collisions**: Mapping `3306`, `3307`, `3308`, and so on makes it harder to track which port belongs to which app.
 
-Consolidating into one **shared MariaDB** instance and one **shared Redis** instance solves all three. Inside MariaDB, each application gets its own logical database (`n8n_db`, `wiki_db`, `dev_app_db`) and a least-privilege user (`n8n_user`, `wiki_user`, `dev_user`). Inside Redis, services share memory safely via key prefixes or separate database indexes.
+Compare the trade-offs between consolidating into a shared database container and running one database per application:
 
-When shouldn't you share a single instance? If one workload needs a different major database version, requires heavy write isolation where noisy neighbors can stall other apps, or demands strict compliance boundaries, give that service its own dedicated container. For typical homelab stacks (or if you later migrate to a [PostgreSQL and Redis v2 stack](/en/posts/homelab-v2-postgresql-redis-database-stack/)), a single shared tier is far easier to operate.
+| Criteria | Shared DB Container (Recommended Default) | Per-App Dedicated DB Container |
+| :--- | :--- | :--- |
+| **Memory footprint** | Single shared InnoDB buffer pool saves gigabytes of RAM | Each container reserves its own buffer pool and overhead |
+| **Backups & monitoring** | One cron script and one exporter cover every schema | Fragmented volumes, scripts, and exporter endpoints |
+| **Version lifecycle** | All connected apps share one major database version | Each app can pin or upgrade its own major version independently |
+| **Failure & I/O isolation** | Heavy writes or locks from one app can affect neighbors | Complete I/O, memory, and restart isolation per workload |
+| **Best fit** | 16–32 GB homelab nodes hosting many small personal apps | Apps requiring strict major version pinning or heavy write isolation |
+
+Consolidating into one **shared MariaDB** instance and one **shared Redis** instance solves the resource and maintenance overhead. Inside MariaDB, each application gets its own logical database (`n8n_db`, `wiki_db`, `dev_app_db`) and a least-privilege user (`n8n_user`, `wiki_user`, `dev_user`). Inside Redis, services share memory safely via key prefixes or separate database indexes.
+
+**When not to share a single instance**: If one workload needs a different major database version, requires heavy write isolation where noisy neighbors can stall other apps, or demands strict compliance boundaries, give that service its own dedicated container. For typical homelab stacks (or if you later migrate to a [PostgreSQL and Redis v2 stack](/en/posts/homelab-v2-postgresql-redis-database-stack/)), a single shared tier is far easier to operate.
 
 ---
 
-## Network isolation and traffic flow
+## 2. Network isolation and traffic flow
 
 Because this tier holds data for every service in your homelab, never expose ports `3306` or `6379` to the public internet. Instead, place MariaDB and Redis on an internal Docker bridge network (`homelab-db-net`) so only containers explicitly attached to that network can reach them.
 
 ```mermaid
 flowchart TD
-    subgraph External["External Internet and Admin"]
-        AdminBrowser["Admin Browser<br/>(https://db.namju.kim)"]
-    end
+    Apps["App Stacks (n8n / Wiki.js / Spring Boot)"]
+    NPM["Nginx Proxy Manager (db.namju.kim / Access List)"]
+    Adminer["Adminer Web DB UI (:80)"]
+    MariaDB["MariaDB 11.4 (:3306 / Logical DBs)"]
+    Redis["Redis 7.4 (:6379 / AOF + RDB)"]
+    Storage[("Host Volumes (data/mariadb, data/redis)")]
 
-    subgraph ReverseProxy["Nginx Proxy Manager Ingress"]
-        NPM["NPM Reverse Proxy<br/>(TLS termination / LAN IP allowlist)"]
-    end
-
-    subgraph ServiceLayer["Homelab Application Containers"]
-        SVC_n8n["n8n Workflow Container"]
-        SVC_Wiki["Wiki.js Container"]
-        SVC_Dev["Spring Boot Backend Container"]
-    end
-
-    subgraph DatabaseTier["Shared Database Tier (homelab-db-net)"]
-        Adminer["Adminer Web DB UI (Port 8080)"]
-        MDB_Engine["MariaDB Server (Port 3306)"]
-        DB1[("db_n8n")]
-        DB2[("db_wiki")]
-        DB3[("db_dev")]
-    end
-
-    subgraph CacheTier["Shared Cache Tier"]
-        RDS_Engine["Redis Server (Port 6379)"]
-        RDS_Mem[("In-Memory Cache / Sessions / Queues")]
-    end
-
-    subgraph Storage["Persistent Volumes"]
-        Vol_MDB[("MariaDB Data Volume<br/>(/var/lib/mysql)")]
-        Vol_RDS[("Redis AOF/RDB Volume<br/>(/data)")]
-    end
-
-    AdminBrowser -->|"HTTPS 443"| NPM
-    NPM -->|"Internal proxy"| Adminer
-    Adminer -->|"MySQL protocol"| MDB_Engine
-
-    SVC_n8n -->|"mariadb:3306"| MDB_Engine
-    SVC_Wiki -->|"mariadb:3306"| MDB_Engine
-    SVC_Dev -->|"mariadb:3306"| MDB_Engine
-    SVC_Dev -->|"redis:6379"| RDS_Engine
-
-    MDB_Engine --> DB1
-    MDB_Engine --> DB2
-    MDB_Engine --> DB3
-    RDS_Engine --> RDS_Mem
-
-    MDB_Engine --> Vol_MDB
-    RDS_Engine --> Vol_RDS
+    NPM -->|"HTTPS proxy"| Adminer
+    Adminer -->|"MySQL protocol"| MariaDB
+    Apps -->|"mariadb:3306"| MariaDB
+    Apps -->|"redis:6379"| Redis
+    MariaDB --> Storage
+    Redis --> Storage
 ```
 
 The network layout follows three rules:
@@ -91,7 +66,7 @@ The network layout follows three rules:
 
 ---
 
-## Configuring MariaDB with utf8mb4 and init scripts
+## 3. Configuring MariaDB with utf8mb4 and init scripts
 
 Legacy `utf8` (3-byte) encodings in MySQL and MariaDB reject 4-byte Unicode characters such as emojis (`😀`, `🎉`) and extended CJK characters with `Incorrect string value` errors. Enforce **`utf8mb4`** and **`utf8mb4_unicode_ci`** globally across both client and server sections.
 
@@ -170,7 +145,7 @@ FLUSH PRIVILEGES;
 
 ---
 
-## Configuring Redis authentication and hybrid persistence
+## 4. Configuring Redis authentication and hybrid persistence
 
 By default, Redis keeps everything in RAM, so an unexpected reboot wipes sessions and cached state. Unauthenticated Redis instances exposed on a network are also frequent targets for cryptominer exploits.
 
@@ -224,7 +199,7 @@ maxmemory-policy allkeys-lru
 
 ---
 
-## Putting the stack together with Docker Compose
+## 5. Putting the stack together with Docker Compose
 
 Organize configs, init scripts, and persistent volumes under `~/homelab/database/`:
 
@@ -355,7 +330,7 @@ docker compose up -d
 
 ---
 
-## Exposing Adminer and connecting client containers
+## 6. Exposing Adminer and connecting client containers
 
 ### Adminer reverse proxy and Access Lists (`db.namju.kim`)
 
@@ -406,7 +381,7 @@ Docker's embedded DNS (`127.0.0.11`) resolves `mariadb:3306` and `redis:6379` au
 
 ---
 
-## Automated backups, recovery, and takeaways
+## 7. Automated backups, operational pitfalls, and checklist
 
 With every service's schema consolidated into one MariaDB instance, a single cron script handles backups for the whole homelab.
 
@@ -477,10 +452,21 @@ gunzip < /home/user/homelab/backups/mariadb/n8n_db_20261020_040000.sql.gz | \
   docker exec -i mariadb mariadb -u root -p"${MARIADB_ROOT_PASSWORD}" n8n_db
 ```
 
-### Summary checklist
+### Operational pitfalls to watch for
 
-- **Consolidate by default**: Share one MariaDB and one Redis container across homelab apps to save gigabytes of RAM, isolating each app with its own logical database and user.
-- **Lock down the network**: Keep database ports bound to `127.0.0.1` and route inter-container traffic over a dedicated bridge network (`homelab-db-net`).
-- **Set `utf8mb4` and hybrid persistence early**: Avoid broken emoji inserts in MariaDB and wiped sessions in Redis before apps start writing real data.
-- **Protect Adminer**: Put `db.namju.kim` behind NPM Access Lists with LAN IP allowlists and HTTP Basic Auth.
-- **Automate and test restores**: Schedule `mariadb-dump` + Redis `bgsave`, prune old archives, and pair the stack with [Prometheus and Node Exporter](/en/posts/prometheus-node-exporter-homelab-system-metrics/) or [mysqld and Redis exporters](/en/posts/mysqld-redis-exporter-database-monitoring/) to watch memory and query latency.
+> **Init scripts and `lower_case_table_names` gotchas**: Files mounted into `/docker-entrypoint-initdb.d/` execute only once—when `./data/mariadb` is completely empty on first startup. When you add a new service later, create its database and scoped user manually via Adminer or the `mariadb` CLI. Likewise, changing `lower_case_table_names = 1` after the data directory is initialized can cause startup failures due to case-sensitivity mismatches in InnoDB metadata, so lock that setting in before first boot.
+{: .prompt-warning }
+
+Watch your Redis eviction policy (`maxmemory-policy allkeys-lru`) if you mix workloads. LRU eviction is ideal for pure read-through caches, because Redis drops the least recently used keys once memory hits 512 MB. If you also store job queues (such as BullMQ) or distributed locks in the same Redis instance, `allkeys-lru` can silently evict active queue metadata under memory pressure. Keep queues on a separate `noeviction` instance—or leave ample headroom above your working set.
+
+### Pre-flight checklist
+
+- [ ] MariaDB and Redis host ports bind strictly to `127.0.0.1`, and application containers connect exclusively over `homelab-db-net`.
+- [ ] `utf8mb4` character settings in `my.cnf` and `requirepass` plus AOF/RDB persistence in `redis.conf` are active from first boot.
+- [ ] Adminer (`db.namju.kim`) is gated by an NPM Access List combining private RFC 1918 IP rules and HTTP Basic Auth.
+- [ ] Scheduled `mariadb-dump --single-transaction` and Redis `bgsave` backups run cleanly, and host/DB telemetry is wired into [Prometheus and Node Exporter](/en/posts/prometheus-node-exporter-homelab-system-metrics/) or [mysqld and Redis exporters](/en/posts/mysqld-redis-exporter-database-monitoring/).
+
+### References
+
+{% linkpreview "https://mariadb.com/kb/en/installing-and-using-mariadb-via-docker/" %}
+{% linkpreview "https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/" %}

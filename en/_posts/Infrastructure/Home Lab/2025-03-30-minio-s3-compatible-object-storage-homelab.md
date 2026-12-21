@@ -14,7 +14,7 @@ mermaid: true
 
 ---
 
-## Why self-host S3-compatible object storage
+## 1. Why self-host S3-compatible object storage and storage comparison
 
 Once you run more than a handful of containers in a homelab, unstructured data piles up quickly. Blog assets, [n8n workflow](/en/posts/n8n-self-hosted-workflow-automation/) artifacts, nightly database dumps, photo libraries, and wiki attachments all need a durable home.
 
@@ -24,13 +24,23 @@ Most setups start by bind-mounting host directories or sharing an SMB/NFS mount 
 2. **Cloud storage and egress costs**: AWS S3 and Google Cloud Storage offer high durability, but storing hundreds of gigabytes—or terabytes—of backups adds up every month, especially once outbound transfer fees kick in.
 3. **Standard API compatibility**: Modern self-hosted apps (n8n, Grafana, Nextcloud, Mastodon) and backend frameworks (Spring Boot, Node.js, Python) treat the **AWS S3 API** as the default interface for object storage.
 
+Here is how self-hosted MinIO compares against local bind mounts / NFS and managed cloud S3:
+
+| Criteria | MinIO (Self-hosted S3) | Local Volumes (Bind Mount / NFS·SMB) | Cloud S3 (AWS S3 / R2) |
+| :--- | :--- | :--- | :--- |
+| **Access protocol** | HTTP AWS S3 REST API | POSIX filesystem path | HTTP AWS S3 REST API |
+| **Cost model** | Local disk cost only (zero egress fees) | Local disk cost only | Storage, API request, and egress billing |
+| **Multi-container sharing** | Scoped per bucket and IAM key | Tight host-path coupling and UID/GID friction | Accessible from anywhere |
+| **Durability burden** | You manage secondary backups | You manage secondary backups | Provider manages multi-AZ replication |
+| **Best fit** | Backups, media assets, S3 SDK integration | Desktop file shares, database data dirs | Critical offsite backups, global static hosting |
+
 MinIO fills this gap. Written in Go, it runs light on a single homelab node while implementing the AWS S3 API faithfully. Point `aws-cli`, `rclone`, or standard SDKs (`software.amazon.awssdk:s3`, `@aws-sdk/client-s3`, `boto3`) at your homelab endpoint, and the rest of your code stays identical to production cloud setups.
 
-That said, object storage isn't the right fit for every workload. If you need POSIX file locking, in-place random writes, or low-latency shared files for a desktop OS, stick to NFS or SMB. S3-compatible storage works best for immutable blobs, backups, and web assets accessed over HTTP.
+**When not to use object storage**: If you need POSIX file locking, in-place random writes, or low-latency shared files for a desktop OS, stick to NFS or SMB. S3-compatible storage works best for immutable blobs, backups, and web assets accessed over HTTP.
 
 ---
 
-## Port separation and reverse proxy architecture
+## 2. Port separation and reverse proxy architecture
 
 The first architectural detail to get right with MinIO is separating the **S3 API port** from the **Web Console port**.
 
@@ -43,35 +53,24 @@ When exposing MinIO through Nginx Proxy Manager (NPM) with a [Cloudflare DNS-01 
 
 ```mermaid
 flowchart TD
-    subgraph Clients["External Clients and Admin"]
-        AdminBrowser["Admin Browser<br/>(https://s3-console.namju.kim)"]
-        S3ClientApp["Apps / AWS CLI / SDK<br/>(https://s3.namju.kim)"]
-    end
+    Admin["Admin Browser (s3-console.namju.kim)"]
+    Client["Apps / AWS CLI SDK (s3.namju.kim)"]
+    NPM["Nginx Proxy Manager (SSL / WebSocket / body_size 0)"]
+    Console["MinIO Console UI (:9001)"]
+    API["MinIO S3 API (:9000)"]
+    Data[("Persistent Storage (/data)")]
 
-    subgraph ReverseProxy["Nginx Proxy Manager (Ingress)"]
-        NPM_Console["s3-console.namju.kim<br/>(WebSockets ON / Port 9001)"]
-        NPM_API["s3.namju.kim<br/>(client_max_body_size 0 / Port 9000)"]
-    end
-
-    subgraph Homelab["Homelab Docker Network (npm-network)"]
-        ConsoleSvc["MinIO Console UI (Port 9001)"]
-        APISvc["MinIO S3 API Engine (Port 9000)"]
-        LocalStorage[("Bind-Mounted Storage<br/>(/data persistent volume)")]
-    end
-
-    AdminBrowser -->|"HTTPS 443"| NPM_Console
-    S3ClientApp -->|"HTTPS 443"| NPM_API
-
-    NPM_Console -->|"WebSocket proxy"| ConsoleSvc
-    NPM_API -->|"REST API proxy"| APISvc
-
-    ConsoleSvc --> LocalStorage
-    APISvc --> LocalStorage
+    Admin -->|"HTTPS 443"| NPM
+    Client -->|"HTTPS 443"| NPM
+    NPM -->|"WebSocket proxy"| Console
+    NPM -->|"REST API proxy"| API
+    Console --> Data
+    API --> Data
 ```
 
 ---
 
-## Directory layout and Docker Compose setup
+## 3. Directory layout and Docker Compose setup
 
 Create a dedicated directory under your homelab folder to keep configuration and object data cleanly separated:
 
@@ -162,7 +161,7 @@ docker compose up -d
 
 ---
 
-## Nginx Proxy Manager routing and WebSocket setup
+## 4. Nginx Proxy Manager routing and WebSocket setup
 
 Open the Nginx Proxy Manager admin UI (`https://npm.namju.kim:81`) and create two separate Proxy Hosts.
 
@@ -218,7 +217,7 @@ send_timeout 300;
 
 ---
 
-## Creating buckets and least-privilege access keys
+## 5. Creating buckets and least-privilege access keys
 
 Once both proxy hosts are active, open `https://s3-console.namju.kim` in your browser.
 
@@ -272,7 +271,7 @@ With this policy in place, the key cannot list, read, or delete objects in `medi
 
 ---
 
-## Verifying with AWS CLI and Spring Boot
+## 6. Verifying with AWS CLI and Spring Boot
 
 Test the endpoint and scoped credentials from both the terminal and application code to confirm full S3 API compatibility.
 
@@ -344,7 +343,7 @@ class S3StorageConfig(
 
 ---
 
-## Data persistence, backup automation, and takeaways
+## 7. Data persistence, backup automation, and checklist
 
 In single-drive standalone mode, MinIO stores buckets and objects directly inside the host bind mount (`~/homelab/minio/data`) with a transparent layout:
 
@@ -385,10 +384,14 @@ Schedule it in the host `crontab` to run at 3:00 AM every day:
 0 3 * * * /home/user/homelab/minio/scripts/backup-minio.sh >> /var/log/minio-backup.log 2>&1
 ```
 
-### Quick checklist
+### Pre-flight checklist
 
-- **Split API and console ports**: Pin `--console-address ":9001"` and route `9000` and `9001` through separate reverse proxy hosts.
-- **Tune Nginx for both traffic patterns**: Enable WebSockets on the console host, and set `client_max_body_size 0` with buffering disabled on the S3 API host.
-- **Scope credentials per app**: Issue service account keys restricted to specific bucket ARNs instead of sharing root credentials.
-- **Force path-style access in SDKs**: Set `forcePathStyle(true)` in AWS SDK clients so requests hit `https://s3.example.com/<bucket>`.
-- **Keep secondary backups**: Mirror `/data` off the primary host disk and prune old snapshots automatically.
+- [ ] `--console-address ":9001"` is pinned in `docker-compose.yml`, and ports `9000` and `9001` are routed to separate NPM subdomains.
+- [ ] **Websockets Support** is enabled on the console host, while `client_max_body_size 0;` and buffering overrides are set on the S3 API host.
+- [ ] Applications use bucket-scoped service account keys (never root credentials) with `forcePathStyle(true)` enabled in SDK clients.
+- [ ] Secondary off-disk backups mirror `/data` on a schedule and prune expired snapshots (pair with [shared MariaDB and Redis backups](/en/posts/mariadb-redis-homelab-shared-database-cache/) if archiving DB dumps here).
+
+### References
+
+{% linkpreview "https://docs.aws.amazon.com/cli/latest/userguide/cli-services-s3.html" %}
+{% linkpreview "https://garagehq.deuxfleurs.fr/" %}

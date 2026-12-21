@@ -20,40 +20,30 @@ Pairing **visual dashboards** with **threshold-based alerting** closes that loop
 
 ```mermaid
 flowchart TD
-    subgraph StorageTier["Metrics Storage"]
-        PROM["Prometheus TSDB (:9090)"]
-    end
-
-    subgraph VisualizationTier["Grafana"]
-        DS["Prometheus Datasource (Provisioned)"]
-        DASH["Dashboards (Host, MariaDB, Redis)"]
-        ENGINE["Unified Alerting (1m eval)"]
-    end
-
-    subgraph IngressTier["External Access"]
-        NPM["Nginx Proxy Manager (grafana.namju.kim)"]
-        USER["Browser"]
-    end
-
-    subgraph NotificationTier["Contact Points"]
-        TG["Telegram Bot API"]
-        DC["Discord Webhook"]
-    end
-
-    USER -->|"HTTPS"| NPM
-    NPM -->|"Reverse proxy (SSL/WS)"| DASH
-
-    PROM -->|"HTTP API"| DS
-    DS --> DASH
-    DS --> ENGINE
-
-    ENGINE -->|"Threshold breach"| TG
-    ENGINE -->|"Fan-out alert"| DC
+    USER["Browser"] -->|"HTTPS"| NPM["Nginx Proxy Manager"]
+    NPM -->|"SSL / WebSocket proxy"| DASH["Grafana Dashboards"]
+    PROM["Prometheus TSDB (:9090)"] -->|"PromQL queries"| DASH
+    PROM -->|"1m rule evaluation"| ENGINE["Grafana Unified Alerting"]
+    ENGINE -->|"Threshold breach"| NOTIFY["Telegram / Discord Alerts"]
 ```
 
 Grafana queries Prometheus over the internal Docker network, renders interactive panels, and evaluates alert rules on a schedule before dispatching notifications to Telegram and Discord.
 
-When shouldn't you use Grafana Unified Alerting? If you already run a dedicated Alertmanager cluster with complex inhibition rules and PagerDuty routing, keep your alert logic in Alertmanager. For a single-node homelab, Grafana's built-in alerting eliminates an extra container and config format.
+### Grafana Unified Alerting vs. Prometheus Alertmanager
+
+Before wiring up alert rules, it helps to compare Grafana's built-in alerting against running a standalone Prometheus Alertmanager container:
+
+| Dimension | Grafana Unified Alerting | Prometheus Alertmanager |
+| :--- | :--- | :--- |
+| **Container footprint** | Built into the Grafana container | Requires an extra Alertmanager container |
+| **Supported datasources** | Evaluates across Prometheus, Loki, SQL, and more | Focused on Prometheus (and compatible TSDB) alerts |
+| **Rule and route management** | Web UI plus YAML provisioning | Declarative YAML (`alertmanager.yml`, `rules.yml`) |
+| **Inhibition and routing** | Basic notification policies and silences | Rich inhibition, grouping, and deduplication at cluster scale |
+| **Best fit** | Single-node homelabs and small teams wanting one UI | Multi-cluster production setups with PagerDuty on-call rotations |
+
+### When not to use Grafana Unified Alerting
+
+When shouldn't you use Grafana Unified Alerting? If you already run a dedicated Alertmanager cluster with complex inhibition rules, label-based routing trees, and PagerDuty escalation policies managed in Git, splitting alert logic into Grafana adds a second source of truth. For a single-node homelab, however, Grafana's built-in alerting eliminates an extra container and lets you inspect the exact graph panel alongside the rule that fired.
 
 ## Provisioning the Prometheus datasource as code
 
@@ -94,7 +84,7 @@ Building panels from scratch takes hours. The Grafana community maintains battle
 | **MySQL / MariaDB Overview** | `7362` | QPS, active threads (`Threads Connected`), slow query trends, InnoDB buffer pool hit ratio |
 | **Redis Exporter Dashboard** | `11835` | `used_memory`, `mem_fragmentation_ratio`, cache hit rate, commands/sec, client connections |
 
-Together, these three dashboards cover the entire homelab stack from bare-metal hardware up through MariaDB and Redis.
+Together, these three dashboards cover the entire homelab stack from bare-metal hardware up through MariaDB and Redis. One detail to check after importing is the datasource variable dropdown at the top of each dashboard: community templates sometimes pin an older label selector (such as `job="node"` instead of `job="node-exporter"`), so verify that every panel populates rather than showing `No data`.
 
 ## Docker Compose and environment setup
 
@@ -261,6 +251,8 @@ Go to **Alerting > Alert rules > New alert rule** and start with two baseline ru
 - **Evaluation**: Every `1m`, **Pending period**: `1m`
 - **Why 1 minute?** Once free disk space drops under 10%, you want immediate notice before container logs or database writes lock up the Docker daemon.
 
+Also configure a **No data / Error handling** state on both rules (for example, `Alerting` or `Keep Last State` depending on how you treat maintenance reboots). If Prometheus or `node-exporter` goes down silently, a rule set to `OK` on `NoData` will hide the outage instead of paging you.
+
 ## Importing the dashboards and final checklist
 
 Log in to `https://grafana.namju.kim` with your admin account:
@@ -272,9 +264,15 @@ Log in to `https://grafana.namju.kim` with your admin account:
 
 Before calling the setup done, run through this quick checklist:
 
-- **Provisioned datasource**: Confirm `Prometheus` appears automatically with `editable: false` after a container recreate.
-- **Public sign-up disabled**: Verify `GF_USERS_ALLOW_SIGN_UP=false` is active before exposing the domain.
-- **WebSockets enabled**: Check the browser console on a live dashboard to confirm zero WebSocket errors.
-- **Tested alert delivery**: Send a test notification to both Telegram and Discord, and tune pending periods so routine builds don't page you.
+- [ ] **Provisioned datasource**: Confirm `Prometheus` appears automatically with `editable: false` after a container recreate.
+- [ ] **Public sign-up disabled and Root URL set**: Verify `GF_USERS_ALLOW_SIGN_UP=false` and `GF_SERVER_ROOT_URL` match your HTTPS domain before exposing Grafana externally.
+- [ ] **WebSockets enabled**: Check the browser console on a live dashboard to confirm zero `WebSocket connection failed` errors.
+- [ ] **Tested alert delivery**: Send a test notification to both Telegram and Discord, and tune pending periods so routine builds don't page you.
 
 With time-series metrics and alerting covered, the other half of homelab observability is centralized log search—which I set up using a lightweight [Docker ELK stack](/en/posts/docker-elk-centralized-log-management-kibana/).
+
+### References
+
+{% linkpreview "https://grafana.com/docs/grafana/latest/administration/provisioning/" %}
+
+{% linkpreview "https://grafana.com/docs/grafana/latest/alerting/" %}

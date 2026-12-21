@@ -93,9 +93,12 @@ docker compose exec -T postgres psql -U shopuser -d shop -c "SELECT * FROM produ
 
 `down -v` 없이 새 시드 파일을 추가하면 반영되지 않으며, 반대로 `down -v`를 실행하면 기존 로컬 데이터가 모두 초기화됩니다.
 
+> 주의: `docker compose down -v`는 PostgreSQL 볼륨(`shop_pg`)만 지우는 것이 아니라 같은 `compose.yaml`에 선언된 **모든 Named Volume**(예: Redis 스냅샷, 로컬 Object Storage 데이터)을 한꺼번에 삭제합니다. 특정 DB 볼륨만 비워야 한다면 `docker compose stop postgres && docker compose rm -f postgres && docker volume rm <프로젝트명>_shop_pg`처럼 대상을 한정하는 편이 안전합니다.
+{: .prompt-warning }
+
 ## 멱등 시드 패턴과 Flyway·Spring 연동 경계
 
-시드 스크립트를 수동 재실행하거나 Spring Boot 초기화와 함께 쓸 때는 `INSERT ... ON CONFLICT DO NOTHING`(또는 `DO UPDATE`)으로 **멱등성(Idempotency)**을 보장해야 중복 키 오류를 막을 수 있습니다. 자동 증가 시퀀스(`SERIAL`/`IDENTITY`)에 명시적 ID를 넣었다면 다음처럼 시퀀스 값도 함께 보정해 줍니다.
+시드 스크립트를 수동 재실행하거나 Spring Boot 초기화와 함께 쓸 때는 `INSERT ... ON CONFLICT DO NOTHING`(또는 `DO UPDATE`)으로 **멱등성(Idempotency)**을 보장해야 중복 키 오류를 막을 수 있습니다. 자동 증가 시퀀스(`SERIAL`/`IDENTITY`)에 명시적 ID를 넣었다면 다음처럼 시퀀스 값도 함께 보정해 주어야 이후 애플리케이션이 첫 `INSERT`를 보낼 때 `duplicate key value violates unique constraint` 오류가 나지 않습니다.
 
 ```sql
 SELECT setval(
@@ -104,6 +107,14 @@ SELECT setval(
   true
 );
 ```
+
+로컬 개발과 배포 파이프라인에서는 데이터 성격에 따라 초기화 도구를 분리해 선택합니다.
+
+| 초기화 방식 | 실행 시점 | 적합한 데이터 | 한계 |
+| :--- | :--- | :--- | :--- |
+| **`initdb.d`** | 데이터 디렉터리가 비어 있는 최초 1회 | 로컬 개발용 초기 계정·간단한 더미 행 | 기존 볼륨에 추가된 SQL을 자동 반영하지 않음 |
+| **Flyway / Liquibase** | 배포·기동 시 버전 이력 테이블 대조 후 순차 실행 | 운영·스테이징 스키마 DDL과 필수 기준 데이터 | 로컬 더미 데이터까지 섞으면 운영 DB 오염 위험 |
+| **Spring Boot 시더 (`CommandLineRunner` 등)** | 특정 프로파일(`local`) 기동 시 멱등 실행 | 도메인 로직·비밀번호 인코더를 거쳐야 하는 테스트 데이터 | 단순 정적 테이블 초기화에는 코드 작성이 번거로움 |
 
 - **단순 로컬 더미 데이터**: `initdb.d` + `docker compose down -v` 조합이 빠르고 가볍습니다.
 - **버전 관리가 필요한 스키마·시드**: [Docker Compose depends_on과 healthcheck를 활용한 서비스 기동 순서 제어](/posts/docker-compose-depends-on-healthy/)의 Flyway 체이닝이나 [Spring Boot와 Docker Compose로 멱등 시드 데이터 구성하기](/posts/spring-boot-docker-compose-idempotent-seed-data/) 패턴을 사용합니다.
@@ -155,15 +166,26 @@ Syncing service "web" after 1 changes were detected
 <h1>hello v2</h1>
 ```
 
-단순 Bind Mount와 달리 `develop.watch`는 `.dockerignore` 규칙을 존중하고 필요한 경로만 선별 동기화하므로, `node_modules`나 `build/` 같은 대용량 디렉터리가 macOS VirtioFS 성능을 떨어뜨리는 문제를 줄일 수 있습니다. 반대로 컴파일이 필요한 JVM 백엔드 서비스는 컨테이너 안에서 `watch`로 매번 빌드하기보다 호스트 IDE에서 실행하고 DB·캐시만 Compose로 분리하는 편이 여전히 빠릅니다.
+단순 Bind Mount와 달리 `develop.watch`는 `.dockerignore` 규칙을 존중하고 필요한 경로만 선별 동기화하므로, `node_modules`나 `build/` 같은 대용량 디렉터리가 macOS VirtioFS 성능을 떨어뜨리는 문제를 줄일 수 있습니다.
+
+## 언제 initdb.d와 Compose Watch를 쓰지 말아야 하는가
+
+두 기능 모두 로컬 개발 편의 도구이며, 적용 경계를 넘기면 오히려 유지보수 비용이 커집니다.
+
+- **증분 스키마 변경에 `initdb.d`를 쓰지 않습니다**: 팀원이 PR마다 `03-add-column.sql`, `04-index.sql`을 `initdb.d`에 쌓기 시작하면, 매번 다른 팀원의 로컬 DB를 `down -v`로 밀지 않는 한 스키마 불일치가 누적됩니다. 스키마 진화는 반드시 Flyway나 Liquibase 같은 버전 마이그레이션 도구에 맡깁니다.
+- **컴파일 비용이 큰 JVM 백엔드 앱에는 `develop.watch`를 쓰지 않습니다**: Java·Kotlin 프로젝트는 파일 하나를 고칠 때마다 컨테이너 내부에서 Gradle 빌드와 컨테이너 교체를 반복하는 것보다, PostgreSQL·Redis 같은 인프라만 Compose로 띄우고 애플리케이션은 호스트 IDE(IntelliJ IDEA 등)에서 직접 실행·디버깅하는 편이 피드백 루프가 훨씬 빠릅니다.
+- **운영 배포 파이프라인에 `develop.watch`나 더미 시드를 포함하지 않습니다**: `develop` 블록은 로컬 개발 전용이며, 운영 환경의 정적 파일이나 설정 변경은 불변 이미지 재빌드와 CI/CD 배포 절차를 거쳐야 합니다.
 
 ## 운영 및 로컬 초기화 체크리스트
 
-- **시드 SQL은 읽기 전용(`:ro`) 마운트**: `./initdb:/docker-entrypoint-initdb.d:ro`로 컨테이너가 호스트 SQL 파일을 덮어쓰지 못하게 합니다.
-- **초기화 명령을 Makefile·스크립트로 문서화**: `make db-reset`에 `docker compose down -v && docker compose up -d --wait`를 묶어 팀원이 볼륨 잔존으로 혼동하지 않게 합니다.
-- **프로덕션 DB에 `initdb.d` 시드 금지**: 더미 계정·테스트 데이터 파일은 프로덕션 이미지나 운영 배포 매니페스트에서 완전히 분리합니다.
+로컬 시드 초기화와 Compose Watch를 팀 저장소에 도입할 때는 아래 네 가지를 기준으로 점검합니다.
+
+- [ ] **시드 SQL은 읽기 전용(`:ro`) 마운트**: `./initdb:/docker-entrypoint-initdb.d:ro`로 컨테이너가 호스트 SQL 파일을 덮어쓰지 못하게 합니다.
+- [ ] **명시적 PK 삽입 후 시퀀스 동기화**: `INSERT ... ON CONFLICT DO NOTHING`과 함께 `setval(pg_get_serial_sequence(...))`을 포함해 이후 앱의 첫 `INSERT` 충돌을 막습니다.
+- [ ] **초기화 명령을 Makefile·스크립트로 문서화**: `make db-reset`에 볼륨 초기화와 `docker compose up -d --wait`를 묶어 팀원이 볼륨 잔존으로 혼동하지 않게 합니다.
+- [ ] **프로덕션 이미지·매니페스트에서 시드와 `develop` 블록 분리**: 더미 계정·테스트 데이터 SQL과 `develop.watch` 설정이 운영 배포 경로에 섞이지 않도록 구성 파일을 분리합니다.
 
 ## 참고 자료
 
-- [Docker Hub — Official PostgreSQL Image (`Initialization scripts`)](https://hub.docker.com/_/postgres)
-- [Docker 공식 문서 — Use Compose Watch (`develop.watch`)](https://docs.docker.com/compose/how-tos/file-watch/)
+{% linkpreview "https://hub.docker.com/_/postgres" %}
+{% linkpreview "https://docs.docker.com/compose/how-tos/file-watch/" %}

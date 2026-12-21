@@ -25,7 +25,23 @@ mermaid: true
 2. **데이터 외부 유출 및 보안 우려**: 사내 내부 API 토큰, 서버 접속 키, 민감한 페이로드가 제3자 클라우드 서버를 경유해야 합니다.
 3. **복잡한 로직 및 커스텀 코드 실행의 제약**: JavaScript(Node.js)나 Python 스크립트를 자유롭게 실행하고 외부 라이브러리를 바인딩하는 데 제약이 큽니다.
 
-**n8n(nodemation)**은 페어코드 라이선스(Fair-code) 기반의 강력한 오픈소스 워크플로우 자동화 도구입니다. 400여 개 이상의 풍부한 노드 연동을 기본 지원하며, 자체 호스팅 환경에서는 실행 횟수나 워크플로우 개수에 제약 없이 무제한으로 파이프라인을 구동할 수 있습니다.
+**n8n(nodemation)**은 페어코드 라이선스(Fair-code) 기반의 워크플로우 자동화 도구입니다. 400여 개 이상의 노드 연동을 기본 지원하며, 자체 호스팅 환경에서는 실행 횟수나 워크플로우 개수에 제약 없이 파이프라인을 구동할 수 있습니다.
+
+### 1.1. n8n 셀프호스팅 vs GitHub Actions vs Zapier/Make 비교
+
+자동화 도구를 고를 때는 이벤트 트리거 방식, 비밀값 보관 위치, 유지보수 부담을 함께 비교해야 합니다.
+
+| 비교 항목 | n8n 셀프호스팅 (Docker + PostgreSQL) | GitHub Actions (Cron / Webhook) | 클라우드 SaaS (Zapier / Make) |
+| :--- | :--- | :--- | :--- |
+| **실행 횟수 제한** | 무제한 (호스트 CPU/RAM 한도 내) | 무료 티어 월간 분(Minutes) 제한 | 태스크·오퍼레이션 단위 과금 |
+| **데이터·토큰 보관** | 로컬 홈랩·사설 네트워크 내부 유지 | GitHub 클라우드 러너(또는 셀프호스티드 러너) | 제3자 SaaS 클라우드 경유 |
+| **실시간 웹훅·비주얼 편집** | 상시 대기 웹훅 + 노드 캔버스 UI | `repository_dispatch` 등 제한적, YAML 코드 중심 | 웹훅 + 노코드 UI |
+| **커스텀 코드·내부망 접근** | JS/Python Code 노드, 내부 Docker 서비스 직접 호출 | 코드 자유도 높음, 내부망 접근은 별도 터널 필요 | 제한적이거나 상위 유료 플랜 필요 |
+| **운영 부담** | 이미지 업데이트, DB 백업, 리버스 프록시 관리 | 러너 관리 불필요 (YAML 유지보수만) | 없음 |
+
+### 1.2. 언제 n8n을 쓰지 말아야 하는가
+
+초당 수천 건을 처리해야 하는 초저지연 이벤트 스트리밍이나, Git 코드 리뷰와 단위 테스트(CI)로 엄격하게 검증해야 하는 핵심 비즈니스 로직이라면 n8n 대신 전용 백엔드 워커나 메시지 브로커로 구현하는 편이 맞습니다. 반대로 Git 저장소 빌드·배포 자동화처럼 CI/CD와 밀결합된 작업은 GitHub Actions에 맡기고, n8n은 웹훅 수신·알림 라우팅·외부 SaaS 연동 같은 운영 글루(Glue) 파이프라인에 집중시키는 것이 유지보수에 유리합니다.
 
 ---
 
@@ -192,8 +208,8 @@ proxy_set_header Host $host;
 컨테이너 기동 후 브라우저에서 `https://n8n.example.com`에 접속하여 초기 관리자 계정을 생성합니다. 이후 홈서버 모니터링 시스템에서 실패 이벤트를 전송받아 처리하는 실무 자동화 파이프라인을 구성합니다.
 
 ```mermaid
-flowchart LR
-    Hook["Webhook 노드\n(POST /webhook/server-alert)"] --> Check{"IF 노드\n(status == 'DOWN')"}
+flowchart TD
+    Hook["Webhook 노드<br/>(POST /webhook/server-alert)"] --> Check{"IF 노드<br/>(status == 'DOWN')"}
     Check -->|"True (장애 발생)"| Tele["Telegram 노드<br/>(당직자 긴급 알림 전송)"]
     Check -->|"False (정상 복구)"| Notion["Notion 노드<br/>(점검 로그 DB 기록)"]
     Tele --> Notion
@@ -238,37 +254,30 @@ flowchart LR
 
 ---
 
-## 6. 💡 차세대 자동화: MCP(Model Context Protocol) 지원과 AI 기반 워크플로우 구축
+## 6. AI 기반 워크플로우 구축과 MCP(Model Context Protocol) 연동
 
-과거의 워크플로우 자동화는 사람이 웹 캔버스 위에서 수십 개의 노드를 마우스로 일일이 끌어다 놓고 복잡한 JSON 경로(`$json.body...`)를 손수 매핑해야 했습니다. 하지만 최신 n8n 환경에서는 **MCP(Model Context Protocol)** 지원과 AI 에이전트 기능 덕분에 이러한 구축 패러다임이 완전히 바뀌었습니다.
+과거의 워크플로우 자동화는 사람이 웹 캔버스 위에서 수십 개의 노드를 마우스로 일일이 끌어다 놓고 복잡한 JSON 경로(`$json.body...`)를 손수 매핑해야 했습니다. 최근 n8n은 **MCP(Model Context Protocol)** 지원과 AI 에이전트 기능을 결합해 반복적인 노드 배선 부담을 크게 줄였습니다.
 
-### 6.1 사람이 플로우를 다 만들 필요가 없는 이유
-1. **n8n AI Workflow Builder (자연어 생성)**:
-   - n8n 캔버스 상단에서 *"GitHub Webhook을 받아 릴리즈 본문을 마크다운으로 파싱한 뒤, 조건에 따라 Notion DB에 적재하고 Telegram 봇으로 알림을 보내는 파이프라인 만들어줘"*라고 자연어로 요청하면 AI가 필요한 노드 배치와 조건 분기(IF) 설정을 순식간에 자동으로 조립해 줍니다.
-2. **MCP(Model Context Protocol) 서버/클라이언트 연동**:
-   - n8n은 Anthropic이 제창한 오픈 표준인 **MCP**를 완벽하게 지원합니다.
-   - **Claude Desktop / Cursor / AI 에이전트 ➔ n8n 호출**: AI 코딩 에이전트에게 n8n MCP 서버를 연결해 두면, 에이전트가 n8n에 등록된 수많은 외부 서비스(GitHub, Slack, DB, Google Sheets 등)를 자신의 '도구(Tool)'로 인식하여 스스로 n8n 워크플로우를 트리거하고 결과를 수집합니다.
-   - **n8n 내부의 MCP Tool 노드**: n8n의 AI Agent 노드 안에 다양한 MCP 서버(예: 로컬 파일시스템 탐색, 브라우징, DB 쿼리 등)를 장착하여 자율적으로 작업을 완수하는 자율 에이전트 파이프라인을 구성할 수 있습니다.
+### 6.1. 자연어 생성과 MCP 연동 흐름
+1. **자연어 기반 워크플로우 초안 작성**:
+   - 트리거, 파싱 규칙, 목적지("GitHub Webhook을 받아 릴리즈 본문을 마크다운으로 정리한 뒤 Notion DB에 적재하고 Telegram으로 알림")를 자연어로 설명해 초기 노드와 IF 분기 구조를 빠르게 구성할 수 있습니다.
+2. **MCP(Model Context Protocol) 서버·클라이언트 연동**:
+   - **AI 코딩 에이전트 → n8n 호출**: Claude Desktop이나 IDE 에이전트에 n8n MCP 서버를 연결하면, n8n에 등록된 GitHub·Slack·DB·Notion 자동화를 에이전트가 호출 가능한 도구(Tool)로 인식합니다.
+   - **n8n 내부의 MCP Tool 노드**: n8n의 AI Agent 노드 안에 외부 MCP 서버(로컬 파일 탐색, 브라우저 자동화, DB 조회 등)를 연결해 다단계 자율 작업 파이프라인을 구성할 수 있습니다.
 
 ```mermaid
-flowchart LR
-    Prompt["개발자 자연어 프롬프트\n('새 배포 발생 시 노션 적재 후 슬랙 알림')"] --> Agent["AI 코딩 에이전트\n(Claude / Cursor / IDE)"]
-    Agent -->|"MCP Protocol 호출"| N8N_MCP["n8n MCP Server API"]
-    N8N_MCP -->|"워크플로우 자동 생성 & 노드 연결"| Flow["완성된 n8n 파이프라인"]
-    Flow -->|"실행 및 데이터 처리"| Services["GitHub / Notion / Telegram"]
-    classDef ai fill:#f3e5f5,stroke:#8e24aa,stroke-width:2px;
-    classDef n8n fill:#e8f4fd,stroke:#2b7de9,stroke-width:2px;
-    classDef ext fill:#eef9f0,stroke:#2e7d32,stroke-width:2px;
-    class Prompt,Agent ai;
-    class N8N_MCP,Flow n8n;
-    class Services ext;
+flowchart TD
+    Prompt["개발자 자연어 프롬프트<br/>(배포 이벤트 -> Notion 적재 + 알림)"] --> Agent["AI 코딩 에이전트<br/>(Claude / Cursor / IDE)"]
+    Agent -->|"MCP Tool 호출"| N8N_MCP["n8n MCP Server API"]
+    N8N_MCP -->|"워크플로우 생성 및 트리거"| Flow["n8n 워크플로우 파이프라인"]
+    Flow -->|"외부 연동 실행"| Services["GitHub / Notion / Telegram"]
 ```
 
-결과적으로 개발자는 세부적인 노드 파라미터와 씨름할 필요 없이, **상위 비즈니스 로직과 데이터 요구사항만 AI 에이전트에 지시**함으로써 수 분 만에 견고한 엔터프라이즈급 자동화 파이프라인을 구축할 수 있습니다.
+물론 인증 정보, 에러 분기, API 레이트 리밋 검토는 여전히 사람이 확인해야 하지만, 반복적인 노드 연결 작업을 줄여 이벤트 계약과 장애 처리 설계에 집중할 수 있습니다.
 
 ---
 
-## 7. 운영 유지보수 및 실행 이력 가지치기(Pruning)
+## 7. 실행 이력 가지치기, 운영 함정 및 정리
 
 수백 개의 워크플로우가 하루에도 수천 번씩 실행되면 PostgreSQL 데이터베이스의 용량이 급격히 증가합니다.
 
@@ -283,15 +292,25 @@ Docker Compose 환경 변수에서 다음 옵션을 설정해 두면 오래된 �
 수동으로 컨테이너를 업데이트할 때는 데이터 볼륨이 보존되도록 아래 명령을 통해 새 이미지를 가져와 재기동합니다.
 
 ```bash
-# 최신 n8n 이미지 다운로드 및 컨테이너 무중단 롤링 업데이트
+# 최신 n8n 이미지 다운로드 및 컨테이너 롤링 업데이트
 docker compose pull
 docker compose up -d --remove-orphans
 ```
 
----
+> **운영 함정 주의:** 외부에 공개되는 `/webhook/*` 경로는 기본 상태에서 별도 인증 없이 `POST` 요청을 수락합니다. Nginx Proxy Manager로 도메인을 열어두었다면 Webhook 노드에 Header Auth나 HMAC 서명 검증을 반드시 추가해야 합니다. 또한 `:latest` 태그로 메이저 버전을 바로 올리면 DB 스키마 마이그레이션 이후 롤백이 어려울 수 있으므로, 업그레이드 전 `./data/postgres` 백업을 선행하는 습관이 필요합니다.
+{: .prompt-warning }
 
-## 8. 마치며
+운영 전환 전 아래 체크리스트를 최종 확인합니다.
 
-n8n을 도커와 PostgreSQL 조합으로 홈랩에 셀프호스팅하면, 외부 SaaS의 비용이나 데이터 유출 걱정 없이 완벽하게 격리된 환경에서 다양한 자동화 시나리오를 구현할 수 있습니다.
+- [ ] **암호화 키 외부 백업**: `N8N_ENCRYPTION_KEY`를 서버 외부의 비밀번호 관리자에 안전하게 백업했는가?
+- [ ] **웹훅 도메인 및 WebSocket 일치**: `WEBHOOK_URL`이 NPM의 공개 HTTPS 도메인과 일치하고 `Websockets Support`가 활성화되어 있는가?
+- [ ] **실행 이력 자동 정리 설정**: `EXECUTIONS_DATA_PRUNE=true`와 `EXECUTIONS_DATA_MAX_AGE=168`로 PostgreSQL 용량 폭증을 막았는가?
+- [ ] **PostgreSQL 격리 및 웹훅 인증**: PostgreSQL `5432` 포트를 호스트에 미노출 상태로 유지하고, 외부 호출용 Webhook 노드에 Header Auth 또는 서명 검증을 적용했는가?
 
-특히 Webhook 노드와 NPM의 리버스 프록시 웹소켓 연결을 올바르게 매핑해 두면 깃허브 액션, 홈서버 모니터링, 메시징 봇을 유기적으로 엮어내는 훌륭한 이벤트 허브 역할을 수행하게 됩니다.
+n8n 웹훅 파이프라인을 준비했다면, 장애를 감지해 이 웹훅을 자동으로 호출해 줄 경량 모니터링 도구로 [Uptime Kuma 서비스 모니터링 및 상태 페이지 구축](/posts/uptime-kuma-service-monitoring-status-page/)을 함께 연결해 볼 수 있습니다.
+
+### 참고 자료
+
+{% linkpreview "https://docs.n8n.io/hosting/installation/docker/" %}
+
+{% linkpreview "https://docs.n8n.io/hosting/configuration/environment-variables/" %}

@@ -83,7 +83,9 @@ Linux 서버에서 `ufw default deny incoming`으로 80·443 포트만 열어 �
 sudo iptables -I DOCKER-USER -i eth0 -m conntrack --ctstate NEW ! -s 10.0.0.0/8 -j DROP
 ```
 
-`-m conntrack --ctstate NEW` 조건을 빠뜨리면 컨테이너가 외부 API로 먼저 보낸 요청의 응답 패킷까지 드롭되어 아웃바운드 통신이 끊기므로 반드시 함께 지정해야 합니다. 또한 `-p`가 IPv6(`::`)에도 바인딩되는 환경에서는 `ip6tables`의 `DOCKER-USER` 체인도 별도로 설정해야 합니다.
+> **주의: `--ctstate NEW` 누락과 IPv6(`ip6tables`) 사각지대**
+> `DOCKER-USER` 규칙에서 `-m conntrack --ctstate NEW` 조건을 빠뜨리면 컨테이너가 외부 API나 패키지 저장소로 먼저 보낸 요청의 응답(`ESTABLISHED,RELATED`) 패킷까지 모두 드롭되어 아웃바운드 통신이 끊깁니다. 또한 위 `docker inspect` 결과처럼 호스트 IP를 생략한 `-p`는 IPv6(`::`)에도 동시에 바인딩되므로, IPv6가 활성화된 Linux 서버에서는 `ip6tables`의 `DOCKER-USER` 체인도 함께 설정해야 방화벽 구멍이 남지 않습니다.
+{: .prompt-warning }
 
 ## --network host 모드의 동작과 트레이드오프
 
@@ -97,16 +99,19 @@ sudo iptables -I DOCKER-USER -i eth0 -m conntrack --ctstate NEW ! -s 10.0.0.0/8 
 | **UFW `INPUT` 규칙 적용** | 로컬 한정이라 안전 | **우회됨** (`DOCKER-USER` 필요) | **정상 적용** (호스트 `INPUT` 통과) |
 | **Docker Desktop 지원** | 지원 | 지원 | 기본 미지원 (Linux VM 호스트 공유, 별도 옵션 필요) |
 
-`--network host`는 초당 수십만 패킷을 처리하는 모니터링 에이전트(`node_exporter`), 대규모 포트 범위가 필요한 WebRTC/RTP 미디어 서버, NAT 오버헤드를 없애야 하는 Linux 전용 고성능 프록시에서만 제한적으로 사용합니다. 일반 Spring Boot 백엔드나 DB 컨테이너에는 격리와 포트 재매핑 유연성이 떨어지므로 권장하지 않습니다.
+**언제 `--network host`를 쓰지 말아야 하는가**를 분명히 두어야 합니다. 일반 Spring Boot API나 PostgreSQL·Redis 컨테이너에 `--network host`를 걸면 컨테이너 간 격리가 사라지고, 같은 포트를 쓰는 두 버전을 동시에 띄우는 블루/그린 배포나 로컬 멀티 인스턴스 테스트가 불가능해집니다. 게다가 macOS·Windows Docker Desktop에서는 컨테이너가 호스트 OS가 아닌 내부 Linux VM의 네트워크를 공유하므로 개발 환경과 운영 환경의 동작이 달라집니다. `--network host`는 초당 수십만 패킷을 처리하는 모니터링 에이전트(`node_exporter`), 대규모 동적 포트 범위가 필요한 WebRTC/RTP 미디어 서버, NAT 오버헤드를 없애야 하는 Linux 전용 고성능 프록시에서만 제한적으로 사용합니다.
 
 ## 실무 포트 바인딩 점검 체크리스트
 
-- **내부 전용 DB·캐시는 `-p` 자체를 생략**: 같은 사용자 정의 브리지 안의 앱 컨테이너만 접근한다면 호스트에 포트를 열 필요가 없습니다.
-- **로컬·프록시 뒷단 서비스는 `127.0.0.1:` 명시**: `-p 8080:8080` 대신 `-p 127.0.0.1:8080:8080`을 기본 습관으로 고정합니다.
-- **Linux 운영 서버 방화벽 점검**: 배포 후 `ss -tlnp`와 외부 호스트에서의 포트 스캔으로 의도하지 않은 `0.0.0.0` 바인딩이 없는지 확인합니다. 컨테이너 내부 네트워크 네임스페이스에서 실제 리스닝 포트와 패킷을 추적하는 방법은 [netshoot 컨테이너를 활용한 Docker 네트워크 패킷 분석 및 디버깅](/posts/docker-network-debugging-netshoot/)에서 이어집니다.
+배포 후에는 `ss -tlnp`와 외부 호스트에서의 포트 스캔으로 의도하지 않은 `0.0.0.0` 바인딩이 없는지 확인합니다. 컨테이너 내부 네트워크 네임스페이스에서 실제 리스닝 포트와 패킷을 추적하는 방법은 [netshoot 컨테이너를 활용한 Docker 네트워크 패킷 분석 및 디버깅](/posts/docker-network-debugging-netshoot/)에서 이어집니다.
 
-## 참고 자료
+컨테이너 네트워크 설정을 운영에 반영하기 전에 아래 네 가지를 점검합니다.
 
-- [Docker 공식 문서 — Dockerfile `EXPOSE` 레퍼런스](https://docs.docker.com/reference/dockerfile/#expose)
-- [Docker 공식 문서 — Packet filtering and firewalls (`DOCKER-USER` chain)](https://docs.docker.com/engine/network/packet-filtering-firewalls/)
-- [Docker 공식 문서 — Host network driver (`--network host`)](https://docs.docker.com/engine/network/drivers/host/)
+- [ ] 같은 사용자 정의 브리지 내부의 앱만 접근하는 DB·Redis·메시지 브로커 컨테이너에서 불필요한 `-p` 포트 게시를 제거했는가?
+- [ ] 호스트 로컬이나 리버스 프록시(Nginx, Caddy) 뒷단에서 받는 서비스에 `-p 8080:8080` 대신 `-p 127.0.0.1:8080:8080`으로 루프백 IP를 명시했는가?
+- [ ] 외부 트래픽을 직접 받아야 하는 Linux 서버에서 `DOCKER-USER` 체인(`iptables` 및 IPv6 사용 시 `ip6tables`)에 `-m conntrack --ctstate NEW` 기반 허용 규칙을 적용했는가?
+- [ ] 배포 직후 호스트에서 `ss -tlnp`와 `docker ps`로 의도하지 않은 `0.0.0.0` 또는 `::` 바인딩이 열려 있지 않은지 검증했는가?
+
+{% linkpreview "https://docs.docker.com/reference/dockerfile/#expose" %}
+{% linkpreview "https://docs.docker.com/engine/network/packet-filtering-firewalls/" %}
+{% linkpreview "https://docs.docker.com/engine/network/drivers/host/" %}

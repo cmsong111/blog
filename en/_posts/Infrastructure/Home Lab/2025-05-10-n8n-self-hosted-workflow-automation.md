@@ -30,12 +30,13 @@ Zapier and Make are usually the first tools people reach for, but hosted SaaS au
 
 **n8n** is a fair-code workflow automation engine with over 400 built-in integrations. Self-hosting it removes execution limits and keeps every API token and payload inside your own network.
 
-| Criterion | Hosted SaaS (Zapier / Make) | Self-hosted n8n (Docker + PostgreSQL) |
-| :--- | :--- | :--- |
-| **Execution limits** | Metered per task or operation | Unlimited (bounded only by host CPU/RAM) |
-| **Data residency** | Third-party cloud servers | Local homelab / private VPC |
-| **Custom code** | Limited or paid add-on | Native Code node (JS/Python) |
-| **Maintenance overhead** | Zero | Image updates, DB backups, reverse proxy |
+| Criterion | Self-hosted n8n (Docker + PostgreSQL) | GitHub Actions (Cron / Webhook) | Hosted SaaS (Zapier / Make) |
+| :--- | :--- | :--- | :--- |
+| **Execution limits** | Unlimited (bounded only by host CPU/RAM) | Monthly runner minutes quota on free tier | Metered per task or operation |
+| **Data residency** | Local homelab / private VPC | GitHub cloud runners (unless self-hosted) | Third-party cloud servers |
+| **Real-time webhooks & UI** | Always-on webhooks + visual node canvas | Limited (`repository_dispatch`), YAML-only | Webhooks + no-code UI |
+| **Custom code & LAN access** | Native JS/Python Code node, direct Docker network calls | Full code flexibility, needs tunnel for LAN | Limited or paid add-on |
+| **Maintenance overhead** | Image updates, DB backups, reverse proxy | Minimal (YAML maintenance only) | Zero |
 
 **When not to use n8n**: If you need ultra-low-latency, high-throughput event streaming (thousands of events per second) or strict version-controlled business logic tested in CI, write a dedicated service or worker instead. n8n shines for glue workflows, webhooks, and operational automation—not as a replacement for a core backend.
 
@@ -300,13 +301,20 @@ docker compose up -d --remove-orphans
 
 ### Production caveats and checklist
 
-- **Pin versions before major upgrades**: Using `:latest` is convenient in a lab, but back up `./data/postgres` before pulling a major n8n release in case a database migration cannot be rolled back.
-- **Lock down webhook endpoints**: Public `/webhook/*` URLs accept unauthenticated `POST` requests by default. Enable Header Auth or HMAC signature verification on any webhook exposed through NPM.
-- **Pre-launch checklist**:
-  - [ ] `N8N_ENCRYPTION_KEY` backed up outside the server
-  - [ ] `WEBHOOK_URL` matches the public HTTPS domain in Nginx Proxy Manager
-  - [ ] **Websockets Support** enabled on the NPM proxy host
-  - [ ] `EXECUTIONS_DATA_PRUNE=true` and `EXECUTIONS_DATA_MAX_AGE` configured
-  - [ ] PostgreSQL port `5432` stays internal to `homelab-network`
+> **Operational pitfall:** Public `/webhook/*` URLs accept unauthenticated `POST` requests by default. Always enable Header Auth or HMAC signature verification on any webhook exposed through Nginx Proxy Manager. Also avoid blindly pulling `:latest` on major releases without backing up `./data/postgres` first, because n8n database migrations cannot always be rolled back cleanly.
+{: .prompt-warning }
+
+Before putting workflows into daily use, run through these four checks:
+
+- [ ] **Encryption key backed up**: Is `N8N_ENCRYPTION_KEY` stored safely in an off-host password manager?
+- [ ] **Webhook URL and WebSockets aligned**: Does `WEBHOOK_URL` match your public HTTPS domain in NPM with **Websockets Support** turned on?
+- [ ] **Execution pruning active**: Are `EXECUTIONS_DATA_PRUNE=true` and `EXECUTIONS_DATA_MAX_AGE=168` set so PostgreSQL storage stays bounded?
+- [ ] **Database isolated and webhooks authenticated**: Does PostgreSQL port `5432` stay internal to `homelab-network`, with Header Auth or signature checks enabled on public webhooks?
 
 Once n8n is ready to receive webhooks, the natural next piece is a lightweight service monitor that detects outages and fires those webhooks in the first place—I documented my setup in [homelab uptime monitoring and status pages with Uptime Kuma](/en/posts/uptime-kuma-service-monitoring-status-page/).
+
+### References
+
+{% linkpreview "https://docs.n8n.io/hosting/installation/docker/" %}
+
+{% linkpreview "https://docs.n8n.io/hosting/configuration/environment-variables/" %}

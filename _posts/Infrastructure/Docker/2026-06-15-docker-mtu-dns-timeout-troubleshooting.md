@@ -88,6 +88,9 @@ networks:
 
 `daemon.json` 변경 후에는 `sudo systemctl restart docker`를 실행하고, Compose나 `docker network create`로 만든 기존 사용자 정의 브리지는 `driver_opts`를 추가한 뒤 네트워크를 재생성해야 새 MTU가 적용됩니다.
 
+> 주의: `/etc/docker/daemon.json`에 `"mtu": 1400`만 넣고 Docker를 재시작해도 `docker compose`가 생성하는 사용자 정의 브리지 네트워크의 MTU는 여전히 `1500`으로 남습니다. 반대로 호스트 업링크가 정상적인 `1500`인데 근거 없이 MTU를 `1280` 이하로 과도하게 낮추면 패킷 분할 수와 헤더 오버헤드가 늘어 대용량 전송 처리량이 떨어지므로, 반드시 호스트 `ip link` 값과 `ping -M do` 실측치에 맞춰 설정해야 합니다.
+{: .prompt-warning }
+
 ## 원인 2: Alpine(musl libc) DNS 병렬 쿼리와 5초 지연
 
 Alpine 이미지(`alpine:3.21`, `musl libc 1.2.5`)에서 간헐적으로 발생하는 5초 지연은 `glibc`와 다른 **`musl` DNS 리졸버 동작**에서 비롯됩니다.
@@ -121,17 +124,19 @@ Docker Engine의 사용자 정의 브리지는 `options ndots:0`을 기본으로
 | **JVM IPv4 우선 강제** (`-Djava.net.preferIPv4Stack=true`) | IPv4만 사용하는 환경에서 불필요한 `AAAA` 병렬 질의 자체를 생략 | Alpine 이미지를 유지하면서 병렬 쿼리 경합 빈도를 크게 줄임 |
 | **로컬/노드 DNS 캐시 (CoreDNS, NodeLocal DNSCache)** | `conntrack` NAT를 거치지 않는 로컬/TCP 경로로 DNS 처리 | Kubernetes 대규모 클러스터에서 표준 해법 |
 
+이미지 크기 수십 MB를 아끼는 것보다 안정적인 DNS 해석과 네이티브 라이브러리 호환성이 중요한 운영 백엔드 서비스라면, Alpine을 고집하며 리졸버 우회 옵션을 덧붙이기보다 처음부터 `debian-slim`이나 `ubuntu-noble` 기반 `glibc` 런타임 이미지를 선택하는 편이 운영 비용을 줄입니다. 특히 외부 API 호출이 잦거나 IPv6 듀얼 스택 환경에서는 Alpine `musl` 베이스를 쓰지 않는 것이 안전한 기본값입니다.
+
 ## 장애 진단 순서와 운영 체크리스트
 
-컨테이너 내부에서 통신 지연이나 멈춤이 발생했을 때 아래 순서대로 3분 안에 원인을 좁힙니다.
+컨테이너 내부에서 통신 지연이나 멈춤이 발생했을 때 아래 네 가지 점검 항목을 순서대로 확인하면 원인을 빠르게 좁힐 수 있습니다.
 
-1. **구간별 시간 분해**: `curl -w 'dns=%{time_namelookup}s tcp=%{time_connect}s tls=%{time_appconnect}s ttfb=%{time_starttransfer}s\n' -o /dev/null -s https://target/`로 지연이 `dns`(5초)인지 `tls`/`ttfb`(MTU)인지 먼저 가릅니다.
-2. **호스트 vs 컨테이너 MTU 대조**: 호스트 `ip link`의 외부 NIC MTU와 컨테이너 `eth0` MTU가 다르면 Docker `mtu` 옵션을 호스트 이하로 맞춥니다.
-3. **DF `ping` 경계 확인**: `netshoot`에서 `ping -c 1 -M do -s <MTU-28> <target>`으로 실제 경로의 최대 통과 크기를 확인합니다.
-4. **Alpine DNS 경합 대응**: `dns=5.0xxs` 패턴이 관측되면 `-Djava.net.preferIPv4Stack=true` 또는 `glibc` 기반 슬림 이미지 전환을 검토합니다.
+- [ ] **구간별 시간 분해**: `curl -w 'dns=%{time_namelookup}s tcp=%{time_connect}s tls=%{time_appconnect}s ttfb=%{time_starttransfer}s\n' -o /dev/null -s https://target/`로 지연이 `dns`(5초)인지 `tls`/`ttfb`(MTU)인지 먼저 가릅니다.
+- [ ] **호스트 vs 컨테이너 MTU 대조**: 호스트 `ip link`의 외부 NIC MTU와 컨테이너 `eth0` MTU가 다르면 `daemon.json`(기본 브리지)과 Compose `driver_opts`(사용자 정의 브리지)를 호스트 이하로 맞춥니다.
+- [ ] **DF `ping` 경계 확인**: `netshoot`에서 `ping -c 1 -M do -s <MTU-28> <target>`으로 실제 경로의 최대 통과 크기를 확인하고, 수정 후 재검증합니다.
+- [ ] **Alpine DNS 경합 대응**: `dns=5.0xxs` 패턴이 관측되면 `-Djava.net.preferIPv4Stack=true`를 적용하거나 `glibc` 기반 슬림 이미지 전환을 검토합니다.
 
 ## 참고 자료
 
-- [Docker 공식 문서 — Bridge network driver options (`com.docker.network.driver.mtu`)](https://docs.docker.com/engine/network/drivers/bridge/#options)
-- [Docker 공식 문서 — Configure the Docker daemon (`daemon.json` `mtu`)](https://docs.docker.com/reference/cli/dockerd/#daemon-configuration-file)
-- [musl libc 공식 문서 — Functional differences from glibc (DNS resolver)](https://wiki.musl-libc.org/functional-differences-from-glibc.html#Name-Resolver/DNS)
+{% linkpreview "https://docs.docker.com/engine/network/drivers/bridge/#options" %}
+{% linkpreview "https://docs.docker.com/reference/cli/dockerd/#daemon-configuration-file" %}
+{% linkpreview "https://wiki.musl-libc.org/functional-differences-from-glibc.html#Name-Resolver/DNS" %}

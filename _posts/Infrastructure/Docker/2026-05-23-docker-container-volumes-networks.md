@@ -157,6 +157,8 @@ docker rm "$lab-bind"
 
 마지막 쓰기 명령은 실습에서 `Read-only file system` 오류를 냈습니다. 빈 호스트 폴더를 연결하면 이미지에 들어 있던 파일이 가려져 문서 루트가 비어 보입니다. 이 Nginx 설정에서는 `GET /`가 HTTP 403을 반환했습니다. 마운트한 경로에서 권한 오류가 난다면 [볼륨과 바인드 마운트의 UID/GID 권한](/posts/docker-volume-bind-mount-permission/)도 확인할 수 있습니다.
 
+**언제 각 방식을 쓰지 말아야 하는가**: 데이터베이스 파일이나 업로드된 영구 데이터는 컨테이너 쓰기 계층에 두지 않습니다. 컨테이너를 교체(`docker rm` 후 재실행)하는 순간 데이터가 함께 사라지기 때문입니다. 반대로 바인드 마운트는 호스트 디렉터리 구조와 UID/GID 소유권에 강하게 결합되므로, 프로덕션 DB 볼륨이나 macOS·Windows Docker Desktop에서 I/O가 잦은 워크로드에 무작정 쓰면 권한 오류나 파일시스템 성능 저하를 겪기 쉽습니다. 호스트에서 직접 편집해야 하는 설정·개발 소스만 바인드 마운트로 두고, 앱이 관리하는 영속 상태는 이름 있는 볼륨(Named Volume)으로 분리하는 편이 안전합니다.
+
 ```bash
 docker run -d --name "$lab-empty" -p 127.0.0.1::80 \
   --mount "type=bind,src=$PWD/empty,dst=$doc_root,readonly" "$image"
@@ -192,12 +194,15 @@ Dockerfile의 `EXPOSE`는 이미지가 사용하는 포트를 기록합니다. �
 
 ```mermaid
 flowchart TD
-    Host["호스트 (curl 127.0.0.1:<port>)"] -->|"-p 127.0.0.1::80"| C["컨테이너 (web:80)"]
+    Host["호스트 (curl 127.0.0.1:PORT)"] -->|"-p 127.0.0.1::80"| C["컨테이너 (web:80)"]
     Peer["같은 브리지 컨테이너"] -->|"DNS 별칭 http://web:80"| C
-    C --- WL["쓰기 계층 (컨테이너 삭제 시 소멸)"]
-    C --- NV["Named Volume (Docker 관리 · 유지)"]
-    C --- BM["Bind Mount (호스트 경로 직접 공유)"]
+    C -->|"임시 파일 (삭제 시 소멸)"| WL["쓰기 계층"]
+    C -->|"Docker 관리 영속 저장"| NV["Named Volume"]
+    C -->|"호스트 경로 직접 공유"| BM["Bind Mount"]
 ```
+
+> **포트 바인딩 범위와 바인드 마운트 가림 주의**: `-p 8080:80`처럼 호스트 IP를 생략하면 Docker는 모든 인터페이스(`0.0.0.0`)에 포트를 게시하며, Linux 호스트에서는 방화벽(UFW 등) 규칙을 우회해 외부에 노출될 수 있습니다. 로컬에서만 접근할 서비스는 반드시 `-p 127.0.0.1:8080:80`처럼 루프백에 묶고, 컨테이너 간 통신만 필요한 백엔드는 `-p` 자체를 생략한 채 사용자 정의 브리지 네트워크 안에서만 호출해야 합니다. 또한 빈 호스트 디렉터리를 바인드 마운트하면 이미지 내부의 기존 파일이 그대로 가려져 403 오류나 실행 파일 누락으로 이어지므로 초기 파일이 필요한 경로에는 이름 있는 볼륨을 고려하십시오.
+{: .prompt-warning }
 
 컨테이너 스토리지와 네트워킹을 더 깊게 다루려면 [Docker 볼륨과 바인드 마운트 차이점 및 권한(Permission) 문제 해결](/posts/docker-volume-bind-mount-permission/), [Docker 브리지 네트워크와 DNS 기반 서비스 디스커버리 동작 원리](/posts/docker-network-bridge-service-discovery/), [Docker EXPOSE와 -p 포트 매핑 차이 및 호스트 네트워크 설정](/posts/docker-port-mapping-expose-host-network/)을 이어서 볼 수 있습니다.
 
@@ -219,8 +224,17 @@ cd "$lab_dir/.."
 rmdir -- "$lab_dir"
 ```
 
+컨테이너 스토리지와 네트워크 구성을 실무에 적용하기 전에 아래 4가지 항목을 점검합니다.
+
+- [ ] 영속 보존이 필요한 애플리케이션·DB 데이터가 컨테이너 쓰기 계층이 아닌 이름 있는 볼륨(Named Volume)에 저장되는가
+- [ ] 호스트 설정 파일이나 정적 자산을 바인드 마운트할 때 컨테이너 내부 쓰기가 불필요하다면 `readonly` 옵션을 붙였는가
+- [ ] 외부 노출이 불필요한 백엔드 컨테이너는 `-p` 게시를 생략하고 사용자 정의 브리지의 DNS 이름·별칭으로만 통신하는가
+- [ ] 로컬 전용으로 게시하는 포트에 `127.0.0.1:` 루프백 주소를 명시하고 Docker Engine 28.0.0 이상을 사용하는가
+
 ## 참고 자료
 
+{% linkpreview "https://docs.docker.com/engine/storage/" %}
+
+{% linkpreview "https://docs.docker.com/engine/network/drivers/bridge/" %}
+
 - [Docker 공식 문서 — `docker container run` 레퍼런스](https://docs.docker.com/reference/cli/docker/container/run/)
-- [Docker 공식 문서 — Manage data in Docker (Volumes & Bind mounts)](https://docs.docker.com/engine/storage/)
-- [Docker 공식 문서 — Bridge network driver & Port publishing](https://docs.docker.com/engine/network/drivers/bridge/)

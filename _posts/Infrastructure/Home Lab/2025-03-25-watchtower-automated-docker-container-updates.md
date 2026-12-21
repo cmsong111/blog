@@ -14,49 +14,47 @@ mermaid: true
 
 ---
 
-## 1. 배경: 방치되는 홈서버와 수동 업데이트의 딜레마
+## 1. 홈서버 수동 업데이트의 딜레마와 도구 비교
 
-홈서버 환경을 구축하고 나면 Nginx Proxy Manager, Cloudflare DDNS, Portainer, AdGuard Home, 각종 미디어 서버 등 10~20개가 넘는 컨테이너가 24시간 내내 상시 가동됩니다.
+홈서버 환경을 구축하고 나면 [Nginx Proxy Manager와 Cloudflare DDNS](/posts/cloudflare-ddns-nginx-proxy-manager-wildcard-ssl/), [Portainer](/posts/portainer-business-docker-container-git-stacks/), AdGuard Home, 각종 미디어 서버 등 10~20개가 넘는 컨테이너가 24시간 내내 상시 가동됩니다.
 
 하지만 운영 기간이 길어질수록 다음과 같은 딜레마에 부딪히게 됩니다.
 
 1. **보안 취약점 방치**: OpenSSL, cURL, 런타임 라이브러리의 중요 보안 취약점(CVE)이 패치된 새 이미지가 레지스트리에 릴리즈되어도, 일일이 확인하고 `docker pull`을 수행하기 귀찮아 수개월 동안 구버전 컨테이너가 방치됩니다.
-2. **무차별적 자동 업데이트의 위험성 (Breaking Change)**: 모든 컨테이너를 무턱대고 최신(`latest`) 버전으로 자동 업데이트하면, PostgreSQL이나 MariaDB 같은 데이터베이스 컨테이너의 메이저 버전이 올라가며 데이터 디렉토리 포맷이 깨지거나, 설정 파일 문법이 변경되어 서비스 전체가 다운되는 대형 사고가 발생합니다.
+2. **무차별적 자동 업데이트의 위험성 (Breaking Change)**: 모든 컨테이너를 무턱대고 최신(`latest`) 버전으로 자동 업데이트하면, PostgreSQL이나 MariaDB 같은 데이터베이스 컨테이너의 메이저 버전이 올라가며 데이터 디렉토리 포맷이 깨지거나, 설정 파일 문법이 변경되어 서비스 전체가 다운되는 사고가 발생합니다.
 3. **디스크 용량 잠식 (Dangling Images)**: 수동으로 이미지를 갱신하다 보면 이전 버전의 오래된 `<none>` 태그 이미지들이 호스트 디스크에 누적되어, 용량이 제한적인 홈서버 SSD를 가득 채우게 됩니다.
 
-이러한 문제를 해결하기 위해 필요한 것은 **"상태가 없는(Stateless) 가벼운 도구들은 주기적으로 자동 업데이트하고, 데이터가 중요한(Stateful) 데이터베이스는 건드리지 않으며, 모든 업데이트 내역을 메신저로 실시간 통보받는 스마트한 자동화 시스템"**입니다. 바로 **Watchtower**를 도입한 이유입니다.
+컨테이너 이미지 업데이트 전략을 정할 때는 **자동 교체**, **Git PR 기반 검토**, **알림 전용 감시**, **수동 갱신** 네 가지 방식을 비교해 서비스 성격에 맞게 조합하는 것이 안전합니다.
+
+| 도구 / 방식 | 동작 방식 | GitOps 호환성 | Stateful DB 안전성 | 유지보수 상태 및 적합한 용도 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Watchtower** (`nickfedor/watchtower`) | 데몬이 새 다이제스트 감지 시 즉시 풀 및 컨테이너 재생성 | 낮음 (Git 선언과 드리프트 발생) | Opt-in 라벨 제외 필수 | `containrrr` 아카이브 후 포크 유지. `:latest` 추적 Stateless 유틸리티 |
+| **Renovate** | Git 저장소의 `compose.yaml` 이미지 태그·다이제스트를 PR로 갱신 | 매우 높음 (Git이 단일 진실 공급원) | 높음 (릴리즈 노트 확인 후 머지) | 활발히 유지. Portainer GitOps·버전 핀닝 중심 스택 |
+| **Diun** | 새 이미지 릴리즈만 감지해 Discord/Slack 알림 발송 (교체 안 함) | 높음 (수동·Git 반영 결정) | 매우 높음 (자동 재시작 없음) | 활발히 유지. DB·인증 서버 등 변경 통제가 필요한 서비스 |
+| **수동 업데이트** (`docker compose pull`) | 운영자가 유지보수 시간에 직접 백업 후 명령 실행 | 보통 | 가장 높음 (백업·검증 선행) | 메이저 업그레이드가 필요한 DB·볼트 서비스 |
+
+이 글에서는 **Stateless 유틸리티만 Opt-in 라벨로 선별해 자동 갱신하고, Stateful 데이터베이스는 제외하며, 모든 교체 내역을 메신저로 통보받는** Watchtower 구성을 기준으로 정리합니다.
 
 ---
 
-## 2. Watchtower 동작 원리 및 전체 파이프라인
+## 2. Watchtower 동작 원리와 컨테이너 교체 흐름
 
 Watchtower는 도커 호스트 내부에서 작은 데몬 컨테이너로 동작하며, 지정된 스케줄에 따라 실행 중인 컨테이너들의 이미지 다이제스트(Digest SHA256)를 원격 레지스트리와 비교합니다.
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    participant Cron as Cron 스케줄러 (새벽 4시)
-    participant WT as Watchtower Daemon
-    participant Sock as Docker Engine (/var/run/docker.sock)
-    participant Reg as Docker Hub / GHCR
-    participant Discord as Discord / Telegram Webhook
-    Cron->>WT: 정기 검사 트리거 (0 0 4 * * *)
-    WT->>Sock: 실행 중인 컨테이너 목록 및 라벨 조회
-    Sock-->>WT: 라벨(enable=true) 부여된 대상 컨테이너 반환
-    
-    loop 대상 컨테이너 순회
-        WT->>Reg: 원격 이미지 해시(SHA256) 조회
-        Reg-->>WT: 최신 이미지 다이제스트 응답
-        alt 새 이미지 감지됨
-            WT->>Reg: docker pull (새 이미지 다운로드)
-            WT->>Sock: 기존 컨테이너 안전 종료 (SIGTERM)
-            WT->>Sock: 동일한 네트워크/볼륨/환경변수로 새 컨테이너 재생성 (run)
-            WT->>Sock: 이전 dangling 이미지 정리 (docker rmi)
-            WT->>Discord: 업데이트 완료 및 버전 리포트 전송
-        else 변경 없음
-            WT->>WT: 스킵 (아무 작업도 하지 않음)
-        end
-    end
+flowchart TD
+    Cron["Cron 스케줄러 (매일 04:00)"]
+    WT["Watchtower 데몬 (Opt-in 필터)"]
+    Sock["Docker Engine (/var/run/docker.sock)"]
+    Reg["원격 레지스트리 (Docker Hub / GHCR)"]
+    Hook["Discord / Telegram (Shoutrrr 알림)"]
+
+    Cron -->|"1. 정기 점검 트리거"| WT
+    WT -->|"2. enable=true 컨테이너 조회"| Sock
+    WT -->|"3. 원격 SHA256 다이제스트 비교"| Reg
+    Reg -.->|"4. 변경 시 새 이미지 풀"| WT
+    WT -->|"5. SIGTERM 종료 후 재생성 및 정리"| Sock
+    WT -->|"6. 업데이트 리포트 전송"| Hook
 ```
 
 새로운 이미지가 발견되면 Watchtower는 다음과 같은 일련의 작업을 무중단에 가깝게 자율적으로 처리합니다:
@@ -67,7 +65,7 @@ sequenceDiagram
 
 ---
 
-## 3. 1단계: 실전 `compose.yaml` 및 환경 변수 구성
+## 3. Opt-in 모드 기반 `compose.yaml` 및 알림 구성
 
 Watchtower를 배포할 때 가장 중요한 엔지니어링 결정은 **Opt-in(명시적 선택) 방식**을 채택하는 것입니다. 기본 모드인 Opt-out(모든 컨테이너 대상, 특정 컨테이너만 제외)을 사용하면 실수로 새로 올린 DB 컨테이너까지 업데이트되어 장애를 유발할 수 있습니다.
 
@@ -148,11 +146,16 @@ docker compose up -d
 
 ---
 
-## 4. 2단계: 안전한 업데이트 전략 (Opt-in 라벨 부여 가이드)
+## 4. Stateless와 Stateful 컨테이너 분류 및 도입 금지 기준
 
-`WATCHTOWER_LABEL_ENABLE=true` 옵션을 적용했으므로, 이제 아무 라벨도 붙지 않은 일반 컨테이너들은 Watchtower의 감시망에서 완전히 제외됩니다.
+`WATCHTOWER_LABEL_ENABLE=true` 옵션을 적용했으므로, 이제 아무 라벨도 붙지 않은 일반 컨테이너들은 Watchtower의 감시망에서 완전히 제외됩니다. 홈서버의 서비스들을 특성에 따라 **Stateless 서비스**와 **Stateful 서비스**로 먼저 분류한 뒤 라벨을 선별 적용해야 합니다.
 
-따라서 홈서버의 서비스들을 그 특성에 따라 **Stateless 서비스**와 **Stateful 서비스**로 명확히 분류하고 라벨을 선별 적용해야 합니다.
+| 서비스 분류 | 자동 업데이트 정책 | 대표 예시 |
+| :--- | :--- | :--- |
+| **Stateless 유틸리티** | Opt-in 허용 (`enable=true`) | Cloudflare DDNS, AdGuard Home, IT-Tools, Speedtest Tracker |
+| **인그레스 / 프록시** | 새벽 시간대 Opt-in 허용 | Nginx Proxy Manager (설정·인증서 볼륨 분리 기준) |
+| **데이터베이스** | 자동 업데이트 금지 (`enable=false`) | PostgreSQL, MariaDB, MySQL, Redis(영속화 사용 시) |
+| **보안 핵심 볼트 / 인증** | 릴리즈 노트 검토 후 수동 갱신 | Vaultwarden, Authelia, LLDAP |
 
 ### 4.1 자동 업데이트를 적극 권장하는 서비스 (Stateless)
 
@@ -183,9 +186,11 @@ labels:
 - **암호화 볼트 (Vaultwarden / Bitwarden)**:
   - 개인 비밀번호를 관리하는 핵심 서비스는 예기치 않은 버그로 인한 데이터 락다운을 방지하기 위해 릴리즈 노트를 직접 검토한 후 수동 업데이트하는 것이 안전합니다.
 
+**언제 Watchtower를 쓰지 말아야 하는가**: 모든 이미지 태그나 SHA 다이제스트를 Git 저장소에 고정(Pinning)해 두고 Renovate나 Dependabot PR을 거쳐 배포하는 엄격한 GitOps 환경에서는 Watchtower를 쓰지 않는 편이 맞습니다. Watchtower가 호스트에서 이미지를 독자적으로 교체하면 Git에 선언된 버전과 실제 실행 중인 컨테이너가 어긋나는 드리프트(Drift)가 발생하기 때문입니다. Watchtower는 `:latest`나 `:2`처럼 부동 태그(Floating Tag)를 의도적으로 추적하는 경량 스택에만 한정해 사용하는 것이 안전합니다.
+
 ---
 
-## 5. 3단계: 디스코드 & 텔레그램 실시간 알림 검증
+## 5. 1회성 수동 실행(`--run-once`) 및 알림 검증
 
 Watchtower가 정상적으로 동작하는지 확인하기 위해 새벽 4시까지 기다릴 필요는 없습니다. `--run-once` 플래그를 주어 1회성 즉시 점검을 트리거할 수 있습니다.
 
@@ -212,31 +217,28 @@ Watchtower가 도커 소켓을 스캔하여 대상 컨테이너들의 이미지�
 
 ---
 
-## 6. 4단계: Nginx Proxy Manager 환경 연동 시 주의사항
+## 6. 운영 함정, 점검 체크리스트 및 참고 자료
 
-Nginx Proxy Manager(NPM) 자체를 Watchtower 자동 업데이트 목록에 포함했을 때 고려해야 할 엔지니어링 세부 사항입니다.
+Nginx Proxy Manager(NPM)를 포함해 호스트 도커 소켓을 다루는 Watchtower를 운영할 때는 다음 두 가지 함정을 반드시 통제해야 합니다.
 
 1. **약 5~10초간의 프록시 순단**:
    - NPM 컨테이너가 새 이미지로 교체되는 동안 외부 트래픽(443 포트)이 일시적으로 중단됩니다.
-   - 따라서 스케줄을 트래픽이 거의 없는 **새벽 4시(`0 0 4 * * *`)**로 설정하는 것이 매우 중요합니다.
-2. **도커 소켓 권한(`:rw`)**:
-   - Watchtower는 단순한 모니터링 도구가 아니라 컨테이너를 직접 `stop`, `rm`, `create`해야 하므로 소켓 마운트 시 `:ro`(읽기 전용)가 아닌 **`:rw`(읽기/쓰기)** 권한이 필수적입니다.
-   - 따라서 Watchtower 컨테이너의 포트는 절대로 외부에 노출하지 말고 호스트 내부 네트워크에만 격리해야 합니다.
+   - 따라서 스케줄을 트래픽이 거의 없는 **새벽 4시(`0 0 4 * * *`)**로 설정하고 `WATCHTOWER_ROLLING_RESTART=true`로 순차 교체를 강제하는 것이 중요합니다.
+2. **도커 소켓 쓰기 권한(`:rw`)과 HTTP API 노출 위험**:
+   - Watchtower는 컨테이너를 직접 `stop`, `rm`, `create`해야 하므로 `/var/run/docker.sock` 마운트 시 `:ro`가 아닌 **`:rw` 권한이 필수**입니다.
 
----
+> `/var/run/docker.sock:rw` 권한을 가진 Watchtower에서 `WATCHTOWER_HTTP_API_UPDATE` 같은 HTTP API 엔드포인트를 외부에 노출하면 원격 컨테이너 조작 경로가 열릴 수 있습니다. Watchtower 컨테이너는 포트를 외부에 바인딩하지 말고 내부 네트워크에만 격리해 운영해야 합니다.
+{: .prompt-warning }
 
-## 7. 마치며
+### 6.1 적용 전 점검 체크리스트
 
-이번 포스트를 통해 구축한 홈서버 자동화 유지보수 파이프라인의 핵심 성과는 다음과 같습니다.
+- [ ] Docker Engine 29 이상 환경이라면 아카이브된 `containrrr/watchtower` 대신 `nickfedor/watchtower:latest` 또는 Diun·Renovate 대안을 선택했는가?
+- [ ] `WATCHTOWER_LABEL_ENABLE=true`로 Opt-in 모드를 켜서 새로 추가되는 컨테이너가 실수로 자동 갱신되지 않도록 막았는가?
+- [ ] 데이터베이스와 암호화 볼트 컨테이너는 메이저 버전을 고정하고 `com.centurylinklabs.watchtower.enable=true` 라벨을 제외했는가?
+- [ ] `docker exec -it watchtower /watchtower --run-once` 실행 후 Discord 또는 Telegram으로 테스트 알림 수신을 확인했는가?
 
-- **안전한 Opt-in 정책**: 데이터 손상 위험이 있는 DB는 보호하고, 경량 유틸리티만 100% 자율 업데이트
-- **디스크 낭비 방지**: `WATCHTOWER_CLEANUP=true`를 통한 지속적인 구버전 이미지 자동 회수
-- **투명한 관찰 가능성(Observability)**: 디스코드 웹훅 알림을 통해 모든 컨테이너 변경 내역 실시간 추적
+### 6.2 참고 자료
 
-이제 우리의 홈서버(Homelab)는 다음과 같은 3단계 완전체 인프라를 갖추게 되었습니다:
-
-1. **Cloudflare DDNS + Nginx Proxy Manager**: 외부 접속 및 와일드카드 SSL 자동화
-2. **Portainer CE + GitOps**: 선언적 스택 배포 및 웹 UI 중앙 제어
-3. **Watchtower**: 무중단 이미지 최신화 및 스마트 알림
-
-더 이상 번거로운 서버 관리와 수동 작업에 시간을 뺏기지 않고, 홈서버 위에서 본인이 만들고 싶은 애플리케이션 개발에만 온전히 집중할 수 있는 쾌적한 인프라가 완성되었습니다.
+{% linkpreview "https://github.com/nicholas-fedor/watchtower" %}
+{% linkpreview "https://crazymax.dev/diun/" %}
+{% linkpreview "https://docs.renovatebot.com/" %}

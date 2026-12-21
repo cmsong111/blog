@@ -266,8 +266,31 @@ docker config rm hello_index_v2
 
 To dismantle the dedicated swarm, run `docker swarm leave` on each lab worker first, then `docker swarm leave --force` on the lab manager.
 
+## When to choose Compose or Kubernetes over Docker Swarm
+
+Docker Swarm's biggest strength is operational simplicity: `docker swarm init` gives you multi-node replicas, rolling updates, and an ingress routing mesh without installing a separate control plane. Even so, don't force Swarm into workloads where another tool fits better:
+
+- **Single-host services or local development**: If everything runs on one machine, overlay networking, Raft quorum rules, and Compose v3 stack limits (such as ignoring `build`) add friction without payoff. Standalone Docker Compose is simpler to maintain.
+- **Workloads requiring autoscaling or rich scheduling primitives**: Swarm doesn't include a built-in Horizontal Pod Autoscaler, `CronJob`, `StatefulSet`, or a CRD operator ecosystem. If your services scale on custom metrics or rely on database operators, you'll hit Swarm's ceiling quickly.
+- **Multi-team clusters needing strict RBAC and NetworkPolicy**: When you need namespace-level access control, fine-grained pod-to-pod firewall rules, or a cloud-managed control plane, start with Kubernetes (EKS, GKE, or k3s) instead.
+
+| Dimension | Standalone Compose | Docker Swarm | Kubernetes |
+| :--- | :--- | :--- | :--- |
+| **Sweet spot** | Single host, local dev | Small multi-node clusters (2–20 nodes) | Medium-to-large clusters, multi-team |
+| **Multi-node scheduling & healing** | Not supported | **Built in** (Manager Raft quorum) | **Built in** (etcd, kube-scheduler) |
+| **Autoscaling (HPA) & operators** | Not supported | Not built in (requires external tooling) | **Native** (HPA, CRDs, operators) |
+| **Stateful storage portability** | Single-host local volumes | Needs external volume driver or managed DB | CSI drivers, PVCs, StatefulSets |
+| **Operational overhead** | Very low | Low (uses standard `docker` CLI) | High (control plane and add-on lifecycle) |
+
+Check these four items before running a Swarm stack in production:
+
+- [ ] Run an odd number of managers (3 or 5) so a single manager outage doesn't break Raft quorum.
+- [ ] Restrict `mode: ingress` published ports with a private network, cloud firewall, or `DOCKER-USER` rules—never rely on `ufw` alone.
+- [ ] Verify how `restart_policy.condition` interacts with your image's stop signal (such as Nginx's `SIGQUIT` exiting with code 0) so unhealthy tasks actually get replaced.
+- [ ] Keep stateful write workloads off default `local` volumes unless you pin them with `placement.constraints` or move state to shared storage or an external database.
+
 ## References
 
-- [Docker Docs — How Swarm services work](https://docs.docker.com/engine/swarm/how-swarm-mode-works/services/)
-- [Docker Docs — Manage nodes in a swarm](https://docs.docker.com/engine/swarm/manage-nodes/)
-- [Docker Docs — Administer and maintain a swarm of Docker Engines](https://docs.docker.com/engine/swarm/admin_guide/)
+{% linkpreview "https://docs.docker.com/engine/swarm/how-swarm-mode-works/services/" %}
+{% linkpreview "https://docs.docker.com/engine/swarm/manage-nodes/" %}
+{% linkpreview "https://docs.docker.com/engine/swarm/admin_guide/" %}

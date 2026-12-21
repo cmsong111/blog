@@ -224,6 +224,9 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/healthz
 
 `wget` 검사는 실패했지만 Nginx의 주 프로세스는 계속 요청을 처리했습니다. Engine의 재시작 정책은 프로세스 종료에 반응합니다. 이 구성에서 실행 중 헬스체크가 실패해도 `proxy`는 계속 동작합니다. 다음 실습 전에 준비 파일을 복원하고 `web_state`에 `healthy`가 나올 때까지 기다립니다. [Engine 재시작 정책](https://docs.docker.com/engine/containers/start-containers-automatically/)
 
+> 주의: 단독 Docker Compose 환경에서 `healthcheck`가 `unhealthy`로 바뀌더라도 Docker Engine은 해당 컨테이너를 자동으로 재시작하지 않습니다. `restart: unless-stopped`나 `on-failure`는 PID 1 프로세스가 종료될 때만 동작하므로, JVM 데드락이나 커넥션 풀 고갈처럼 프로세스가 살아 있는 채로 응답만 멈추는 장애는 별도 복구 수단(`autoheal` 사이드카나 Swarm·Kubernetes 같은 오케스트레이터)이 없으면 그대로 방치됩니다.
+{: .prompt-warning }
+
 ```bash
 lab exec web sh -c 'echo ok > /var/lib/web-health/ready'
 ```
@@ -302,8 +305,30 @@ lab down
 docker image rm hello-started-web hello-healthy-web hello-restart-web
 ```
 
+## Compose 헬스체크·재시작 정책의 한계와 선택 기준
+
+단일 호스트에서 개발 환경이나 소규모 내부 서비스를 운영할 때는 Compose의 `healthcheck`와 `restart` 정책만으로 기동 순서 제어와 비정상 종료 복구를 단순하게 해결할 수 있습니다. 하지만 다음과 같은 조건이라면 단독 Compose의 헬스체크·재시작 정책에만 의존하지 말아야 합니다.
+
+- **실행 중 hang/데드락 자동 복구가 필요한 프로덕션 서비스**: Compose는 `unhealthy` 상태를 감지해 표시할 뿐 컨테이너를 교체하지 않습니다. 프로세스가 죽지 않고 응답만 멈추면 장애가 지속됩니다.
+- **무중단 롤링 업데이트와 다중 복제본 트래픽 차단이 필요한 경우**: Compose의 `up -d`는 컨테이너를 재생성하는 동안 짧은 단절이 생기며, `unhealthy` 컨테이너를 로드밸런서 풀에서 자동으로 빼주는 내장 라우팅 메시가 없습니다.
+- **단일 호스트 장애 허용(HA)이 필요한 경우**: `restart` 정책은 같은 호스트의 Docker 데몬 안에서만 동작하므로 호스트 자체나 디스크가 죽으면 복구할 수 없습니다.
+
+| 운영 요구사항 | 단독 Docker Compose | Compose + `autoheal` | Docker Swarm / Kubernetes |
+| :--- | :--- | :--- | :--- |
+| **초기 기동 순서 제어** | `depends_on: service_healthy`로 충족 | 동일 | 오케스트레이터 프로브 + init 컨테이너로 제어 |
+| **PID 1 비정상 종료 복구** | `restart: unless-stopped` / `on-failure` | 동일 | Task / Pod 자동 재생성 |
+| **실행 중 `unhealthy` 자동 재시작** | **미지원** (상태 표시만 수행) | 라벨 기반으로 `unhealthy` 컨테이너 재시작 | **내장 지원** (Swarm task 교체 / K8s livenessProbe) |
+| **비정상 인스턴스 트래픽 격리** | 미지원 (외부 프록시 헬스체크 필요) | 재시작 중 단절 발생 | **내장 지원** (Routing Mesh / readinessProbe) |
+
+운영 적용 전 아래 네 가지를 점검합니다.
+
+- [ ] `depends_on`에 `condition: service_healthy`를 지정할 때 대상 서비스의 `start_period`가 실제 초기화 시간보다 넉넉한지 확인했는가?
+- [ ] `healthcheck` 명령의 `timeout`과 `interval`이 짧아져 애플리케이션에 불필요한 부하나 타임아웃 연쇄 실패를 일으키지 않는지 점검했는가?
+- [ ] `proxy_pass http://web:80`처럼 정적 업스트림을 참조하는 프록시가 대상 컨테이너 재생성 시 IP 변경을 따라갈 수 있도록 `depends_on.<service>.restart: true` 또는 동적 `resolver`를 구성했는가?
+- [ ] 실행 중 `unhealthy` 상태에 빠졌을 때 자동 복구가 필요한 서비스라면 `autoheal`이나 오케스트레이터(Swarm/Kubernetes) 도입 여부를 결정했는가?
+
 ## 참고 자료
 
-- [Docker 공식 문서 — Control startup and shutdown order in Compose](https://docs.docker.com/compose/how-tos/startup-order/)
-- [Docker 공식 문서 — Start containers automatically (Restart policies)](https://docs.docker.com/engine/containers/start-containers-automatically/)
-- [Docker 공식 문서 — Compose `healthcheck` 스펙](https://docs.docker.com/reference/compose-file/services/#healthcheck)
+{% linkpreview "https://docs.docker.com/compose/how-tos/startup-order/" %}
+{% linkpreview "https://docs.docker.com/engine/containers/start-containers-automatically/" %}
+{% linkpreview "https://docs.docker.com/reference/compose-file/services/#healthcheck" %}

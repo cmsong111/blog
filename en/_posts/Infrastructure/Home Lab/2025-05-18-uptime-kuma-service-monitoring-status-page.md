@@ -24,16 +24,17 @@ Self-hosted services rarely announce when they break. Without active checks, you
 
 Prometheus plus Grafana is the standard answer for metrics, and I do run them for system-level telemetry (see [collecting homelab metrics with Prometheus and Node Exporter](/en/posts/prometheus-node-exporter-homelab-system-metrics/) and [building Grafana dashboards and alerts](/en/posts/grafana-homelab-dashboard-alerting-setup/)). Still, for pure liveness checks, that stack brings noticeable overhead:
 
-| Criterion | Prometheus + Grafana + Alertmanager | Uptime Kuma v1 |
+| Criterion | Uptime Kuma v1 | Prometheus Blackbox Exporter (+ Grafana) |
 | :--- | :--- | :--- |
-| **Memory footprint** | Hundreds of MB to several GB (TSDB + exporters) | ~100 MB single container |
-| **Alert setup** | PromQL rules + Alertmanager YAML | Point-and-click web UI |
-| **Public status page** | Requires external tooling | Built-in (`/status/<slug>`) |
-| **Best use case** | Time-series metrics, CPU/RAM/JVM trends | Binary uptime, SSL expiry, container liveness |
+| **Memory footprint** | ~100 MB single container | Multi-container stack (Prometheus + Blackbox Exporter + Grafana) |
+| **Probe & alert setup** | Point-and-click web UI with instant test buttons | `prometheus.yml` scrape targets + PromQL alert rules |
+| **Docker container checks** | Built-in via `/var/run/docker.sock` | Requires separate cAdvisor or Node Exporter |
+| **Public status page** | Built-in (`/status/<slug>`) | Requires a separate status page tool |
+| **Metric depth & IaC** | Uptime status and latency stored in SQLite | Per-phase DNS/TLS/TTFB histograms, Git-managed YAML |
 
 **Uptime Kuma** runs on Node.js, Vue.js, and SQLite inside a single lightweight container. In a few minutes, you can register HTTP(s), TCP, DNS, and Docker container monitors and attach Telegram or webhook notifications.
 
-**When not to use Uptime Kuma**: Don't use it for high-cardinality application metrics, p99 latency histograms, or distributed tracing. It answers "is this endpoint reachable right now?"—not "why is my JVM heap climbing?"
+**When not to use Uptime Kuma**: Don't use it for high-cardinality application metrics, p99 latency histograms, or distributed tracing. It answers "is this endpoint reachable right now?"—not "why is my JVM heap climbing?" If you already manage dozens of targets as code in Git and need per-phase TLS/DNS timing histograms, Prometheus Blackbox Exporter fits better. In practice, pairing Uptime Kuma for fast liveness checks and status pages with Prometheus + Grafana for system metrics gives the cleanest split.
 
 ---
 
@@ -210,11 +211,20 @@ Visitors get a clean 90-day uptime percentage (for example, `99.98%`) and per-da
 
 ## Operational caveats and checklist
 
-- **Watch out for single-host blind spots**: If Uptime Kuma runs on the same physical server as the apps it monitors, a power outage or router failure kills the monitor too. For critical services, pair it with an external ping check or a cheap off-site VPS.
-- **Prune SQLite history periodically**: Under **Settings > Monitor History**, cap retention (e.g., 90–180 days) so `kuma.db` doesn't grow unbounded on a small SSD.
-- **Pre-launch checklist**:
-  - [ ] `/var/run/docker.sock` mounted with `:ro` and `no-new-privileges:true` set
-  - [ ] **Websockets Support** enabled in Nginx Proxy Manager
-  - [ ] `Retries` set to at least `2` on HTTP monitors to reduce noisy alerts
-  - [ ] Certificate expiry notifications enabled for HTTPS endpoints
-  - [ ] Test notification verified in Telegram before relying on it
+Uptime Kuma is simple to deploy, which makes a few operational blind spots easy to overlook until an actual outage happens:
+
+> **Operational pitfall:** If Uptime Kuma runs on the same physical server as the services it watches, a power loss, router drop, or host kernel panic kills the monitor too—meaning you receive zero outage alerts. For externally facing services, pair your local instance with an off-site check on a small VPS or external ping monitor. Also set an explicit retention window under **Settings > Monitor History** (for example, 90–180 days) so `kuma.db` does not grow indefinitely and slow down SQLite writes or backups.
+{: .prompt-warning }
+
+Before relying on this setup in daily operation, confirm these four checks:
+
+- [ ] **Docker socket hardened**: Is `/var/run/docker.sock` mounted `:ro` with `no-new-privileges:true` set (or isolated behind a socket proxy if you upgrade to v2)?
+- [ ] **WebSockets enabled**: Is **Websockets Support** turned on in Nginx Proxy Manager with zero socket disconnect banners on the dashboard?
+- [ ] **False-alarm damping and SSL alerts**: Are HTTP monitors set to at least `Retries: 2` with certificate expiry warnings enabled for HTTPS endpoints?
+- [ ] **Alerts verified and SQLite bounded**: Did a test Telegram notification arrive cleanly, and did you configure a monitor history retention cap for `kuma.db`?
+
+### References
+
+{% linkpreview "https://github.com/louislam/uptime-kuma" %}
+
+{% linkpreview "https://github.com/prometheus/blackbox_exporter" %}

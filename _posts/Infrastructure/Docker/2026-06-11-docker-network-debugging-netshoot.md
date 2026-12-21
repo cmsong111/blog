@@ -33,14 +33,14 @@ flowchart TD
         ETH["eth0 (172.17.0.2/16)"]
         T["대상 앱 컨테이너<br/>(nginx / distroless Java — 도구 없음)"]
         N["임시 netshoot 컨테이너 (--rm)<br/>ss · ip · dig · curl · tcpdump"]
-        T --- LO
-        T --- ETH
-        N --- LO
-        N --- ETH
+        T --> LO
+        T --> ETH
+        N --> LO
+        N --> ETH
     end
 ```
 
-두 컨테이너의 파일시스템과 PID 공간은 분리된 채 유지되지만, **IP 주소, 루프백(`127.0.0.1`), 라우팅 테이블, 리스닝 소켓, `eth0` 트래픽은 100% 동일하게 공유**됩니다. 따라서 `netshoot`에서 `curl http://127.0.0.1:80/`을 치면 대상 컨테이너가 루프백에 열어 둔 포트에 바로 닿고, `tcpdump`를 켜면 대상 컨테이너를 드나드는 모든 패킷을 그대로 볼 수 있습니다.
+두 컨테이너의 파일시스템과 PID 공간은 분리된 채 유지되지만, **IP 주소, 루프백(`127.0.0.1`), 라우팅 테이블, 리스닝 소켓, `eth0` 트래픽은 100% 동일하게 공유**됩니다. 따라서 `netshoot`에서 `curl http://127.0.0.1:80/`을 치면 대상 컨테이너가 루프백에 열어 둔 포트에 바로 닿고, `tcpdump`를 켜면 대상 컨테이너를 드나드는 모든 패킷을 그대로 볼 수 있습니다. 어떤 프로세스가 특정 포트를 열었는지(`ss -tlnp`)까지 확인해야 할 때만 `--pid container:<id>`를 추가로 붙이면 됩니다.
 
 ## netshoot으로 소켓·인터페이스·로컬 응답 실측하기
 
@@ -119,15 +119,33 @@ listening on lo, link-type EN10MB (Ethernet), snapshot length 262144 bytes
 | DNS·TLS·TTFB 구간별 지연 측정 | `curl -w 'dns=%{time_namelookup}s tcp=%{time_connect}s ttfb=%{time_starttransfer}s\n' -o /dev/null -s http://target/` |
 | 특정 포트 패킷 20개 캡처 | `tcpdump -i eth0 -nn -c 20 "port 5432"` |
 
-## 운영 환경 사용 시 주의사항
+### 도구별 선택 기준과 `netshoot`을 쓰지 말아야 하는 경우
 
-- **`--rm` 필수 지정**: 디버깅이 끝난 `netshoot` 컨테이너가 운영 호스트에 남아 있지 않도록 항상 `--rm`으로 실행합니다.
-- **권한과 `-c` 패킷 수 제한**: `tcpdump`는 `CAP_NET_RAW` 권한을 사용합니다. 트래픽이 많은 운영 컨테이너에 필터 없이 `tcpdump`를 걸면 CPU·콘솔 I/O가 급증하므로 반드시 `-c <개수>`와 구체적인 BPF 필터(`"host 10.0.1.5 and port 5432"`)를 함께 적습니다.
-- **폐쇄망(Air-gapped) 사전 미러링**: 장애 직전에 Docker Hub에서 `nicolaka/netshoot`(수백 MB)을 내려받지 못할 수 있으므로, 사내 프라이빗 레지스트리에 버전을 고정해 미리 미러링해 둡니다.
-- **Kubernetes 환경 대응**: Kubernetes에서는 `docker run --network container:` 대신 `kubectl debug -it <pod> --image=nicolaka/netshoot` 임시 컨테이너(Ephemeral Container)로 동일한 네임스페이스 공유 디버깅을 수행합니다([Kubernetes CrashLoopBackOff·Pending·OOMKilled 진단 순서](/posts/kubernetes-crashloopbackoff-imagepullbackoff-pending-oomkilled/) 참고).
+모든 네트워크 장애에 `netshoot`을 띄울 필요는 없습니다. 호스트 접근 권한과 오케스트레이터 환경에 따라 더 가볍거나 안전한 대안을 선택합니다.
+
+| 진단 방식 | 적합한 상황 | 장점 | 한계 |
+| :--- | :--- | :--- | :--- |
+| **`docker exec`** | 개발 환경·디버그 도구가 포함된 일반 이미지 | 별도 이미지 풀 없이 즉시 실행 | Non-root·`--read-only`·Distroless 운영 컨테이너에서 사용 불가 |
+| **`netshoot` (`--network container:`)** | 단일 호스트 Docker의 경량·Distroless 운영 컨테이너 | 대상 컨테이너 무변경, `ss`/`dig`/`tcpdump` 등 종합 도구 제공 | 수백 MB 이미지 사전 미러링 필요, `CAP_NET_RAW` 권한 요구 |
+| **호스트 `nsenter -t <pid> -n`** | Docker 이미지를 추가로 내려받을 수 없는 폐쇄망 리눅스 호스트 | 추가 컨테이너 생성 없이 호스트 바이너리로 `netns` 진입 | 호스트 root 권한과 호스트 측 도구 설치가 전제됨 |
+| **`kubectl debug` 임시 컨테이너** | Kubernetes 클러스터의 Pod 네트워크 진단 | RBAC·감사 로그 체계 안에서 표준 Ephemeral Container 실행 | 단일 Docker 호스트에서는 사용할 수 없음 |
+
+**`netshoot`을 쓰지 말아야 하는 경우**도 분명합니다. 대상 컨테이너가 `--network host`로 실행 중이라면 호스트와 네트워크 네임스페이스가 이미 같으므로 별도 `netshoot` 컨테이너를 띄우지 않고 호스트에서 바로 `ss`와 `tcpdump`를 실행하는 편이 안전합니다. 또한 간헐적 지연이나 에러율을 장시간 추적해야 하는 상황에서 `netshoot`으로 `tcpdump`를 상시 켜 두면 디스크와 CPU를 잠식합니다. 지속적인 트래픽 관측은 Prometheus 메트릭이나 eBPF 기반 관측 도구로 넘기고, `netshoot`은 **단기 재현과 패킷 수준 원인 확증**에만 한정해 사용하는 것이 원칙입니다.
+
+## 운영 주의사항 및 점검 체크리스트
+
+> 주의: 트래픽이 몰리는 운영 컨테이너의 네트워크 네임스페이스에 BPF 필터나 `-c` 패킷 수 제한 없이 `tcpdump`를 실행하면 `CAP_NET_RAW` 캡처 처리와 표준 출력 I/O가 급증해 서비스 지연이 악화될 수 있습니다. 또한 `--rm`을 빠뜨리면 디버깅 도구와 권한이 포함된 컨테이너가 호스트에 그대로 남게 됩니다.
+{: .prompt-warning }
+
+운영 호스트에서 `netshoot`을 붙이기 전과 종료 직후에는 아래 네 가지를 반드시 점검합니다.
+
+- [ ] **일회성 실행(`--rm`) 지정**: 디버깅 셸을 종료하는 즉시 `netshoot` 컨테이너가 자동 삭제되도록 항상 `--rm`을 포함합니다.
+- [ ] **패킷 캡처 범위 제한(`-c` + BPF 필터 + `-nn`)**: `tcpdump` 실행 시 `-c <개수>`로 상한을 두고 `"host 10.0.1.5 and port 5432"`처럼 구체적인 BPF 필터와 `-nn`(역방향 DNS 조회 비활성화)을 함께 적습니다.
+- [ ] **폐쇄망 사전 미러링 및 태그 고정**: 장애 직전에 외부 Docker Hub에서 수백 MB 이미지를 받지 못할 수 있으므로, 사내 프라이빗 레지스트리에 검증된 버전 태그로 미리 미러링해 둡니다.
+- [ ] **Kubernetes 환경은 `kubectl debug` 사용**: Kubernetes 클러스터에서는 호스트 Docker CLI 대신 `kubectl debug -it <pod> --image=nicolaka/netshoot` 임시 컨테이너로 동일한 네임스페이스 공유 디버깅을 수행합니다([Kubernetes CrashLoopBackOff·Pending·OOMKilled 진단 순서](/posts/kubernetes-crashloopbackoff-imagepullbackoff-pending-oomkilled/) 참고).
 
 ## 참고 자료
 
-- [Docker 공식 문서 — Container network settings (`--network container:`)](https://docs.docker.com/reference/cli/docker/container/run/#network)
-- [nicolaka/netshoot GitHub 저장소 및 포함 도구 목록](https://github.com/nicolaka/netshoot)
-- [tcpdump 공식 매뉴얼](https://www.tcpdump.org/manpages/tcpdump.1.html)
+{% linkpreview "https://docs.docker.com/reference/cli/docker/container/run/#network" %}
+{% linkpreview "https://github.com/nicolaka/netshoot" %}
+{% linkpreview "https://www.tcpdump.org/manpages/tcpdump.1.html" %}

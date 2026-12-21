@@ -24,31 +24,28 @@ To centralize container stdout/stderr in one searchable store, I run a single-no
 
 ```mermaid
 flowchart TD
-    subgraph Host["Homelab Containers"]
-        APPS["Spring Boot, NPM, MariaDB, Redis"]
-        LOGS[("Docker JSON Logs (/var/lib/docker/containers)")]
-    end
-
-    subgraph Pipeline["Collection & Indexing"]
-        FB["Filebeat (Container log shipper)"]
-        LS["Logstash (:5044 / Parse & enrich)"]
-        ES[("Elasticsearch (Single node / 1GB heap)")]
-    end
-
-    subgraph Access["Search UI"]
-        KB["Kibana (:5601)"]
-        NPM["Nginx Proxy Manager (kibana.namju.kim)"]
-    end
-
-    APPS -->|"stdout / stderr"| LOGS
-    LOGS -->|"Read-only mount"| FB
-    FB -->|"Beats protocol"| LS
-    LS -->|"Structured JSON"| ES
-    KB -->|"REST API"| ES
-    NPM -->|"HTTPS proxy"| KB
+    APPS["Homelab Containers<br/>(Spring Boot / NPM / DB)"] -->|"Read-only log mount"| FB["Filebeat (Log shipper)"]
+    FB -->|"Beats (:5044)"| LS["Logstash (Parse & enrich)"]
+    LS -->|"Daily index write"| ES[("Elasticsearch (Single node / 1GB)")]
+    NPM["Nginx Proxy Manager"] -->|"HTTPS reverse proxy"| KB["Kibana (:5601)"]
+    KB -->|"REST API search"| ES
 ```
 
-When shouldn't you run ELK on a homelab? Even tuned down, Elasticsearch + Logstash + Kibana will claim roughly 2.5–3 GB of RAM. If your host only has 4–8 GB of memory, Grafana Loki with Promtail (or Alloy) is a much lighter fit. On a 16 GB+ host where you want full-text search and KQL filtering, a capped ELK stack works well.
+### ELK stack vs. Grafana Loki + Promtail
+
+Before allocating RAM to Elasticsearch, compare the ELK stack against Grafana Loki, the most common lightweight alternative in homelabs:
+
+| Dimension | Docker ELK + Filebeat | Grafana Loki + Promtail (or Alloy) |
+| :--- | :--- | :--- |
+| **Indexing model** | Full-text inverted index across log bodies | Label-only index with compressed log chunks |
+| **Typical homelab RAM** | ~2.5–3 GB minimum even after heap tuning | ~200–500 MB on small hosts |
+| **Query capabilities** | Strong full-text KQL search and field aggregations | Label filtering first, then LogQL stream scans |
+| **UI integration** | Dedicated Kibana web interface | Embedded directly inside existing Grafana dashboards |
+| **Best fit** | 16 GB+ hosts needing rich text search and parsing | 4–8 GB low-power nodes prioritizing minimal footprint |
+
+### When not to run ELK on a homelab
+
+Even after capping JVM heaps, Elasticsearch, Logstash, and Kibana still consume roughly 2.5–3 GB of host RAM once you count JVM off-heap memory, Lucene page cache, and Kibana's Node.js runtime. On a 4–8 GB Raspberry Pi or tight mini-PC, running ELK alongside application containers risks triggering the Linux OOM killer against your database. Stick to Grafana Loki if host memory is scarce or label-based tailing covers your needs. On a 16 GB+ host where you want full-text KQL search, structured field parsing, and ad-hoc aggregations, a capped ELK stack holds up well.
 
 ## Tuning Elasticsearch and Logstash for homelab RAM
 
@@ -162,7 +159,7 @@ TZ=Asia/Seoul
 
 ### `docker-compose.yml`
 
-Notice that Elasticsearch (`9200`) and Logstash (`5044`) bind strictly to `127.0.0.1` so neither port is exposed on your LAN, while Filebeat mounts `/var/lib/docker/containers` and `/var/run/docker.sock` read-only:
+Notice that Elasticsearch (`9200`) and Logstash (`5044`) bind strictly to `127.0.0.1` so neither port is exposed on your LAN, while Filebeat mounts `/var/lib/docker/containers` and `/var/run/docker.sock` read-only. Remember that Filebeat needs `user: root` because Docker creates container JSON log files under `/var/lib/docker/containers` owned by `root:root`; keep both host mounts strictly `:ro` so Filebeat can only read logs and metadata without modifying container state.
 
 ```yaml
 # docker-compose.yml
@@ -309,11 +306,20 @@ Elasticsearch will now drop indices older than 7 days automatically in the backg
 
 ## Caveats and checklist
 
-Keep these operational checks in mind when running ELK on a homelab:
+> **Operational pitfall:** In Elastic Stack 8.x, connecting Kibana with the superuser `elastic` account works for initial bring-up, but Elastic recommends switching Kibana to the dedicated `kibana_system` service account or an enrollment token for long-term stability across minor upgrades. Also watch Elasticsearch disk watermarks: once host disk usage crosses 85% (low watermark) and 95% (flood-stage watermark), Elasticsearch flips indices to read-only (`read_only_allow_delete`) and Logstash stops indexing silently. Always confirm your ILM policy is actually attached to the `homelab-docker-logs-*` index template, not just saved in the policy list.
+{: .prompt-warning }
 
-- **Verify `vm.max_map_count`**: On Linux hosts, confirm `sysctl vm.max_map_count` returns `262144` before troubleshooting Elasticsearch crashes.
-- **Cap JVM heaps explicitly**: Keep Elasticsearch at `1g` and Logstash at `512m` so log ingestion never OOM-kills your application containers.
-- **Bind internal ports to `127.0.0.1`**: Only Kibana needs reverse-proxy access; keep Elasticsearch (`9200`) and Logstash (`5044`) off your public interfaces.
-- **Bind ILM to an index template**: Creating an ILM policy alone doesn't delete anything until it's attached to the `homelab-docker-logs-*` index template.
+Before relying on this log stack in daily operation, check these four items:
+
+- [ ] **Linux `vm.max_map_count` persisted**: Does `sysctl vm.max_map_count` return at least `262144` on the host, and is it saved in `/etc/sysctl.conf`?
+- [ ] **JVM heaps and single-node mode locked**: Are `discovery.type=single-node`, `ES_JAVA_OPTS=-Xms1g -Xmx1g`, and `LS_JAVA_OPTS=-Xms512m -Xmx512m` set so log ingestion cannot starve application containers?
+- [ ] **Loopback port isolation and proxy timeouts**: Are Elasticsearch (`9200`) and Logstash (`5044`) bound strictly to `127.0.0.1`, with `proxy_read_timeout 300s` configured in Nginx Proxy Manager for Kibana?
+- [ ] **ILM policy bound to index template**: Is `homelab-7day-retention` attached to the `homelab-docker-logs-*` index template so indices older than 7 days delete automatically?
 
 With [Prometheus and Grafana](/en/posts/grafana-homelab-dashboard-alerting-setup/) handling time-series metrics and this ELK stack indexing container logs, both core pillars of homelab observability are in place.
+
+### References
+
+{% linkpreview "https://www.elastic.co/guide/en/elasticsearch/reference/current/docker.html" %}
+
+{% linkpreview "https://www.elastic.co/guide/en/elasticsearch/reference/current/index-lifecycle-management.html" %}

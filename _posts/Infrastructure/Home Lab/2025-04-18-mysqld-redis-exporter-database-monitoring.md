@@ -43,6 +43,24 @@ flowchart TD
 
 각 익스포터는 주기적으로 데이터베이스에 연결하여 상태 점검 명령(`SHOW GLOBAL STATUS`, `INFO ALL`)을 수행하고, 이를 Prometheus가 해석할 수 있는 텍스트 메트릭 엔드포인트(`/metrics`)로 변환하여 서빙합니다.
 
+### 1.1. `mysqld_exporter` vs `redis_exporter` 수집 방식과 핵심 지표 비교
+
+두 익스포터 모두 Prometheus Pull 모델을 따르지만, 내부 수집 명령과 운영 시 주의할 부하 특성이 다릅니다.
+
+| 비교 항목 | `mysqld_exporter` (MariaDB/MySQL) | `redis_exporter` (Redis) |
+| :--- | :--- | :--- |
+| **기본 포트 / 경로** | `:9104/metrics` | `:9121/metrics` |
+| **핵심 수집 명령** | `SHOW GLOBAL STATUS`, `information_schema` 조회 | `INFO ALL`, `CONFIG GET` |
+| **인증 방식** | 전용 DB 계정(`DATA_SOURCE_NAME` / `.my.cnf`) | `REDIS_PASSWORD` (또는 ACL 사용자/비밀번호) |
+| **주요 진단 지표** | 커넥션 점유율, QPS, InnoDB 버퍼 풀·락 대기 | 캐시 적중률, 메모리 단편화율, `evicted_keys`, 블로킹 클라이언트 |
+| **스크랩 부하 주의점** | 테이블 수가 많을 때 `info_schema.tables` 수집 지연 가능 | 단일 스레드 특성상 `check-keys` 같은 키 스캔 옵션 사용 시 지연 유발 |
+
+### 1.2. 언제 전용 익스포터를 쓰지 말아야 하는가
+
+모든 홈랩이나 개발 환경에 데이터베이스 익스포터를 무조건 붙일 필요는 없습니다. 주 1회 이상 컨테이너를 초기화하는 단독 개발용 DB이거나, 트래픽이 거의 없는 단일 테스트 인스턴스라면 `docker stats`와 슬로우 쿼리 로그만으로도 충분합니다. 전용 익스포터는 여러 백엔드 서비스가 하나의 MariaDB·Redis 인스턴스를 공유하고, 장애 시점 전후의 커넥션·캐시 적중률 추이를 시계열로 비교해야 할 때 도입 가치가 분명해집니다.
+
+[Node Exporter와 Prometheus로 호스트 메트릭을 수집하는 구성](/posts/prometheus-node-exporter-homelab-system-metrics/)이 준비되어 있다면, 이제 데이터베이스 계층의 내부 지표를 같은 파이프라인에 연결할 차례입니다.
+
 ---
 
 ## 2. MariaDB 최소 권한(Least Privilege) 모니터링 계정 구성
@@ -301,14 +319,22 @@ mysql_up 1
    ```
    설정된 `maxmemory` 대비 실제 점유율을 추적하여 OOM 방출(`eviction`) 발생 위험을 사전에 차단합니다.
 
+> **운영 함정 주의:** `mysqld_exporter`의 `--collect.info_schema.tables` 옵션은 테이블 수가 수십 개 수준인 홈랩에서는 무리가 없지만, 스키마와 테이블이 수천 개 이상으로 늘어난 환경에서는 매 스크랩마다 `information_schema` 메타데이터 조회 지연이 발생할 수 있습니다. Prometheus 타깃 페이지에서 `scrape_duration_seconds`가 수 초 이상으로 치솟으면 해당 컬렉터 플래그를 비활성화하고 핵심 상태 지표(`global_status`, `innodb_metrics`)만 수집하는 편이 안전합니다. 또한 `mysqld_exporter` v0.15.x 이상에서는 환경 변수 `DATA_SOURCE_NAME` 대신 `.my.cnf` 파일 마운트 방식도 지원하므로, 호스트에서 `docker inspect`로 비밀번호가 노출되는 것을 줄이려면 파일 기반 설정이나 Docker Secrets로 전환하는 것을 권장합니다.
+{: .prompt-warning }
+
 ---
 
 ## 정리
 
-MariaDB와 Redis의 내부 런타임 지표를 안정적으로 수집하기 위한 핵심 포인트를 정리하면 다음과 같습니다.
+MariaDB와 Redis의 내부 런타임 지표를 Prometheus에 안전하게 연동하기 위해 확인해야 할 핵심 체크리스트입니다.
 
-1. **최소 권한 계정 분리**: MariaDB에 `PROCESS`, `REPLICATION CLIENT`, `SELECT` 권한만 가진 전용 `exporter` 계정을 생성하여 자격 증명 탈취 위험을 차단했습니다.
-2. **네트워크 포트 비노출**: Exporter들의 포트는 호스트로 포워딩하지 않고 내부 Docker 브릿지 네트워크 안에서 Prometheus만 접근하도록 격리했습니다.
-3. **핵심 운영 지표 확립**: 단순 Liveness를 넘어 커넥션 포화도, QPS, 캐시 적중률, 메모리 단편화율 등 실무 진단용 PromQL을 구축했습니다.
+- [ ] **최소 권한 계정 격리**: MariaDB에 `PROCESS`, `REPLICATION CLIENT`, `SELECT` 권한과 `WITH MAX_USER_CONNECTIONS 3` 제한을 건 전용 `exporter` 계정을 생성했는가?
+- [ ] **익스포터 포트 비노출**: `mysqld-exporter`(`9104`)와 `redis-exporter`(`9121`)의 호스트 `ports:` 바인딩을 제거하고 내부 Docker 브릿지 네트워크에서만 스크랩하도록 격리했는가?
+- [ ] **수집 상태 및 핵심 지표 검증**: `mysql_up 1`, `redis_up 1` 응답과 함께 커넥션 점유율, QPS, 캐시 적중률, 메모리 포화도 PromQL이 정상 반환되는지 확인했는가?
+- [ ] **컬렉터 부하 및 시각화 연계**: `scrape_duration_seconds`가 타임아웃에 근접하지 않는지 점검하고, [Grafana 대시보드와 Unified Alerting 구성](/posts/grafana-homelab-dashboard-alerting-setup/)에 시계열 알림 임계치를 연결했는가?
 
-다음 포스트에서는 Node Exporter와 데이터베이스 Exporter들로부터 수집된 모든 시계열 데이터를 한눈에 파악할 수 있는 **Grafana 통합 대시보드 구축**과 임계치 초과 시 텔레그램/디스코드로 즉각 알림을 발송하는 **Alerting 시스템 구축**을 다루겠습니다.
+### 참고 자료
+
+{% linkpreview "https://github.com/prometheus/mysqld_exporter" %}
+
+{% linkpreview "https://github.com/oliver006/redis_exporter" %}

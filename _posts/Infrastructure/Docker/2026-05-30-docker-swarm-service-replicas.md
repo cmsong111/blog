@@ -266,8 +266,31 @@ docker config rm hello_index_v2
 
 전용 Swarm까지 해제하려면 실습 워커에서 각각 `docker swarm leave`를 실행한 뒤, 마지막으로 실습 매니저에서 `docker swarm leave --force`를 실행합니다.
 
+## 언제 Docker Swarm 대신 Compose나 Kubernetes를 선택할 것인가
+
+Docker Swarm은 별도 컨트롤 플레인 바이너리를 설치하지 않고 `docker swarm init`만으로 다중 노드 복제, 롤링 업데이트, `ingress` 라우팅 메시를 바로 쓸 수 있다는 점이 강점입니다. 하지만 다음 상황에서는 Swarm을 억지로 확장하기보다 다른 도구를 선택하는 편이 운영 비용이 낮습니다.
+
+- **단일 호스트로 충분한 소규모 서비스·로컬 개발**: 노드가 한 대뿐이라면 오버레이 네트워크와 Raft 쿼럼, Compose v3 제약(`build` 미지원 등)을 감수할 이유가 없습니다. 단독 Docker Compose가 훨씬 단순합니다.
+- **CPU/메모리·커스텀 지표 기반 자동 스케일링(HPA)이나 복잡한 워크로드가 필요한 경우**: Swarm에는 내장 Horizontal Pod Autoscaler가 없고, `CronJob`·`StatefulSet`·CRD 기반 오퍼레이터 생태계도 지원하지 않습니다.
+- **멀티 팀 RBAC, 세밀한 네트워크 정책(NetworkPolicy), 클라우드 관리형 제어 플레인이 필요한 경우**: 보안 격리와 생태계 확장이 핵심이라면 처음부터 Kubernetes(EKS/GKE/k3s)를 검토하는 편이 안전합니다.
+
+| 비교 항목 | 단독 Docker Compose | Docker Swarm | Kubernetes |
+| :--- | :--- | :--- | :--- |
+| **적합한 규모** | 단일 호스트 · 로컬 개발 | 2~수십 대 소규모 멀티 노드 | 중·대규모 클러스터 · 멀티 팀 |
+| **다중 노드 스케줄링 · 자동 복구** | 미지원 | **내장** (매니저 Raft 쿼럼) | **내장** (etcd · kube-scheduler) |
+| **자동 스케일링 (HPA) · 오퍼레이터** | 미지원 | 미지원 (외부 스크립트 필요) | **네이티브 지원** (HPA · CRD) |
+| **스토리지 마이그레이션** | 단일 호스트 로컬 볼륨 | 외부 볼륨 드라이버·DB 분리 필요 | CSI 드라이버 · PVC/StatefulSet |
+| **초기 학습·운영 복잡도** | 매우 낮음 | 낮음 (`docker` CLI 그대로 사용) | 높음 (컨트롤 플레인·애드온 관리) |
+
+운영 환경에 Swarm 스택을 배포하기 전 아래 네 가지를 점검합니다.
+
+- [ ] 매니저 노드를 홀수(3대 또는 5대)로 구성해 단일 매니저 장애 시에도 Raft 쿼럼을 유지할 수 있는가?
+- [ ] `mode: ingress`로 게시한 포트가 `ufw`를 우회해 외부에 노출되지 않도록 사설망·클라우드 방화벽 또는 `DOCKER-USER` 체인을 설정했는가?
+- [ ] `restart_policy.condition`과 이미지의 기본 정지 신호(`SIGQUIT` 등) 조합이 의도한 종료 코드에서 task 교체를 일으키는지 확인했는가?
+- [ ] 쓰기 데이터가 있는 서비스에 기본 `local` 볼륨을 그대로 붙이지 않고, 노드 배치 제약(`placement.constraints`)이나 외부 스토리지·관리형 DB로 분리했는가?
+
 ## 참고 자료
 
-- [Docker 공식 문서 — How Swarm services work](https://docs.docker.com/engine/swarm/how-swarm-mode-works/services/)
-- [Docker 공식 문서 — Manage nodes in a swarm (`drain` / `active`)](https://docs.docker.com/engine/swarm/manage-nodes/)
-- [Docker 공식 문서 — Administer and maintain a swarm of Docker Engines](https://docs.docker.com/engine/swarm/admin_guide/)
+{% linkpreview "https://docs.docker.com/engine/swarm/how-swarm-mode-works/services/" %}
+{% linkpreview "https://docs.docker.com/engine/swarm/manage-nodes/" %}
+{% linkpreview "https://docs.docker.com/engine/swarm/admin_guide/" %}

@@ -7,7 +7,7 @@ alt_url: /posts/gitea-rootless-docker-actions-runner-cicd/
 mermaid: true
 ---
 
-> GitLab is overkill for a single-node homelab when it eats 4–8 GB of RAM just sitting idle. Here is how I deployed Gitea in under 100 MB of memory, locked sign-ins exclusively to Authelia OIDC, and isolated CI builds inside a rootless Docker-in-Docker Actions runner.
+> GitLab is overkill for a single-node homelab when it consumes gigabytes of RAM just sitting idle. Here is how I deployed lightweight Gitea, locked sign-ins exclusively to Authelia OIDC, and isolated CI builds inside a rootless Docker-in-Docker Actions runner.
 
 > Tested with Gitea (`gitea/gitea:latest`), Gitea Act Runner (`gitea/runner:5-dind-rootless`), PostgreSQL, and Authelia OIDC on Docker Compose.
 {: .prompt-info }
@@ -22,56 +22,46 @@ GitHub handles public repositories and open-source collaboration well, so I don'
 - Pushing and pulling large repositories or container images at gigabit LAN speed without external bandwidth caps.
 - Running unlimited CI/CD minutes for personal builds without hitting GitHub Actions free-tier quotas.
 
-**Gitea** is written in Go, idles under 100 MB of RAM, and ships with **Gitea Actions**, which reuses GitHub Actions workflow syntax (`.gitea/workflows/`). That means most `actions/checkout` and build steps transfer over with minimal changes.
+**Gitea** is written in Go, keeps a very small memory footprint, and ships with **Gitea Actions**, which reuses GitHub Actions workflow syntax (`.gitea/workflows/`). Most `actions/checkout` and build steps transfer over with minimal changes.
 
-| Option | Idle RAM | CI/CD model | Best fit |
-| :--- | :--- | :--- | :--- |
-| **Gitea + Act Runner** | ~100 MB | GitHub Actions-compatible workflows | Low-power homelabs, personal private repos, Docker builds |
-| **GitLab CE** | 4–8 GB+ | Full DevSecOps suite, native runners | Teams needing integrated epics, security scanners, and enterprise RBAC |
-| **GitHub Free/Pro** | 0 MB local | Managed runners (minute limits on private repos) | Public repos, open-source PRs, zero local maintenance |
+| Option | Memory footprint | CI/CD model | Operational overhead | Best fit |
+| :--- | :--- | :--- | :--- | :--- |
+| **Gitea + Act Runner** | Lightweight Go binary | GitHub Actions-compatible workflows | Low (two Compose containers) | Low-power homelabs, private infra repos, Docker builds |
+| **GitLab CE** | Heavy (several GB idle) | Full DevSecOps suite, native runners | High (upgrades, backups, tuning) | Teams needing integrated epics, security scanners, and enterprise RBAC |
+| **GitHub Free/Pro** | Zero local resources | Managed runners (minute caps on private repos) | None (SaaS) | Public repos, external PRs, zero local maintenance |
 
-**When not to self-host**: If you need external contributors to open pull requests, rely on GitHub Marketplace apps, or don't have automated off-box backups for your PostgreSQL database and Git volumes, keep those repositories on GitHub.
+**When not to self-host**: If you need external contributors to open pull requests, rely heavily on GitHub Marketplace apps and Dependabot, or don't yet have automated off-box backups for your PostgreSQL database and `gitea_data` volume, keep those repositories on GitHub until your backup and recovery flow is proven.
 
 ---
 
 ## Security architecture and rootless runner isolation
 
-The fastest way to break host isolation in a self-hosted CI pipeline is mounting `/var/run/docker.sock` directly into the runner container or running a standard rootful `docker:dind` daemon. If a compromised dependency or workflow step runs a malicious container command against the host socket, it effectively owns root on the host machine.
+The fastest way to break host isolation in a self-hosted CI pipeline is mounting `/var/run/docker.sock` directly into the runner container or running a standard rootful `docker:dind` daemon. If a compromised dependency or workflow step runs a container that bind-mounts the host's `/` filesystem against that socket, it effectively owns root on the host machine.
 
 To keep build jobs contained, I paired two controls in this stack:
 
-1. **OIDC-only authentication**: Gitea's local password form, passkeys, and self-registration are disabled (`ENABLE_PASSWORD_SIGNIN_FORM: "false"`). Every user must authenticate through [Authelia SSO](/en/posts/authelia-nginx-proxy-manager-sso-forward-auth/).
-2. **Rootless DinD sandbox**: The `gitea/runner:5-dind-rootless` image runs its inner `dockerd` inside a user namespace under an unprivileged UID (`1000`) using `slirp4netns` for networking. Build containers live inside that sandboxed daemon rather than the host's Docker engine.
+1. **OIDC-only authentication**: Gitea's local password form, passkeys, and open self-registration are disabled (`ENABLE_PASSWORD_SIGNIN_FORM: "false"`). Every user must authenticate through [Authelia SSO](/en/posts/authelia-nginx-proxy-manager-sso-forward-auth/).
+2. **Rootless DinD sandbox**: The `gitea/runner:5-dind-rootless` image runs its inner `dockerd` inside a separate user namespace under an unprivileged UID (`1000`) using `slirp4netns` for userspace networking. Build containers live inside that sandboxed daemon rather than the host's Docker engine.
 
 ```mermaid
 flowchart TD
-    subgraph Ingress["Web and SSH ingress"]
-        Dev["Developer"] -->|"HTTPS (git.namju.kim)"| NPM["Nginx Proxy Manager"]
-        Dev -->|"SSH (port 2222)"| Gitea
-    end
-
-    subgraph DevStack["Development stack (Docker Compose)"]
-        NPM --> Gitea["Gitea Server<br/>(port 3000)"]
-        subgraph RunnerBox["Isolated CI runner: gitea-runner"]
-            Runner["Gitea Act Runner"]
-            Rootless["Rootless dockerd<br/>(UID 1000 / slirp4netns)"]
-            Runner --- Rootless
-        end
-    end
-
-    subgraph AuthData["Auth and persistence"]
-        Gitea -->|"OIDC token check"| Auth["Authelia (SSO)"]
-        Gitea -->|"Data storage"| PG["PostgreSQL"]
-    end
-
-    Gitea -->|"Poll job queue (gRPC)"| Runner
+    Dev["Developer (HTTPS / SSH 2222)"] -->|"HTTPS (git.namju.kim)"| NPM["Nginx Proxy Manager"]
+    Dev -->|"SSH (Port 2222)"| Gitea["Gitea Server (Port 3000)"]
+    NPM -->|"proxy_network"| Gitea
+    Gitea -->|"OIDC token check"| Auth["Authelia SSO"]
+    Gitea -->|"Persistent storage"| PG["PostgreSQL (gitea DB)"]
+    Runner["Gitea Act Runner (Rootless dockerd)"] -->|"Poll jobs (HTTPS/gRPC)"| Gitea
 ```
+
+Notice the communication direction for the runner: `gitea-runner` doesn't open any inbound ports. It polls `GITEA_INSTANCE_URL` outbound over HTTPS/gRPC to pick up queued workflow jobs, which keeps firewall rules simple and reduces attack surface.
+
+Separating the Git SSH endpoint onto port `2222` also keeps host administration cleanly isolated from developer traffic. On client workstations, a small `~/.ssh/config` block mapping `Host git.namju.kim` to `Port 2222` and `User git` lets `git clone` and `git push` run over standard SSH keys without colliding with the server's own OpenSSH daemon on port `22`. Meanwhile, HTTPS clones and web sessions stay behind Nginx Proxy Manager on `proxy_network`, while PostgreSQL traffic stays restricted to `database_network`.
 
 ---
 
 ## Docker Compose setup for Gitea and the runner
 
-Here is the full `development/docker-compose.yaml`. Notice how Gitea binds SSH on port `2222` (avoiding a conflict with the host's port `22`) and connects to the shared `database_network` where PostgreSQL runs.
+Here is the full `development/docker-compose.yaml`. Gitea binds SSH on port `2222` (avoiding a conflict with the host's port `22`) and connects to the shared `database_network` provisioned in my [PostgreSQL and Redis stack](/en/posts/homelab-v2-postgresql-redis-database-stack/).
 
 ```yaml
 # development/docker-compose.yaml
@@ -169,11 +159,12 @@ networks:
     external: true
 ```
 
-A few environment variables here do heavy lifting:
+A few environment variables here do the heavy lifting:
 
-- `ALLOW_ONLY_EXTERNAL_REGISTRATION: "true"` combined with `ENABLE_AUTO_REGISTRATION: "true"` lets first-time OIDC users sign in cleanly without creating a manual local account, while blocking anyone from registering via a form.
-- `REQUIRE_SIGNIN_VIEW: "true"` hides all repositories and user profiles from unauthenticated visitors.
-- `DOCKERD_ROOTLESS_ROOTLESSKIT_NET: slirp4netns` and `MTU: "65520"` give the rootless network stack reliable outbound connectivity without needing host root privileges inside the nested daemon.
+- **`ALLOW_ONLY_EXTERNAL_REGISTRATION: "true"` + `ENABLE_AUTO_REGISTRATION: "true"`**: Blocks manual sign-up forms while letting first-time Authelia OIDC users provision a Gitea account automatically on login.
+- **`REQUIRE_SIGNIN_VIEW: "true"`**: Hides all repositories and user profiles behind the sign-in screen for unauthenticated visitors.
+- **`GITEA_RUNNER_LABELS`**: Maps workflow `runs-on: ubuntu-latest` targets to the `node:22-bookworm` container image.
+- **`DOCKERD_ROOTLESS_ROOTLESSKIT_NET: slirp4netns` + `MTU: "65520"`**: Gives the rootless network stack reliable outbound connectivity for pulling images and packages without requiring host root privileges inside the nested daemon.
 
 ---
 
@@ -187,7 +178,10 @@ Once Gitea is up, open the admin console at `https://git.namju.kim/admin/auths` 
 - **Client Secret**: The plaintext secret matching the PBKDF2 hash registered in Authelia
 - **OpenID Connect Auto Discovery URL**: `https://auth.namju.kim/.well-known/openid-configuration`
 
-After saving, visiting `https://git.namju.kim` hides the username/password fields and shows only the **Sign in with Authelia** button. Clicking it bounces through Authelia SSO, maps `preferred_username` from the OIDC token, and provisions the Gitea account automatically on first login.
+After saving, visiting `https://git.namju.kim` hides the username and password fields and displays only the **Sign in with Authelia** button. Clicking it bounces through Authelia SSO, reads the `preferred_username` claim from the OIDC token, and provisions the Gitea user automatically on first sign-in.
+
+> **First admin account bootstrap**: If you set `ENABLE_PASSWORD_SIGNIN_FORM: "false"` before creating your initial admin user, you can lock yourself out of `/admin/auths`. Either leave password login enabled just long enough to register the Authelia OIDC source, or manage the initial admin account via `docker exec -u git gitea gitea admin user ...`.
+{: .prompt-info }
 
 ---
 
@@ -197,13 +191,11 @@ With Gitea running and OIDC working, register the runner in three steps:
 
 1. In Gitea, open **Site Administration → Actions → Runners** and copy the **Registration Token**.
 2. Add `GITEA_RUNNER_TOKEN=<your-token>` to `development/.env`.
-3. Start the runner container:
+3. Start the runner container and check `docker logs gitea-runner` to confirm it registers cleanly as `homelab-runner`:
 
 ```bash
 docker compose up -d runner
 ```
-
-Check `docker logs gitea-runner` to confirm it registers cleanly as `homelab-runner` and starts polling for jobs.
 
 ### Smoke-testing the rootless pipeline (`.gitea/workflows/build-test.yaml`)
 
@@ -228,21 +220,24 @@ jobs:
           id
 ```
 
-Push the commit and open the **Actions** tab in Gitea. The job should pick up `ubuntu-latest`, run the container steps inside `gitea-runner`'s nested `dockerd`, and finish green without ever touching the host Docker socket.
+Push the commit and open the **Actions** tab in Gitea. The job picks up `ubuntu-latest`, executes the steps inside `gitea-runner`'s nested `dockerd`, and finishes green without ever touching the host Docker socket.
+
+If a workflow stays stuck in the **Queued** state, inspect `docker logs gitea-runner` first. The two most common causes are a label mismatch—where `runs-on:` in the workflow YAML doesn't match any prefix defined in `GITEA_RUNNER_LABELS`—or a TLS/DNS issue preventing the runner container from reaching `https://git.namju.kim`. Confirming that the runner container shares `proxy_network` and that `GITEA_RUNNER_REGISTRATION_TOKEN` was copied from the current Gitea instance resolves most registration failures immediately.
 
 ---
 
 ## Production caveats and checklist
 
-> **Why `privileged: true` is still set on the runner**: RootlessKit inside Docker requires user-namespace creation and mount capabilities that standard unprivileged containers block by default. Even with `privileged: true` on the outer runner container, the inner `dockerd` drops to UID `1000` inside a separate user namespace—far safer than mounting `/var/run/docker.sock`, though you should still avoid running untrusted public pull requests on a homelab runner.
+A rootless runner removes the worst host-socket risks, but two operational details still need ongoing attention.
+
+> **Why `privileged: true` is still set and why build caches grow**: RootlessKit inside Docker requires user-namespace creation and mount capabilities that standard unprivileged containers block by default. Even with `privileged: true` on the outer runner container, the inner `dockerd` drops to UID `1000` inside a separate user namespace—far safer than mounting `/var/run/docker.sock`, though you should still avoid running untrusted public pull requests on a homelab runner. Also watch disk usage on the `runner_docker` volume, since nested Docker build caches accumulate quickly over time.
 {: .prompt-warning }
 
-> **First admin account bootstrap**: If you set `ENABLE_PASSWORD_SIGNIN_FORM: "false"` before creating your initial admin user, you can lock yourself out of `/admin/auths`. Either keep password login enabled just long enough to register the Authelia OIDC provider, or promote your first OIDC user via `docker exec -u git gitea gitea admin user change-password` / `gitea admin user must-change-password`.
-{: .prompt-info }
+Before calling your CI/CD setup complete, verify these four items:
 
-Before calling your CI/CD setup complete, verify:
+- [ ] `gitea_data` and the `gitea` PostgreSQL database are included in your automated backup schedule
+- [ ] Port `2222` is bound to `${SERVER_IP}` and restricted to the intended network scope
+- [ ] Unauthenticated requests to `https://git.namju.kim` hide repositories (`REQUIRE_SIGNIN_VIEW: "true"`) and show only the Authelia login button
+- [ ] `runner_docker` volume disk usage is monitored and pruned on a schedule so nested build caches don't fill the host disk
 
-- `gitea_data` and the `gitea` PostgreSQL database are included in your backup schedule.
-- Port `2222` is bound to `${SERVER_IP}` (not exposed accidentally if you only want LAN/VPN Git SSH access).
-- `runner_docker` volume disk usage is monitored or pruned periodically—nested Docker build caches grow quickly over time.
-- Unauthenticated requests to `https://git.namju.kim` redirect to sign-in (`REQUIRE_SIGNIN_VIEW: "true"`).
+{% linkpreview "https://docs.gitea.com/usage/actions/overview" %}

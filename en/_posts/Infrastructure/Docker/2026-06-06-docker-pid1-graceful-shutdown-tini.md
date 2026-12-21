@@ -14,7 +14,7 @@ mermaid: true
 
 ## How docker stop triggers a 10-second SIGKILL
 
-`docker stop` shuts down a container in two stages. First, Docker Engine sends `SIGTERM` (signal 15) to PID 1 inside the container and waits up to 10 seconds (configurable via `-t`). If PID 1 is still alive when the timer expires, Docker sends `SIGKILL` (signal 9), terminating the container immediately with exit code `128 + 9 = 137`.
+`docker stop` terminates a container in two distinct steps. First, Docker Engine sends `SIGTERM` (signal 15) to PID 1 inside the container and starts a grace timer—10 seconds by default, configurable with `-t`. If PID 1 exits cleanly before the timer expires, Docker marks the stop complete immediately. If PID 1 is still alive when the timer runs out, Docker sends `SIGKILL` (signal 9), which the kernel enforces unconditionally, killing the container with exit code `128 + 9 = 137`.
 
 ```mermaid
 sequenceDiagram
@@ -35,27 +35,32 @@ sequenceDiagram
     end
 ```
 
-A `SIGKILL` exit cuts active HTTP requests in half and turns routine deployments into user-facing errors:
+When a rolling deployment or container restart ends in `SIGKILL`, the impact goes far beyond a 10-second delay in your terminal:
 
-- **Dropped in-flight requests (502)**: Long-running API calls such as payment confirmations or report exports lose their upstream connection mid-flight.
-- **Uncommitted transactions and duplicate work**: Database pools close abruptly without draining, and Kafka consumers exit before committing processed offsets, triggering duplicate consumption after restart.
-- **Slow rolling restarts**: Every container in a multi-service stack wastes 10 seconds waiting for timeout before Docker moves on.
+- **Dropped in-flight HTTP requests (502)**: Multi-second API requests—payment confirmations, file uploads, or report exports—lose their upstream socket mid-response, causing reverse proxies to return `502 Bad Gateway` to clients.
+- **Aborted transactions and duplicate message processing**: Database connections drop without committing or rolling back cleanly. Kafka consumers die before committing offsets for already-processed batches, triggering duplicate consumption after the replacement container boots.
+- **Slow rolling restarts and rollbacks**: Every service container in a multi-service Compose stack wastes 10 seconds waiting for timeout before Docker moves on, stretching routine deployments and emergency rollbacks.
 
 ## Linux PID 1 signal rules and the shell-wrapper trap
 
-The Linux kernel treats PID 1 inside a PID namespace differently from normal processes in two ways:
+Inside a container's isolated PID namespace, the Linux kernel treats PID 1 differently from every other process in two ways:
 
-1. **Default signal handlers are suppressed**: Regular processes terminate on an unhandled `SIGTERM`, but PID 1 ignores `SIGTERM` and `SIGINT` unless it explicitly installs a handler.
-2. **Zombie reaping**: Orphaned child processes get reparented to PID 1. If PID 1 never calls `wait()`, zombie entries (`<defunct>`) accumulate in the process table.
+1. **Default signal actions don't apply**: A regular process terminates on an unhandled `SIGTERM` or `SIGINT`. PID 1 ignores any signal for which it hasn't explicitly registered a signal handler—a safeguard designed for host init systems like `systemd`.
+2. **Orphaned process reaping (zombie cleanup)**: Whenever a parent process dies before its children, the kernel reparents those orphaned children to PID 1. If PID 1 never calls `wait()` to collect their exit statuses, zombie entries (`<defunct>`) pile up in the process table until the container hits its PID limit.
 
-The most common failure mode in containers happens when `/bin/sh` sits at PID 1 and spawns your runtime (`java`, `node`, `python`) as a child process—either via Dockerfile shell form or an `entrypoint.sh` script that omits `exec`.
+The most common container shutdown bug happens when `/bin/sh` occupies PID 1 and spawns your actual runtime (`java`, `node`, `python`) as a child process. Two everyday Dockerfile patterns cause this:
 
-> A subtle detail observed during testing: Alpine's BusyBox `ash` applies a tail-call `exec` optimization on simple single-command shell forms like `CMD java GracefulApp`, accidentally placing `java` at PID 1. The moment you add an `entrypoint.sh` script, trailing commands, or switch to Debian/Ubuntu `dash`/`bash`, `/bin/sh` stays at PID 1 and blocks `SIGTERM`. Never rely on shell-specific optimizations; always use exec form or explicit `exec`.
+- Writing a shell-form instruction (`CMD java -jar app.jar`), which Docker wraps internally as `/bin/sh -c "java -jar app.jar"`.
+- Calling `java -jar app.jar` from a startup wrapper script (`entrypoint.sh`) without `exec`, leaving `entrypoint.sh` at PID 1 while `java` runs as a child such as PID 7.
+
+Because `/bin/sh` doesn't forward `SIGTERM` to child processes and ignores unhandled `SIGTERM` as PID 1, your JVM never learns that Docker asked it to shut down.
+
+> A subtle detail observed during testing: Alpine's BusyBox `ash` applies a tail-call `exec` optimization on simple single-command shell forms like `CMD java GracefulApp`, accidentally placing `java` at PID 1. The moment you add an `entrypoint.sh` script, trailing commands, or switch to Debian/Ubuntu `dash` or `bash`, `/bin/sh` stays at PID 1 and blocks `SIGTERM`. Never rely on shell-specific optimizations; always use exec form or explicit `exec`.
 {: .prompt-warning }
 
 ## Measuring shell wrapper vs. exec form vs. --init (tini)
 
-Using a minimal Java 21 program (`GracefulApp`) whose shutdown hook simulates a 1-second request drain, I compared three launch modes with `docker stop`:
+To measure the exact difference in shutdown latency and exit codes, I wrote a minimal Java 21 program (`GracefulApp`) that prints its PID on startup and registers a JVM shutdown hook simulating a 1-second request drain when `SIGTERM` arrives:
 
 ```java
 // GracefulApp.java
@@ -72,7 +77,7 @@ public class GracefulApp {
 }
 ```
 
-First, running `GracefulApp` from an `entrypoint.sh` script without `exec`:
+First, I launched `GracefulApp` through an `entrypoint.sh` wrapper that omits `exec`, then ran `docker stop -t 10`:
 
 ```sh
 #!/bin/sh
@@ -93,9 +98,9 @@ PID   PPID  COMMAND
 Elapsed=10.13s  ExitCode=137
 ```
 
-`entrypoint.sh` held PID 1, ignored `SIGTERM`, and waited the full **10.13 seconds** until Docker killed it with `ExitCode=137`.
+`entrypoint.sh` stayed at PID 1 while `java` ran as PID 7. When `SIGTERM` hit PID 1, the shell ignored it completely, the JVM shutdown hook never executed, and Docker waited the full **10.13 seconds** before killing the container with `ExitCode=137`.
 
-Switching to exec form (`CMD ["java", "GracefulApp"]`) or adding `--init` (`docker-init` / `tini`) changed the outcome immediately:
+Next, I ran the same program using Dockerfile exec form (`CMD ["java", "GracefulApp"]`) and again with `docker run --init` (which injects Docker's built-in `tini` binary as `docker-init` at PID 1):
 
 ```text
 # 2) Exec form: CMD ["java", "GracefulApp"]
@@ -116,6 +121,8 @@ PID   PPID  COMMAND
 StopElapsed=1.11s  ExitCode=143
 ```
 
+Both fixes delivered `SIGTERM` to the JVM immediately, ran the 1-second drain hook to completion, and exited cleanly in **1.1 seconds** with `ExitCode=143` (`128 + 15`, standard JVM exit on `SIGTERM`).
+
 | Launch mode | PID 1 | `SIGTERM` delivery | Measured stop time | Exit code | Reaps zombies |
 | :--- | :--- | :---: | :---: | :---: | :---: |
 | `entrypoint.sh` (no `exec`) | `entrypoint.sh` | Blocked | `10.13s` | `137` (`SIGKILL`) | No |
@@ -124,10 +131,10 @@ StopElapsed=1.11s  ExitCode=143
 
 ## Production patterns with exec form and tini
 
-Choose between two clean patterns depending on whether your container needs startup logic:
+In production, pick between two clean launch patterns depending on whether your container needs startup scripting:
 
-1. **No wrapper script**: Use JSON-array `ENTRYPOINT` in the Dockerfile and enable `init: true` in Compose (or `--init` on CLI). Docker's built-in `tini` takes PID 1, forwards signals cleanly, and reaps orphaned children.
-2. **Wrapper script needed**: End `entrypoint.sh` with `exec` so the JVM replaces the shell process in place instead of spawning as a child.
+1. **No startup script required (Exec form + `--init`)**: Declare `ENTRYPOINT` using JSON-array exec form in the Dockerfile, and turn on `--init` (or `init: true` in Docker Compose). Docker's bundled `docker-init` (`tini`) runs as PID 1, forwards signals straight to your application, and reaps orphaned child processes automatically.
+2. **Startup script required (explicit `exec` on the last line)**: If you need to expand environment variables or prepare files before starting the JVM, end `entrypoint.sh` with `exec`. The `exec` built-in replaces the shell process in place with `java` instead of spawning a child, so `java` inherits the shell's PID and receives `SIGTERM` directly.
 
 ```sh
 #!/bin/sh
@@ -145,11 +152,13 @@ services:
     stop_grace_period: 35s
 ```
 
-Always set `stop_grace_period` higher than your application's shutdown drain window so Docker does not cut off graceful termination early.
+Because Docker Compose defaults `stop_grace_period` to 10 seconds, always set it at least 5–10 seconds higher than your application's shutdown drain timeout. Otherwise, Docker will still send `SIGKILL` while Spring Boot is halfway through draining active requests.
+
+You should also recognize **when not to bundle `tini` or rely on `--init`**. First, if you run a single static binary (Go or Rust) or a pure JVM service on a minimal `distroless` base image that never forks helper subprocesses, exec form alone already handles `SIGTERM` cleanly—adding a separate `tini` binary inside the image only adds unnecessary surface area. Second, Docker's `--init` flag doesn't carry over to Kubernetes manifests. If a containerized service spawns short-lived child processes (such as FFmpeg, PDF renderers, or headless browsers) and runs on Kubernetes, either enable `shareProcessNamespace: true` in the Pod spec or bake `tini` explicitly into the image with `ENTRYPOINT ["/sbin/tini", "--"]` so behavior stays identical across runtimes.
 
 ## Aligning Spring Boot graceful shutdown and checklist
 
-Once `SIGTERM` reaches the JVM reliably, configure Spring Boot to stop accepting new requests and drain in-flight work before exiting:
+Once `SIGTERM` reaches the JVM reliably, configure Spring Boot so the embedded web server stops accepting new connections while giving in-flight requests time to finish before closing datasource pools and beans:
 
 ```yaml
 # application.yml (Spring Boot 3.x / 4.x)
@@ -161,14 +170,15 @@ spring:
     timeout-per-shutdown-phase: 30s
 ```
 
-Spring Boot 3.4 switched `server.shutdown` to `graceful` by default, but declaring `timeout-per-shutdown-phase` explicitly keeps your application and container budgets aligned.
+Spring Boot 3.4 switched `server.shutdown` to `graceful` by default, yet declaring `timeout-per-shutdown-phase` explicitly keeps your application drain window visible and synchronized with container orchestration timeouts. Also watch out for the race between `SIGTERM` delivery and upstream reverse-proxy deregistration: if a load balancer routes a new request just after the server stops accepting traffic, callers briefly see 502 errors. On Kubernetes, pair `SIGTERM` with a short `preStop` hook—see [Configuring Kubernetes probes, resource limits, and preStop graceful shutdown](/en/posts/kubernetes-probes-resource-limits-prestop-shutdown/) for the full Pod termination sequence.
 
-- **Keep timeout budgets nested**: Set `spring.lifecycle.timeout-per-shutdown-phase` (e.g., `30s`) strictly lower than Compose's `stop_grace_period` (e.g., `35s`).
-- **Treat `ExitCode=143` as normal for JVM `SIGTERM`**: OpenJDK exits with `128 + 15 = 143` on a clean `SIGTERM` shutdown. Do not confuse `143` with `137` (`SIGKILL`).
-- **Drain upstream proxies before stopping**: On Kubernetes, pair `SIGTERM` with a short `preStop` sleep so endpoints detach before the server closes—see [Configuring Kubernetes probes, resource limits, and preStop graceful shutdown](/en/posts/kubernetes-probes-resource-limits-prestop-shutdown/).
+Before shipping a containerized service to production, run through these four shutdown checks:
 
-## References
+- [ ] Does the Dockerfile use JSON-array exec form (`ENTRYPOINT [...]`) or end `entrypoint.sh` with `exec` so `/bin/sh` never blocks `SIGTERM` at PID 1?
+- [ ] For containers that spawn child subprocesses, is `init: true` (`docker run --init`) or an explicit `tini` entrypoint configured to reap zombies?
+- [ ] Are timeout budgets strictly nested (`spring.lifecycle.timeout-per-shutdown-phase: 30s` < Compose `stop_grace_period: 35s`) so Docker never interrupts an active drain with `SIGKILL`?
+- [ ] Do monitoring alerts and batch scripts distinguish normal JVM `SIGTERM` exits (`ExitCode=143`) from forced `SIGKILL` terminations (`ExitCode=137`)?
 
-- [Docker Docs — `docker container stop` reference](https://docs.docker.com/reference/cli/docker/container/stop/)
-- [Docker Docs — Compose `init` specification](https://docs.docker.com/reference/compose-file/services/#init)
-- [Spring Boot Reference — Graceful Shutdown](https://docs.spring.io/spring-boot/reference/web/graceful-shutdown.html)
+{% linkpreview "https://docs.docker.com/reference/cli/docker/container/stop/" %}
+{% linkpreview "https://docs.docker.com/reference/compose-file/services/#init" %}
+{% linkpreview "https://docs.spring.io/spring-boot/reference/web/graceful-shutdown.html" %}

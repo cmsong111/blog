@@ -12,35 +12,35 @@ mermaid: true
 > Tested with Prometheus `v2.54.1`, Node Exporter `v1.8.2`, and Docker Compose on a Mac mini / Linux homelab host.
 {: .prompt-info }
 
-## Why pull-based monitoring fits a homelab
+## 1. Comparing homelab monitoring tools and pull-based architecture
 
 When you run personal services and side projects around the clock on a Mac mini or a low-power x86 box, failures rarely announce themselves politely. A memory leak in one container pushes the host into heavy swap, or unchecked log files fill the root volume until the Docker daemon freezes completely.
 
-Reacting after an outage is already too late. I wanted a lightweight way to watch CPU, RAM, disk I/O, and network trends continuously so I could spot gradual drift before anything crashed.
+Reacting after an outage is already too late. Before choosing a monitoring stack, compare the three tools most homelab operators weigh for host and container metrics:
 
-For host metrics, I went with the standard **Prometheus** and **Node Exporter** stack:
+| Criteria | Prometheus + Node Exporter | Netdata | cAdvisor |
+| :--- | :--- | :--- | :--- |
+| **Primary scope** | Host OS plus any exporter (DB, apps, proxies) | Host OS, processes, and containers | Per-container CPU, memory, and network stats |
+| **Collection interval** | Typically 15s (configurable) | 1-second high-resolution real-time | Sub-second to second-level container stats |
+| **Long-term storage & queries** | Built-in TSDB (30d+) and PromQL | Strongest for live diagnostics (extra config for long retention) | No long-term storage (pairs with Prometheus) |
+| **Dashboarding** | Pairs with Grafana for custom dashboards | Turnkey web UI out of the box | Basic UI; usually consumed as a Prometheus exporter |
+| **Best fit** | Long-term trends, alerting, unified host + DB metrics | Zero-config real-time bottleneck hunting | Tracking per-container resource consumption |
+
+Because I wanted long-term trend analysis and a single scrape engine that could later pull database and application metrics too, I went with **Prometheus** and **Node Exporter**:
 
 ```mermaid
 flowchart TD
-    subgraph Host["Homelab Host OS"]
-        SYS["CPU, Memory, Disk I/O, Network"]
-    end
+    Host["Homelab Host OS (/proc, /sys, /)"]
+    NE["Node Exporter (:9100/metrics)"]
+    PROM["Prometheus (:9090 / 15s Scrape)"]
+    TSDB[("TSDB Storage (30d / 20GB)")]
+    NPM["Nginx Proxy Manager (SSL / Basic Auth)"]
+    Browser["Admin Browser (prometheus.namju.kim)"]
 
-    subgraph Monitoring["Docker Network (monitoring-net)"]
-        NE["node-exporter (:9100/metrics)"]
-        PROM["prometheus (:9090)"]
-        TSDB[("TSDB Storage")]
-    end
-
-    subgraph Ingress["External Gateway"]
-        NPM["Nginx Proxy Manager (SSL / Basic Auth)"]
-        BROWSER["Browser (prometheus.namju.kim)"]
-    end
-
-    SYS -->|"Read kernel metrics"| NE
+    Host -->|"Read kernel metrics (:ro)"| NE
     PROM -->|"Scrape every 15s"| NE
     PROM -->|"Write time-series blocks"| TSDB
-    BROWSER -->|"HTTPS + Auth"| NPM
+    Browser -->|"HTTPS + Auth"| NPM
     NPM -->|"Reverse proxy"| PROM
 ```
 
@@ -49,9 +49,9 @@ Instead of having agents push metrics to a central collector, Prometheus uses a 
 - **Centralized load control**: I adjust scrape intervals in one place (`prometheus.yml`) instead of reconfiguring every host or service.
 - **Built-in liveness detection**: If a target stops responding, Prometheus immediately records `up == 0` without needing a separate heartbeat check.
 
-When shouldn't you use this setup? If you only run two or three containers and just want a quick uptime check, a simpler tool like [Uptime Kuma](/en/posts/uptime-kuma-v2-homelab-service-monitoring/) takes five minutes to set up and uses almost no disk space. Prometheus pays off once you care about historical trends, PromQL queries, and Grafana dashboards.
+**When not to use this setup**: If you only run two or three containers and just want a quick uptime check, a simpler tool like [Uptime Kuma](/en/posts/uptime-kuma-v2-homelab-service-monitoring/) takes five minutes to set up and uses almost no disk space—and if you want instant real-time graphs without building Grafana panels, Netdata gets you there faster. Prometheus pays off once you care about historical trends, PromQL queries, and unified dashboards across hosts and databases.
 
-## How Node Exporter reads host metrics from a container
+## 2. How Node Exporter reads host metrics from a container
 
 The most common mistake when running Node Exporter in Docker is starting it without bind-mounting the host filesystems. Because Docker isolates each container in its own namespaces, an unmounted Node Exporter only reports virtual stats for its own container rather than the physical host.
 
@@ -68,7 +68,7 @@ Docker also creates dozens of ephemeral overlay filesystems (`overlay`, `shm`) a
 > Always mount host filesystems with the read-only flag (`:ro`). Granting write access to `/`, `/proc`, or `/sys` turns a compromised exporter container into full host access.
 {: .prompt-warning }
 
-## TSDB retention limits for limited homelab storage
+## 3. TSDB retention limits for limited homelab storage
 
 Prometheus buffers scraped samples in memory and compacts them into immutable two-hour TSDB blocks on disk. On a homelab with a modest SSD, leaving retention unbounded will eventually fill your disk—causing the exact outage you built monitoring to prevent.
 
@@ -80,7 +80,7 @@ I set three explicit storage flags on the Prometheus container:
 
 For the scrape interval (`scrape_interval`), `15s` hits a good balance on homelab hardware. It catches short CPU or I/O spikes without burning noticeable CPU cycles on scraping.
 
-## Docker Compose and Prometheus configuration
+## 4. Docker Compose and Prometheus configuration
 
 I keep all monitoring configs under a dedicated directory so the stack stays portable and easy to back up:
 
@@ -199,7 +199,7 @@ docker compose up -d
  ✔ Container monitoring-prometheus        Started   0.5s
 ```
 
-## Securing the Prometheus UI with Nginx Proxy Manager
+## 5. Securing the Prometheus UI with Nginx Proxy Manager
 
 To check Prometheus remotely over HTTPS, I route `prometheus.namju.kim` through Nginx Proxy Manager (NPM) using a wildcard Let's Encrypt certificate (covered in my [Cloudflare DDNS and NPM wildcard SSL setup](/en/posts/cloudflare-ddns-nginx-proxy-manager-wildcard-ssl/)).
 
@@ -228,7 +228,7 @@ Before leaving the proxy host public, lock it down with an NPM Access List:
 
 If you already run an SSO gateway like [Authelia with NPM](/en/posts/authelia-nginx-proxy-manager-sso-forward-auth/), you can protect Prometheus with forward auth instead of Basic Auth.
 
-## Verifying scrapes and running core PromQL queries
+## 6. Verifying scrapes and running core PromQL queries
 
 Once the containers are up, verify both the raw exporter output and the Prometheus scrape status.
 
@@ -289,11 +289,16 @@ You can paste these directly into the Prometheus **Graph** tab to check host hea
    ```
    Calculates disk consumption on the mounted host root (`/rootfs`).
 
-## Caveats and checklist
+## 7. Operational caveats, checklist, and references
 
 Before moving on to database metrics or Grafana dashboards, double-check these operational details:
 
-- **Read-only host mounts**: Verify `/proc`, `/sys`, and `/` are all mounted `:ro` and mapped to `--path.procfs`, `--path.sysfs`, and `--path.rootfs`.
-- **Dual retention caps**: Set both `--storage.tsdb.retention.time` and `--storage.tsdb.retention.size` so a sudden cardinality spike can't fill your SSD.
-- **No unauthenticated exposure**: Never publish port `9090` on a public IP without Basic Auth or SSO in front of it, and if you only access Prometheus locally or through Grafana, bind `127.0.0.1:9090:9090` instead.
-- **Next layer of visibility**: Host metrics catch hardware exhaustion, not database bottlenecks. Once this baseline is running, you can add [MariaDB and Redis exporters](/en/posts/mysqld-redis-exporter-database-monitoring/) to the same Prometheus instance and visualize everything in [Grafana](/en/posts/grafana-homelab-dashboard-alerting-setup/).
+- [ ] `/proc`, `/sys`, and `/` are all mounted read-only (`:ro`) and mapped cleanly to `--path.procfs`, `--path.sysfs`, and `--path.rootfs`.
+- [ ] Both `--storage.tsdb.retention.time` and `--storage.tsdb.retention.size` are configured so a sudden cardinality spike can't fill your SSD.
+- [ ] Port `9090` is never exposed without Basic Auth or SSO in front of it (or is bound to `127.0.0.1:9090:9090` when accessed only locally or through Grafana).
+- [ ] `Status > Targets` confirms `node-exporter` is `UP`, ready to expand with [MariaDB and Redis exporters](/en/posts/mysqld-redis-exporter-database-monitoring/) and [Grafana dashboards and alerting](/en/posts/grafana-homelab-dashboard-alerting-setup/).
+
+### References
+
+{% linkpreview "https://prometheus.io/docs/prometheus/latest/storage/" %}
+{% linkpreview "https://github.com/prometheus/node_exporter" %}

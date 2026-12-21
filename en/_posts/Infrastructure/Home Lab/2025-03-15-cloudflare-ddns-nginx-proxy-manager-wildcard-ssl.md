@@ -9,7 +9,7 @@ mermaid: true
 
 > Exposing a homelab on a residential internet line requires two things: automatic IP tracking and a reverse proxy that terminates TLS cleanly. This guide walks through syncing a dynamic public IP with Cloudflare DDNS and issuing an auto-renewing wildcard certificate (`*.namju.kim`) in Nginx Proxy Manager using DNS-01 validation.
 
-## Three hurdles when exposing a homelab
+## 1. Three hurdles when exposing a homelab
 
 Running a personal server on a Mac mini or a small x86 box starts out simple on a local `192.168.x.x` subnet. Once you want to reach your dev APIs, Portainer, or self-hosted wiki from outside your home network, residential ISPs introduce three friction points you don't deal with on AWS or GCP:
 
@@ -19,46 +19,26 @@ Running a personal server on a Mac mini or a small x86 box starts out simple on 
 
 Pairing **Cloudflare DDNS** with **Nginx Proxy Manager (NPM)** and a **DNS-01 wildcard certificate** solves all three problems with a single gateway stack.
 
-## Architecture and traffic flow
+## 2. Architecture and traffic flow
 
 When a browser requests `https://subdomain.namju.kim`, traffic moves through Cloudflare DNS, your home router, and NPM before reaching the target container on an isolated Docker bridge network:
 
 ```mermaid
 flowchart TD
-    Client["External Browser<br/>(https://*.namju.kim)"]
+    Client["External Browser (HTTPS 443)"]
+    CF["Cloudflare DNS and API"]
+    Router["Home Router (80/443 Forwarding)"]
+    DDNS["Cloudflare DDNS (5m IP Sync)"]
+    NPM["Nginx Proxy Manager (TLS & DNS-01)"]
+    Apps["Internal Containers (npm-network)"]
 
-    subgraph Cloudflare["Cloudflare DNS & API"]
-        CF_DNS["Authoritative DNS<br/>(namju.kim / *.namju.kim)"]
-        CF_API["Cloudflare API<br/>(Zone:DNS:Edit)"]
-    end
-
-    subgraph HomeRouter["Home Router"]
-        PF["Port Forwarding<br/>(80/443 -> Homelab 80/443)"]
-    end
-
-    subgraph Gateway["Gateway Stack (Docker)"]
-        DDNS["Cloudflare DDNS<br/>(Updates A record every 5m)"]
-        NPM["Nginx Proxy Manager<br/>(TLS Termination *.namju.kim)"]
-        Certbot["Certbot DNS-01<br/>(TXT Record Validation)"]
-    end
-
-    subgraph Services["Internal Containers (npm-network)"]
-        SVC1["Portainer (:9000)"]
-        SVC2["Vaultwarden (:80)"]
-        SVC3["Dev API (:8080)"]
-    end
-
-    Client -->|"1. DNS lookup"| CF_DNS
-    CF_DNS -.->|"2. Current public IP"| Client
-    Client -->|"3. HTTPS :443"| PF
-    PF -->|"4. Forward"| NPM
-
-    DDNS -->|"Sync public IP"| CF_API
-    Certbot -->|"Create/remove TXT record"| CF_API
-
-    NPM -->|"5. Proxy pass"| SVC1
-    NPM -->|"5. Proxy pass"| SVC2
-    NPM -->|"5. Proxy pass"| SVC3
+    Client -->|"1. DNS lookup"| CF
+    CF -.->|"2. Current public IP"| Client
+    Client -->|"3. HTTPS 443"| Router
+    Router -->|"4. Forward"| NPM
+    NPM -->|"5. Proxy pass"| Apps
+    DDNS -->|"Update A record"| CF
+    NPM -.->|"DNS-01 TXT check"| CF
 ```
 
 Here's what each component owns:
@@ -67,7 +47,7 @@ Here's what each component owns:
 - **DNS-01 challenge**: Instead of proving ownership over HTTP port 80, Certbot temporarily creates a `_acme-challenge.namju.kim` `TXT` record via the Cloudflare API. This works even if your ISP blocks port 80, and it's required for wildcard certificates (`*.namju.kim`).
 - **Nginx Proxy Manager (NPM)**: Terminates HTTPS on port 443 using the wildcard certificate and forwards decrypted traffic by hostname to backend containers attached to `npm-network`.
 
-## Step 1: Create a scoped Cloudflare API token
+## 3. Creating a scoped Cloudflare API token
 
 Both DDNS updates and DNS-01 challenges talk to the Cloudflare API. Follow least privilege and create a zone-scoped API token instead of reusing your Global API Key.
 
@@ -86,7 +66,7 @@ Both DDNS updates and DNS-01 challenges talk to the Cloudflare API. Follow least
    - **TTL / Client IP Filtering**: Optional; restrict if you want extra guardrails.
 4. Create the token and save the 40-character secret in a password manager. Cloudflare displays it only once.
 
-## Step 2: Deploy Cloudflare DDNS and NPM with Docker Compose
+## 4. Deploying Cloudflare DDNS and NPM with Docker Compose
 
 Keeping Cloudflare DDNS and NPM in one `compose.yaml` file lets you manage the entire ingress layer together and pre-create the shared `npm-network` bridge for downstream services.
 
@@ -179,7 +159,7 @@ INFO: Updating DNS records for namju.kim and *.namju.kim...
 INFO: Successfully updated DNS records.
 ```
 
-## Step 3: Issue a wildcard SSL certificate via DNS-01
+## 5. Issuing a wildcard SSL certificate via DNS-01
 
 Before issuing the certificate, configure your home router to forward **external TCP ports 80 and 443** to your homelab's static LAN IP (for example, `192.168.0.50:80` and `192.168.0.50:443`).
 
@@ -203,7 +183,7 @@ Before issuing the certificate, configure your home router to forward **external
 
 Once issued, `*.namju.kim, namju.kim` appears in the SSL list with a 90-day validity period and automatic background renewal enabled.
 
-## Step 4: Route subdomains with proxy hosts
+## 6. Routing subdomains with Proxy Hosts
 
 With the wildcard certificate ready, adding a new service takes two small steps: attach the service container to `npm-network` and map a subdomain in NPM. Here's an example routing [Portainer](/en/posts/portainer-business-docker-container-git-stacks/) (`portainer:9000`) to `portainer.namju.kim`.
 
@@ -255,7 +235,7 @@ networks:
 
 Opening `https://portainer.namju.kim` from outside your network now serves the dashboard over valid HTTPS backed by your wildcard certificate.
 
-## Operational trade-offs and checklist
+## 7. Operational trade-offs, checklist, and references
 
 ### Cloudflare Proxy (orange cloud) vs. DNS Only (grey cloud)
 
@@ -285,5 +265,9 @@ If the dry run succeeds with zero errors, renewals will run unattended every 60â
 - [ ] Cloudflare API token is scoped strictly to `Zone:DNS:Edit` and `Zone:Zone:Read` on a single zone.
 - [ ] Router forwards only TCP `80` and `443` to the homelab; NPM admin port `81` stays internal.
 - [ ] `docker logs cloudflare-ddns` confirms `namju.kim` and `*.namju.kim` match your current public IP.
-- [ ] `certbot renew --dry-run` passes inside the `nginx-proxy-manager` container.
-- [ ] **Websockets Support**, **Force SSL**, and **HTTP/2 Support** are enabled on interactive proxy hosts.
+- [ ] `certbot renew --dry-run` passes inside the `nginx-proxy-manager` container with zero errors.
+
+### References
+
+{% linkpreview "https://nginxproxymanager.com/guide/" %}
+{% linkpreview "https://github.com/favonia/cloudflare-ddns" %}

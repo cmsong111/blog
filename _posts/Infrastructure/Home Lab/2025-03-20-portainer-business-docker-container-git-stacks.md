@@ -11,7 +11,7 @@ mermaid: true
 
 ---
 
-## 1. 배경: 왜 CE 대신 처음부터 Business Edition(EE)인가?
+## 1. CE 대신 Business Edition(EE)을 선택하는 이유와 도입 한계
 
 홈서버 환경에서 도커 컨테이너를 GUI로 관리하고자 할 때 대부분 당연하게 커뮤니티 에디션(CE)을 먼저 설치합니다. 하지만 많은 분들이 놓치고 있는 강력한 공식 혜택이 있습니다.
 
@@ -30,53 +30,33 @@ Portainer 공식 홈페이지에서는 개인 홈랩, 학생, 소규모 엔지�
 
 개인 맥미니나 홈서버는 어차피 단일 노드 또는 2~3대 이내로 운영되므로, **3 Nodes Free 정책만으로 모든 엔터프라이즈 기능을 0원**에 온전히 누릴 수 있습니다. 특히 GitHub 저장소에 코드를 푸시하자마자 즉시 서버에 반영되는 **'진짜 GitOps'**를 구현하려면 Webhook을 완벽히 지원하는 EE 에디션이 필수적입니다.
 
+**언제 Portainer를 쓰지 말아야 하는가**: 이미 서버 전체를 Ansible, NixOS, 또는 Kubernetes(k3s + ArgoCD)처럼 선언적 IaC 도구로 완전히 통제하고 있다면 Portainer를 얹을 이유가 적습니다. 웹 UI에서 컨테이너나 환경 변수를 수동으로 변경하는 순간 Git에 선언된 상태와 어긋나는 드리프트(Drift)가 생기기 때문입니다. Portainer는 Docker Compose의 단순함을 유지하면서 시각적 제어와 가벼운 GitOps를 결합하고 싶을 때 가장 잘 맞습니다.
+
 ---
 
-## 2. 전체 GitOps 배포 파이프라인 아키텍처
+## 2. GitOps 배포 파이프라인 아키텍처
 
-개발자가 로컬 머신에서 Git 저장소에 Compose 파일을 커밋하고 푸시하면, GitHub Webhook이 홈서버의 Portainer EE로 신호를 보내 컨테이너를 무중단으로 자동 배포하는 전체 구조입니다.
+개발자가 로컬 머신에서 Git 저장소에 Compose 파일을 커밋하고 푸시하면, GitHub Webhook이 홈서버의 Portainer EE로 신호를 보내 컨테이너를 자동으로 재배포하는 구조입니다.
 
 ```mermaid
 flowchart TD
-    subgraph LocalDev["개발자 작업 환경"]
-        Dev["로컬 개발 머신 (MacBook / PC)"]
-        GitRepo["GitHub 비공개 저장소 (macmini-gitops-infra)"]
-    end
+    Dev["로컬 개발 머신 (git push)"]
+    GitRepo["GitHub 비공개 저장소 (macmini-gitops-infra)"]
+    NPM["Nginx Proxy Manager (HTTPS / WebSocket)"]
+    Portainer["Portainer Business EE (9000 / portainer_data)"]
+    DockerSock["Docker Engine (/var/run/docker.sock)"]
+    Stacks["GitOps 배포 스택 (Monitoring / Storage)"]
 
-    subgraph HomelabHost["홈서버 호스트 (Mac mini / Linux)"]
-        DockerSock["Docker Engine UNIX Socket (/var/run/docker.sock)"]
-
-        subgraph ManagementStack["중앙 관리 계층"]
-            Portainer["Portainer Business (EE)\n(Web UI: 9000 / HTTPS: 9443)"]
-            PortainerVol[("portainer_data 영속 볼륨")]
-            Portainer --- PortainerVol
-        end
-
-        subgraph ReverseProxy["인그레스 프록시 계층"]
-            NPM["Nginx Proxy Manager (SSL: portainer.namju.kim)"]
-        end
-
-        subgraph DeployedStacks["GitOps 자동 배포된 Stacks"]
-            Stack1["Monitoring Stack (Prometheus, Grafana)"]
-            Stack2["Storage Stack (MinIO, MariaDB, Redis)"]
-            Stack3["Automation Stack (n8n, Uptime Kuma)"]
-        end
-    end
-
-    Browser["외부 관리자 브라우저"] -->|"HTTPS 접속 & Webhook 전송"| NPM
-    NPM -->|"내부 프록시 라우팅 & WebSocket"| Portainer
-
-    Dev -->|"1. git push (compose.yaml 수정)"| GitRepo
-    GitRepo -->|"2. GitHub Webhook POST 호출"| NPM
-    Portainer -->|"3. 최신 Git 커밋 풀링 & Docker API 제어"| DockerSock
-    DockerSock -->|"4. 컨테이너 무중단 롤링 배포"| Stack1
-    DockerSock --> Stack2
-    DockerSock --> Stack3
+    Dev -->|"1. compose.yaml 푸시"| GitRepo
+    GitRepo -->|"2. Webhook POST"| NPM
+    NPM -->|"3. 내부 프록시 전달"| Portainer
+    Portainer -->|"4. 최신 커밋 풀링 및 배포"| DockerSock
+    DockerSock -->|"5. 컨테이너 갱신"| Stacks
 ```
 
 ---
 
-## 3. 1단계: 3 Nodes Free 무료 라이선스 키 발급
+## 3. 3 Nodes Free 무료 라이선스 키 발급
 
 Portainer Business Edition을 실행하기 전에 1분 만에 무료 라이선스 키를 발급받습니다.
 
@@ -86,7 +66,7 @@ Portainer Business Edition을 실행하기 전에 1분 만에 무료 라이선�
 
 ---
 
-## 4. 2단계: Portainer Business(EE) 컨테이너 배포 (`compose.yaml`)
+## 4. Portainer Business(EE) 컨테이너 배포 (`compose.yaml`)
 
 처음부터 `portainer/portainer-ee:latest` 이미지를 사용하여 컨테이너를 배포합니다.
 
@@ -142,9 +122,9 @@ docker compose up -d
 
 ---
 
-## 5. 3단계: Nginx Proxy Manager 리버스 프록시 및 WebSocket 연동
+## 5. Nginx Proxy Manager 리버스 프록시 및 WebSocket 연동
 
-내부 9000 포트 대신 `https://portainer.namju.kim` 도메인으로 안전하게 접근하도록 리버스 프록시 호스트를 등록합니다.
+앞서 구성한 [Cloudflare DDNS와 Nginx Proxy Manager 와일드카드 SSL 환경](/posts/cloudflare-ddns-nginx-proxy-manager-wildcard-ssl/)을 활용해 내부 9000 포트 대신 `https://portainer.namju.kim` 도메인으로 접근하도록 리버스 프록시 호스트를 등록합니다.
 
 ### 5.1 Proxy Host 세부 설정
 
@@ -156,19 +136,19 @@ NPM 관리자 대시보드(`http://<홈서버_IP>:81`)에서 **Add Proxy Host**�
    - **Forward Hostname / IP**: `portainer` (동일한 `npm-network` 내부이므로 서비스명 사용)
    - **Forward Port**: `9000`
    - **Block Common Exploits**: ON
-   - **Websockets Support**: **ON (필수!)**
-     > [!CAUTION]
-     > Portainer의 핵심 기능인 웹 콘솔(컨테이너 내부 `docker exec` 터미널 접속) 및 실시간 로그 스트리밍은 HTTP WebSocket을 통해 전송됩니다. 이 옵션을 켜지 않으면 셸 접속 시 즉시 연결이 끊어집니다.
-     {: .prompt-caution }
+   - **Websockets Support**: **ON (필수)**
 2. **SSL 탭**:
    - **SSL Certificate**: 미리 발급해 둔 `*.namju.kim` 와일드카드 인증서 선택
    - **Force SSL**: ON
    - **HTTP/2 Support**: ON
    - **HSTS Enabled**: ON
 
+> Portainer의 핵심 기능인 웹 콘솔(컨테이너 내부 `docker exec` 터미널 접속)과 실시간 로그 스트리밍은 HTTP WebSocket을 통해 전송됩니다. **Websockets Support**를 켜지 않으면 셸 접속 시 즉시 연결이 끊어집니다.
+{: .prompt-warning }
+
 ---
 
-## 6. 4단계: Git 저장소 연동 및 Webhook 기반 GitOps Stacks 배포
+## 6. Git 저장소 연동 및 Webhook 기반 GitOps Stacks 배포
 
 Portainer Business의 진가는 Git 저장소와 연동하여 인프라를 코드로 관리(IaC)하는 **Git-backed Stacks** 기능에서 발휘됩니다.
 
@@ -213,27 +193,29 @@ Portainer Business의 진가는 Git 저장소와 연동하여 인프라를 코�
 
 ---
 
-## 7. 5단계: 도커 소켓 보안과 EE 감사 로그(Activity Logs) 활용
+## 7. 도커 소켓 보안, 체크리스트 및 참고 자료
 
 Portainer는 호스트의 루트 권한과 동일한 `/var/run/docker.sock`을 제어하므로 보안 다층 방어가 필수적입니다.
 
 ### 7.1 엔터프라이즈 감사 로그 (Activity Logs) 점검
-Portainer Business 좌측 메뉴의 **Activity Logs**로 이동하면, 누가 언제 어떤 컨테이너를 재시작했는지, 어떤 이미지의 환경 변수를 조회했는지, 웹 콘솔 셸에 접속했는지가 초 단위로 모두 기록됩니다. 홈서버에 비정상적인 변경이 발생했을 때 원인을 추적하는 강력한 무기가 됩니다.
 
-### 7.2 외부 접근 통제 (NPM Access Lists)
-Portainer 관리자 페이지는 원칙적으로 외부 공인 IP에 무방비로 개방하지 않는 것이 안전합니다.
-NPM의 **Access Lists** 기능을 설정하여 홈 네트워크 내부 IP 대역(`192.168.0.0/16`) 또는 사설 VPN(Tailscale `100.64.0.0/10`)에서만 접근할 수 있도록 차단 규칙을 적용하는 것을 적극 권장합니다.
+Portainer Business 좌측 메뉴의 **Activity Logs**로 이동하면, 누가 언제 어떤 컨테이너를 재시작했는지, 어떤 이미지의 환경 변수를 조회했는지, 웹 콘솔 셸에 접속했는지가 초 단위로 모두 기록됩니다. 홈서버에 비정상적인 변경이 발생했을 때 원인을 추적하는 데 유용합니다.
 
----
+### 7.2 외부 접근 통제 (NPM Access Lists)와 Webhook 경로 주의사항
 
-## 8. 마치며
+Portainer 관리자 페이지는 원칙적으로 외부 공인 IP에 무방비로 개방하지 않는 것이 안전합니다. NPM의 **Access Lists** 기능을 설정하여 홈 네트워크 내부 IP 대역(`192.168.0.0/16`) 또는 사설 VPN(Tailscale `100.64.0.0/10`)에서만 접근할 수 있도록 차단 규칙을 적용하는 것을 권장합니다.
 
-처음부터 무료로 제공되는 Portainer Business Edition(EE)을 홈서버의 두뇌로 배치함으로써 다음과 같은 성과를 얻었습니다.
+> 도메인 전체를 사설 IP 허용 목록으로 막으면 GitHub의 Webhook POST 요청도 함께 차단됩니다. NPM의 Custom Nginx Configuration에서 `/api/stacks/webhooks/` 경로에 한해 GitHub Webhook IP 대역을 허용하거나, 외부 인그레스를 완전히 닫고 싶다면 Webhook 대신 주기적 Polling 방식으로 전환해야 합니다.
+{: .prompt-warning }
 
-- SSH 접속 없이 브라우저에서 모든 컨테이너와 볼륨, 네트워크를 직관적으로 제어
-- GitHub 저장소(`macmini-gitops-infra`)와 Webhook을 연동하여 Git Push 한 번으로 끝나는 완전한 GitOps 배포 파이프라인 완성
-- 활동 감사 로그(Activity Logs)와 RBAC를 통한 상용 서비스 수준의 홈랩 인프라 보안 구축
+### 7.3 적용 전 점검 체크리스트
 
-중앙 관리 시스템이 갖춰졌다면, 다음 과제는 백그라운드에서 실행되는 수십 개 오픈소스 컨테이너의 베이스 이미지를 항상 최신 보안 패치 상태로 유지하는 자동화입니다.
+- [ ] `portainer/portainer-ee:latest` 이미지에 **3 Nodes Free** 라이선스를 활성화하고 `no-new-privileges:true` 옵션을 적용했는가?
+- [ ] `9000`과 `9443` 포트를 `127.0.0.1`에만 바인딩하고, NPM Proxy Host에서 **Websockets Support**를 켰는가?
+- [ ] GitHub Fine-grained PAT 권한을 대상 저장소 1개와 `Contents: Read-only`로 제한했는가?
+- [ ] 테스트 커밋 푸시 후 GitHub Webhooks에서 `200 OK` 응답과 Portainer 스택 재배포를 확인하고, 이미지 자동 갱신이 필요한 스택은 [Watchtower 자동 갱신 구성](/posts/watchtower-automated-docker-container-updates/)과 역할이 겹치지 않도록 분리했는가?
 
-다음 포스트에서는 컨테이너의 최신 이미지를 주기적으로 감지하여 무중단으로 교체해 주는 **Watchtower 자동 갱신 전략**을 다루겠습니다.
+### 7.4 참고 자료
+
+{% linkpreview "https://www.portainer.io/take-3" %}
+{% linkpreview "https://docs.portainer.io/user/docker/stacks/add" %}

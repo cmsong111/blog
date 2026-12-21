@@ -24,40 +24,29 @@ mermaid: true
 이를 해결하기 위해 로그 수집 및 전체 텍스트 검색의 표준인 **ELK(Elasticsearch, Logstash, Kibana) 스택**을 도입합니다.
 
 ```mermaid
-flowchart LR
-    subgraph Host["홈서버 컨테이너 환경"]
-        APP1["Spring Boot 애플리케이션"]
-        APP2["Nginx Proxy Manager"]
-        DB["MariaDB / Redis"]
-        DOCKER_LOGS[("도커 컨테이너 표준 출력 로그<br/>(/var/lib/docker/containers)")]
-    end
-
-    subgraph Shipper["로그 수집기"]
-        FB["Filebeat 컨테이너<br/>(경량 로그 수집기)"]
-    end
-
-    subgraph LogPipeline["중앙 처리 및 검색 엔진"]
-        LS["Logstash (:5044)<br/>(로그 필터링 & 정형화)"]
-        ES[("Elasticsearch<br/>(단일 노드 / 1GB JVM)")]
-    end
-
-    subgraph UI["시각화 및 접근"]
-        KB["Kibana (:5601)"]
-        NPM["Nginx Proxy Manager<br/>(kibana.namju.kim)"]
-        ADMIN["엔지니어 브라우저"]
-    end
-
-    APP1 -->|"stdout / stderr"| DOCKER_LOGS
-    APP2 -->|"stdout / stderr"| DOCKER_LOGS
-    DB -->|"stdout / stderr"| DOCKER_LOGS
-
-    DOCKER_LOGS -->|"볼륨 마운트 읽기"| FB
-    FB -->|"Beats 프로토콜"| LS
-    LS -->|"파싱된 JSON 색인"| ES
+flowchart TD
+    APPS["홈서버 컨테이너<br/>(Spring Boot / NPM / DB)"] -->|"JSON 로그 마운트"| FB["Filebeat (로그 수집기)"]
+    FB -->|"Beats (:5044)"| LS["Logstash (파싱 및 정형화)"]
+    LS -->|"일자별 인덱스 색인"| ES[("Elasticsearch (단일 노드 / 1GB)")]
+    NPM["Nginx Proxy Manager"] -->|"HTTPS 리버스 프록시"| KB["Kibana (:5601)"]
     KB -->|"REST API 검색"| ES
-    NPM -->|"SSL 리버스 프록시"| KB
-    ADMIN -->|"HTTPS 웹 접속"| NPM
 ```
+
+### 1.1. ELK 스택 vs Grafana Loki + Promtail 선택 기준
+
+홈랩에서 중앙 로그 시스템을 고를 때는 흔히 ELK 스택과 Grafana Loki 스택을 비교하게 됩니다. 두 방식은 인덱싱 구조와 메모리 소비 특성이 뚜렷하게 다릅니다.
+
+| 비교 항목 | Docker ELK + Filebeat | Grafana Loki + Promtail(또는 Alloy) |
+| :--- | :--- | :--- |
+| **인덱싱 방식** | 로그 본문 전체 역인덱스(Full-Text Index) | 메타데이터 라벨만 인덱싱, 본문은 청크 압축 |
+| **홈랩 최소 RAM 요구량** | 경량 튜닝 후에도 약 2.5~3 GB 이상 권장 | 약 200~500 MB 수준으로 저사양 서버 구동 가능 |
+| **검색 표현력** | KQL·복합 집계·전문(Full-Text) 검색에 강점 | LogQL 라벨 필터 후 스트림 스캔 방식 |
+| **기존 Grafana 통합** | 별도 Kibana UI 사용 | 기존 Grafana UI 안에서 메트릭과 로그 교차 조회 |
+| **적합한 홈랩 환경** | 16 GB+ RAM, 복잡한 텍스트 검색·집계 중심 | 4~8 GB 저사양 호스트, 최소 메모리 우선 |
+
+### 1.2. 언제 ELK 스택을 쓰지 말아야 하는가
+
+Elasticsearch, Logstash, Kibana는 힙 메모리를 보수적으로 고정해도 JVM 오프힙(Off-heap)과 OS 페이지 캐시, Node.js 기반 Kibana 프로세스까지 합치면 호스트에서 약 2.5~3 GB의 RAM을 점유합니다. 라즈베리 파이(4~8 GB RAM)나 메모리가 빠듯한 미니 PC에서 애플리케이션 컨테이너와 함께 ELK를 띄우면 OOM Killer가 DB나 백엔드 컨테이너를 강제 종료할 위험이 큽니다. 호스트 RAM이 8 GB 이하이거나 라벨 기반 단순 로그 조회만 필요하다면 Grafana Loki 스택을 선택하는 편이 현실적입니다. 반대로 16 GB 이상 여유 메모리가 있고 KQL 기반 전문 검색과 필드 집계가 필요할 때 경량 ELK 구성이 제 역할을 합니다.
 
 ---
 
@@ -302,10 +291,11 @@ client_max_body_size 50M;
 
 ---
 
-## 6. Kibana 데이터 뷰(Data View) 등록 및 검색 실습
+## 6. Kibana 데이터 뷰 등록 및 7일 ILM 보관 정책
 
 스택이 정상 가동되면 브라우저에서 `https://kibana.namju.kim`에 접속합니다.
 
+### 6.1. Kibana 데이터 뷰(Data View) 등록
 1. `elastic` 계정과 설정한 `${ELASTIC_PASSWORD}`로 로그인합니다.
 2. 좌측 메뉴의 **Management > Stack Management > Data Views**(과거 Index Patterns)로 이동합니다.
 3. **Create data view**를 클릭합니다.
@@ -314,11 +304,9 @@ client_max_body_size 50M;
    - **Timestamp field**: `@timestamp`
 4. 저장을 완료한 후 좌측 메뉴의 **Analytics > Discover**로 이동합니다.
 
-이제 홈서버에서 구동되는 모든 컨테이너의 표준 출력이 밀리초 단위로 집약되며, `service_name: "spring-app"`이나 `message: "ERROR"`와 같은 KQL(Kibana Query Language) 쿼리를 활용해 원하는 장애 로그를 1초 만에 찾아낼 수 있습니다.
+이제 홈서버에서 구동되는 모든 컨테이너의 표준 출력이 밀리초 단위로 집약되며, `service_name: "spring-app"`이나 `message: "ERROR"`와 같은 KQL(Kibana Query Language) 쿼리를 활용해 원하는 장애 로그를 빠르게 찾아낼 수 있습니다.
 
----
-
-## 7. 홈서버를 위한 인덱스 수명 주기(ILM) 보관 정책
+### 6.2. 인덱스 수명 주기(ILM) 7일 보관 정책
 
 로그가 무제한으로 쌓이면 Elasticsearch의 샤드 수와 디스크 사용량이 감당할 수 없을 정도로 불어납니다. 홈서버의 안정성을 위해 **인덱스 수명 주기 관리(ILM)** 정책을 반드시 적용해야 합니다.
 
@@ -331,16 +319,26 @@ Kibana의 **Stack Management > Index Lifecycle Policies**에서 새 정책을 �
    - **Move to delete phase after**: `7 days` (7일 경과 시)
 5. 저장을 완료한 후 `homelab-docker-logs-*` 인덱스 템플릿에 해당 ILM 정책을 바인딩합니다.
 
-이렇게 설정해 두면 7일이 지난 일자별 인덱스는 백그라운드에서 자동으로 완전 삭제되어 디스크 여유 공간이 항상 보장됩니다.
+이렇게 설정해 두면 7일이 지난 일자별 인덱스는 백그라운드에서 자동으로 완전 삭제되어 디스크 여유 공간이 유지됩니다.
+
+> **운영 함정 주의:** Elastic Stack 8.x의 `docker-compose.yml`에서 `ELASTICSEARCH_USERNAME=elastic`으로 Kibana를 연결하면 보안 경고나 버전 업그레이드 시 호환성 제약이 발생할 수 있으므로, 장기 운영 단계에서는 `kibana_system` 전용 서비스 계정의 비밀번호를 설정하거나 Enrollment Token으로 분리하는 편이 안전합니다. 또한 ILM 정책을 만들기만 하고 인덱스 템플릿(`homelab-docker-logs-*`)에 연결하지 않으면 기존·신규 인덱스 모두 삭제되지 않고 디스크를 계속 채우게 되므로, 템플릿 바인딩 여부와 Elasticsearch 워터마크(디스크 85% 도달 시 읽기 전용 전환)를 함께 점검해야 합니다.
+{: .prompt-warning }
 
 ---
 
 ## 정리
 
-홈서버 환경에서 경량 Docker ELK 스택을 성공적으로 구축하기 위한 핵심 요소를 요약하면 다음과 같습니다.
+홈서버에서 경량 Docker ELK 스택을 안정적으로 운영하기 전 최종 점검할 체크리스트입니다.
 
-1. **자원 상한 고정**: 단일 노드 설정(`discovery.type=single-node`)과 JVM 힙 메모리 고정(`ES 1GB`, `Logstash 512MB`)을 통해 홈서버의 물리 메모리를 고갈시키지 않도록 방어했습니다.
-2. **Filebeat + Docker 메타데이터 파이프라인**: 호스트 컨테이너 로그를 안전하게 읽어와 서비스명과 표준 타임스탬프가 매핑된 구조화된 JSON으로 변환했습니다.
-3. **ILM 기반 자동 디스크 관리**: 7일 보관 주기를 적용하여 디스크 풀 장애 없이 항구적으로 무중단 운영할 수 있는 토대를 마련했습니다.
+- [ ] **Linux 커널 `vm.max_map_count` 영구 적용**: 호스트에서 `sysctl vm.max_map_count` 값이 `262144` 이상이며 `/etc/sysctl.conf`에 영구 등록되었는가?
+- [ ] **JVM 힙 상한 및 단일 노드 고정**: `discovery.type=single-node`와 `ES_JAVA_OPTS=-Xms1g -Xmx1g`, `LS_JAVA_OPTS=-Xms512m -Xmx512m` 설정으로 메모리 고갈을 차단했는가?
+- [ ] **내부 포트 루프백 격리 및 Nginx 타임아웃**: Elasticsearch(`9200`)와 Logstash(`5044`)를 `127.0.0.1`에만 바인딩하고, NPM에 `proxy_read_timeout 300s`를 반영했는가?
+- [ ] **ILM 정책의 인덱스 템플릿 바인딩**: `homelab-7day-retention` 정책이 `homelab-docker-logs-*` 인덱스 템플릿에 정상 연결되어 7일 경과 인덱스가 자동 정리되는가?
 
-이로써 **Prometheus + Grafana(시계열 메트릭 모니터링)**와 **ELK Stack(중앙 집중 로그 분석)**이라는 홈서버 관측성(Observability)의 2대 축이 완벽하게 확립되었습니다.
+[Prometheus와 Grafana 기반 시계열 메트릭 모니터링](/posts/grafana-homelab-dashboard-alerting-setup/)에 이 ELK 로그 파이프라인을 더하면, 홈서버의 메트릭과 컨테이너 로그를 함께 추적하는 관측성 기반이 완성됩니다.
+
+### 참고 자료
+
+{% linkpreview "https://www.elastic.co/guide/en/elasticsearch/reference/current/docker.html" %}
+
+{% linkpreview "https://www.elastic.co/guide/en/elasticsearch/reference/current/index-lifecycle-management.html" %}

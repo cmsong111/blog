@@ -41,8 +41,8 @@ flowchart TD
     end
     A1 -->|"1. DNS query (web-api)"| DNS
     DNS -->|"2. Reply 172.26.0.2"| A1
-    A1 <-->|"3. veth pair L2 traffic"| BR
-    BR <-->|"veth pair"| B1
+    A1 -->|"3. veth pair L2 forward"| BR
+    BR -->|"4. veth pair deliver"| B1
 ```
 
 Traffic between two containers on the same bridge stays inside host kernel memory without touching physical network cards. Meanwhile, containers attached to separate user-defined bridges remain isolated at Layer 2 and Layer 3, preventing accidental cross-stack access on a shared host.
@@ -145,14 +145,22 @@ Docker Compose automatically creates a user-defined bridge (`<project>_default`)
 - **Cross-project DNS lookups fail by default**: Two separate Compose projects live on separate bridges, so service names from Stack A will not resolve inside Stack B. To connect stacks selectively or block outbound DB access, use `external: true` and `internal: true` networks as covered in [Isolating networks with internal and connecting multi-stack apps via external networks in Docker Compose](/en/posts/docker-compose-internal-external-network-isolation/).
 - **JVM DNS caching after container replacement**: If a dependency container restarts and receives a new IP on the bridge, stale DNS caches can cause brief connection failures. Modern OpenJDK defaults to a 30-second positive TTL (`networkaddress.cache.ttl=30`), so in high-churn environments you can lower it explicitly via `-Dsun.net.inetaddr.ttl=5` or `java.security`.
 
+> Docker automatically allocates user-defined bridge subnets from the `172.17.0.0/16`–`172.31.0.0/16` pool by default. If your corporate VPN or cloud VPC uses an overlapping CIDR block, outbound traffic from containers to internal company hosts gets swallowed by the local bridge route. Configure `default-address-pools` in `/etc/docker/daemon.json` or pass an explicit non-overlapping `--subnet` to avoid silent routing black holes.
+{: .prompt-warning }
+
+A user-defined bridge is the default workhorse for single-host workloads, but don't force it where another network driver fits better. Bridge networks are scoped to a single Docker daemon, so multi-host container communication requires a Swarm `overlay` network or a Kubernetes CNI plugin instead. Likewise, if a workload pushes extreme packet rates where kernel NAT (`iptables`/`nftables`) overhead becomes measurable—or if a monitoring agent needs direct access to host interfaces—evaluate `host` networking rather than routing everything through a virtual bridge.
+
 ## Production checklist
 
-- **Never run production workloads on the default bridge**: Always attach containers to an explicit user-defined bridge or manage them through Compose.
-- **Avoid legacy `--link` flags**: `--link` injects static entries into `/etc/hosts` that go stale when target containers restart.
-- **Keep internal services unpublished**: Containers on the same user-defined bridge talk over internal ports without `-p` host port bindings. For the boundary between internal ports, `EXPOSE`, and `-p`, see [Docker EXPOSE vs -p port mapping and host networking](/en/posts/docker-port-mapping-expose-host-network/).
+Verify these four items before deploying containers on bridge networks:
+
+- [ ] Never run production workloads on the default bridge (`docker0`)—always attach containers to an explicit user-defined bridge or manage them through Compose.
+- [ ] Remove legacy `--link` flags, which inject static `/etc/hosts` entries that break as soon as a target container restarts with a new IP.
+- [ ] Keep internal dependencies unpublished: containers on the same user-defined bridge talk over internal container ports without `-p` host bindings (see [Docker EXPOSE vs -p port mapping and host networking](/en/posts/docker-port-mapping-expose-host-network/) for the full boundary).
+- [ ] Confirm that your Docker `default-address-pools` or custom `--subnet` doesn't collide with corporate VPN/VPC CIDRs, and verify DNS cache TTLs in both the JVM and reverse proxies.
 
 ## References
 
-- [Docker Docs — Bridge network driver](https://docs.docker.com/engine/network/drivers/bridge/)
-- [Docker Docs — Embedded DNS server (`127.0.0.11`)](https://docs.docker.com/engine/network/#dns-services)
-- [Docker Docs — Networking in Compose](https://docs.docker.com/compose/how-tos/networking/)
+{% linkpreview "https://docs.docker.com/engine/network/drivers/bridge/" %}
+{% linkpreview "https://docs.docker.com/engine/network/#dns-services" %}
+{% linkpreview "https://docs.docker.com/compose/how-tos/networking/" %}

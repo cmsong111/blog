@@ -152,6 +152,8 @@ services:
 
 Docker Compose의 `stop_grace_period`는 기본 10초이므로, Spring Boot의 드레인 타임아웃보다 최소 5~10초 이상 넉넉하게 잡아야 정상 종료 도중에 `SIGKILL`을 맞지 않습니다.
 
+**언제 `--init`이나 별도 `tini` 바이너리를 쓰지 말아야 하는가**도 짚어 둘 필요가 있습니다. 첫째, 단일 정적 바이너리(Go, Rust)나 외부 서브프로세스를 전혀 포크하지 않는 순수 JVM 서비스가 `distroless`처럼 셸조차 없는 최소 이미지 위에서 Exec form으로 직접 실행된다면, 자체 시그널 핸들러만으로 충분하므로 이미지에 별도 `tini` 바이너리를 굳이 추가하지 않아도 됩니다. 둘째, Kubernetes 환경에서는 Docker의 `--init` 플래그가 그대로 전달되지 않으므로, 좀비 프로세스를 회수해야 하는 워크로드(PDF 변환·FFmpeg·헤드리스 브라우저 호출 등)라면 Pod 스펙의 `shareProcessNamespace: true`를 활용하거나 이미지 안에 `tini`를 직접 포함해 `ENTRYPOINT ["/sbin/tini", "--"]`로 감싸는 편이 이식성이 높습니다.
+
 ## Spring Boot Graceful Shutdown 연동과 운영 체크리스트
 
 컨테이너 레벨에서 `SIGTERM` 전달이 보장되었다면, 이제 애플리케이션이 시그널을 받았을 때 신규 요청을 거절하고 진행 중인 요청만 안전하게 마무리하도록 설정합니다.
@@ -166,14 +168,15 @@ spring:
     timeout-per-shutdown-phase: 30s
 ```
 
-Spring Boot 3.4부터 `server.shutdown` 기본값이 `graceful`로 바뀌었지만, 명시적으로 `timeout-per-shutdown-phase`를 선언하고 인프라 타임아웃과 맞추는 것이 안전합니다.
+Spring Boot 3.4부터 `server.shutdown` 기본값이 `graceful`로 바뀌었지만, 명시적으로 `timeout-per-shutdown-phase`를 선언하고 인프라 타임아웃과 맞추는 것이 안전합니다. 또한 `SIGTERM` 전달과 동시에 리버스 프록시 라우팅 제거가 겹치면 찰나의 502 오류가 날 수 있습니다. Kubernetes에서는 `preStop` 훅으로 짧은 유예 시간을 두며, 상세 흐름은 [Kubernetes Probe와 리소스 제한, preStop 무중단 종료 설정](/posts/kubernetes-probes-resource-limits-prestop-shutdown/)에서 확인할 수 있습니다.
 
-- **타임아웃 계층 정렬**: `spring.lifecycle.timeout-per-shutdown-phase`(예: 30s) < Compose `stop_grace_period`(예: 35s) 순서를 지켜야 앱이 커넥션 풀을 닫기 전에 Docker가 `SIGKILL`을 보내지 않습니다.
-- **`ExitCode=143` 정상 해석**: Java 프로세스는 `SIGTERM`(15)으로 정상 종료할 때 관례적으로 `128 + 15 = 143`을 반환합니다. 종료 코드 `137`(SIGKILL)과 혼동하지 않도록 모니터링·배치 스크립트에서 구분해야 합니다.
-- **프록시/오케스트레이터 드레인 순서**: `SIGTERM` 전달과 동시에 리버스 프록시 라우팅 제거가 겹치면 찰나의 502 오류가 날 수 있습니다. Kubernetes에서는 `preStop` 훅으로 짧은 유예 시간을 두며, 상세 흐름은 [Kubernetes Probe와 리소스 제한, preStop 무중단 종료 설정](/posts/kubernetes-probes-resource-limits-prestop-shutdown/)에서 확인할 수 있습니다.
+프로덕션 컨테이너에 무중단 종료를 적용하기 전 아래 네 가지를 점검합니다.
 
-## 참고 자료
+- [ ] Dockerfile의 `ENTRYPOINT`/`CMD`가 JSON 배열 Exec form이거나, `entrypoint.sh` 마지막 줄에 `exec`가 명시되어 `java` 프로세스가 시그널을 직접 받는가?
+- [ ] 서브프로세스를 생성하는 워크로드라면 Compose `init: true` (`docker run --init`) 또는 이미지 내 `tini`를 통해 좀비 프로세스를 회수하도록 구성했는가?
+- [ ] 타임아웃 계층이 `spring.lifecycle.timeout-per-shutdown-phase`(예: `30s`) < Compose `stop_grace_period`(예: `35s`) 순서로 정렬되어 드레인 도중 `SIGKILL`을 맞지 않는가?
+- [ ] 모니터링·배치 스크립트에서 정상 `SIGTERM` 종료 코드(`143`)와 강제 `SIGKILL` 종료 코드(`137`)를 구분해 알람 오탐이나 장애 누락을 막고 있는가?
 
-- [Docker 공식 문서 — `docker container stop` 레퍼런스](https://docs.docker.com/reference/cli/docker/container/stop/)
-- [Docker 공식 문서 — `docker run --init` 및 Compose `init` 스펙](https://docs.docker.com/reference/compose-file/services/#init)
-- [Spring Boot 공식 문서 — Graceful Shutdown](https://docs.spring.io/spring-boot/reference/web/graceful-shutdown.html)
+{% linkpreview "https://docs.docker.com/reference/cli/docker/container/stop/" %}
+{% linkpreview "https://docs.docker.com/reference/compose-file/services/#init" %}
+{% linkpreview "https://docs.spring.io/spring-boot/reference/web/graceful-shutdown.html" %}

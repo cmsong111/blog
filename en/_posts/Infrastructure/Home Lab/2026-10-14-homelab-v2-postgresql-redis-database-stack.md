@@ -24,13 +24,13 @@ In my first homelab iteration, I ran [a shared MariaDB and Redis stack](/en/post
 
 For homelab v2, I standardized on a single **PostgreSQL** instance (with `SCRAM-SHA-256` enforced) and **Redis 8** (with AOF persistence), backed by an **idempotent Bash script** that creates isolated per-service roles and databases on demand.
 
-| Approach | Memory Overhead | Privilege Isolation | Rebuild / Backup Effort |
-| :--- | :--- | :--- | :--- |
-| **Per-app DB container** | High (N instances) | Strong (separate processes) | High (N backup jobs & upgrades) |
-| **Shared DB + single user** | Low | Poor (blast radius spans all apps) | Low, but risky |
-| **Shared Postgres + per-app role (v2)** | Low | Strong (per-DB ownership) | Low (single dump target + script) |
+| Approach | Memory Overhead | Privilege Isolation | Auth & App Compatibility | Rebuild / Backup Effort |
+| :--- | :--- | :--- | :--- | :--- |
+| **Homelab v1 (Shared MariaDB + SQLite)** | Low (1 MariaDB + local SQLite files) | Poor (shared user blast radius across apps) | Legacy MariaDB defaults; some v2 apps require Postgres | Split backups across scattered SQLite files |
+| **Per-app DB container** | High (N database instances) | Strong (separate processes & volumes) | Each app picks its exact engine version | High (N backup jobs and major upgrades) |
+| **Homelab v2 (Shared Postgres + Redis + per-app roles)** | Low (1 PostgreSQL + 1 Redis) | Strong (per-DB ownership & role isolation) | `SCRAM-SHA-256`, `JSONB`, native fit for LLDAP/Authelia/Outline | Low (single `pg_dumpall` + idempotent script) |
 
-**When not to share a single database instance**: Don't consolidate workloads that require different PostgreSQL major versions, strict noisy-neighbor I/O isolation, or independent maintenance windows. In a multi-team production environment, separate instances per service are worth the extra cost; on a single-node homelab, per-service roles on one well-tuned instance hit the sweet spot.
+**When not to share a single database instance**: Don't consolidate workloads that require different PostgreSQL major versions, conflicting extensions (`pgvector`, `PostGIS`, `TimescaleDB`), strict noisy-neighbor I/O isolation, or independent maintenance windows. In a multi-team production environment, separate instances per service are worth the extra cost; on a single-node homelab, per-service roles on one well-tuned PostgreSQL and Redis stack hit the sweet spot.
 
 ---
 
@@ -142,9 +142,9 @@ networks:
 
 ### Key configuration choices
 
-1. **`POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"`**: Forces salted `SCRAM-SHA-256` challenge-response authentication during cluster initialization instead of legacy MD5 hashes.
-2. **`redis-server --appendonly yes`**: Turns on Append-Only File (AOF) persistence so Authelia sessions and Outline queues survive container restarts.
-3. **Explicit healthchecks**: Both `pg_isready` and `redis-cli ping` give operators and dependent scripts a reliable readiness signal instead of guessing with `sleep`.
+1. **`POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"`**: Forces salted `SCRAM-SHA-256` challenge-response authentication during cluster initialization instead of legacy MD5 hashes. Because this flag only runs during initial `initdb`, verify it is present before creating `postgres_data` for the first time.
+2. **`redis-server --appendonly yes`**: Turns on Append-Only File (AOF) persistence so Authelia sessions and Outline job queues survive container restarts. For a homelab, default AOF `everysec` fsync balances durability against SSD wear without slowing down cache writes.
+3. **Explicit healthchecks**: Both `pg_isready` and `redis-cli ping` give operators and dependent scripts a reliable readiness signal instead of guessing with `sleep`. Notice the doubled `$$POSTGRES_USER` inside the YAML string so Docker Compose passes the literal variable into the container shell rather than expanding it on the host.
 
 ---
 
@@ -222,7 +222,7 @@ echo "==> All application databases are ready."
 
 PostgreSQL does not support `CREATE ROLE IF NOT EXISTS` or `CREATE DATABASE IF NOT EXISTS` in standard DDL. Instead, the script queries the system catalogs (`pg_roles` and `pg_database`) and uses `format()` with `%I` (identifier escaping) and `%L` (literal escaping) to generate the DDL statement only when the object is missing.
 
-`psql`'s `\gexec` meta-command takes every column of every row returned by the previous query and executes it as a SQL statement. When the role or database already exists, the `SELECT` returns zero rows and `\gexec` does nothing—no duplicate-object errors, and safe quoting even if a password contains special characters.
+`psql`'s `\gexec` meta-command takes every column of every row returned by the previous query and executes it as a SQL statement. When the role or database already exists, the `SELECT` returns zero rows and `\gexec` does nothing—no duplicate-object errors, and safe quoting even if a password contains special characters. Passing `-X` ignores any `~/.psqlrc` overrides on the host or image, and `-v ON_ERROR_STOP=1` ensures a failing statement halts the loop immediately instead of silently continuing to the next service.
 
 ---
 
@@ -261,12 +261,20 @@ You should see `lldap`, `authelia`, `gitea`, and `outline` owned by `lldap_user`
 {: .prompt-warning }
 
 - **Password rotation**: Because the script skips existing roles, rotating a password in `.env` won't automatically update PostgreSQL. Run `ALTER ROLE <user> WITH PASSWORD '...'` explicitly when rotating secrets.
+- **Connection pool budgeting**: When four or more apps share one PostgreSQL container (default `max_connections = 100`), configure conservative pool sizes in each service (for example, 5–10 connections per homelab app) so a single runaway container cannot exhaust slots for Authelia or LLDAP.
 - **Redis authentication**: If `SERVER_IP` is reachable from other machines on your LAN, add `--requirepass` to the Redis command or remove the host `ports:` binding altogether so only `database_network` containers can reach port `6379`.
-- **Pre-launch checklist**:
-  - [ ] `database_network` created as an external Docker bridge network
-  - [ ] `POSTGRES_INITDB_ARGS` sets `--auth-host=scram-sha-256`
-  - [ ] Ports bound only to private `SERVER_IP` (or omitted for container-only access)
-  - [ ] `create-databases.sh` succeeds twice in a row with zero errors
-  - [ ] Automated `pg_dumpall` backup scheduled off-host
+
+Before pointing application stacks at this database layer, run through these four checks:
+
+- [ ] **External network and SCRAM auth**: Is `database_network` pre-created as an external bridge network, with `--auth-host=scram-sha-256` set in `POSTGRES_INITDB_ARGS`?
+- [ ] **Pinned major tag and private binding**: Did you pin a specific PostgreSQL major version (such as `postgres:17`) and restrict ports `5432`/`6379` to `SERVER_IP` or container-only access?
+- [ ] **Idempotency verified**: Does `./scripts/create-databases.sh` succeed twice in a row with exit code `0`, and does `\l` confirm each database has its own owner role?
+- [ ] **Off-host backup scheduled**: Is a recurring `pg_dumpall` (plus Redis AOF volume backup) stored off-host so a single disk failure cannot wipe every service at once?
 
 With the core persistence tier in place, the next building block in homelab v2 is centralizing user accounts—see [running LLDAP as a lightweight homelab directory service](/en/posts/lldap-lightweight-directory-service-homelab/).
+
+### References
+
+{% linkpreview "https://www.postgresql.org/docs/current/app-psql.html" %}
+
+{% linkpreview "https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/" %}

@@ -16,22 +16,22 @@ mermaid: true
 
 ## Why self-hosted services need a central auth gate
 
-Once a homelab grows past a handful of containers, authentication turns into the weakest link. Admin tools like Portainer or Uptime Kuma either ship with basic local login forms, lack brute-force rate limiting, or expire sessions differently from one app to the next. If a CVE lands in one web UI's auth handler, an attacker can walk straight past it because the reverse proxy forwarded the packet untouched.
+Once a homelab grows past a handful of containers, authentication turns into the weakest link. Admin tools like Portainer or Uptime Kuma ship with basic local login forms, inconsistent session timeouts, and little or no brute-force protection. If a CVE lands in one web UI's auth handler, an attacker can reach it directly because the reverse proxy forwards the HTTP packet untouched.
 
-Forward Auth flips that model around. Instead of letting the backend application decide whether a request is authenticated, the reverse proxy asks a central identity gateway first. Unauthenticated traffic never reaches the upstream container.
+Forward Auth moves that security boundary up to the reverse proxy layer. Instead of letting the backend container decide whether a request is valid, Nginx asks a central identity gateway first. Unauthenticated traffic never reaches the upstream app.
 
-I chose **Authelia** because it covers both halves of a homelab auth stack in a single lightweight binary:
+I chose **Authelia** because a single lightweight binary covers both halves of a homelab auth stack:
 
-1. **Forward Auth (`auth_request`)**: Sits in front of apps that don't speak OIDC (or admin panels where you want a second outer gate) and blocks unauthenticated HTTP requests at Nginx.
-2. **OIDC (OpenID Connect) provider**: Issues standard OAuth2/OIDC tokens for modern apps like [Gitea](/en/posts/gitea-rootless-docker-actions-runner-cicd/) and [Outline Wiki](/en/posts/outline-wiki-self-hosted-oidc-sso-setup/), so every service shares one identity store.
+1. **Forward Auth (`auth_request`)**: Sits in front of apps that don't speak OIDC (or admin panels where you want a second outer gate) and blocks unauthenticated HTTP requests inside Nginx.
+2. **OIDC (OpenID Connect) provider**: Issues standard OAuth2/OIDC tokens for modern apps like [Gitea](/en/posts/gitea-rootless-docker-actions-runner-cicd/) and [Outline Wiki](/en/posts/outline-wiki-self-hosted-oidc-sso-setup/), so every service shares one central directory.
 
-| Approach | Best fit | Trade-offs |
-| :--- | :--- | :--- |
-| **Authelia Forward Auth** | Legacy dashboards, admin UIs without OIDC, extra perimeter gate | Requires per-host Nginx snippets; breaks non-browser API clients unless paths are bypassed |
-| **Authelia OIDC Provider** | Apps with native OIDC (Gitea, Outline, Portainer BE) | App-level role mapping works natively, but each client needs a registered secret and callback URI |
-| **Authentik / Keycloak** | Large orgs needing SAML, complex visual flows, or SCIM | Heavier memory footprint (hundreds of MB to 1GB+ RAM) than a small homelab usually needs |
+| Approach | Best fit | Strengths | Trade-offs |
+| :--- | :--- | :--- | :--- |
+| **Forward Auth** | Legacy dashboards, internal admin panels without OIDC | Protects any HTTP app at the proxy with zero app changes | Requires per-host Nginx snippets; breaks non-browser API or webhook clients unless paths are bypassed |
+| **OIDC Provider** | Apps with native OIDC (Gitea, Outline, Portainer BE) | Clean app-level role/group mapping and native sessions | Every client needs a hashed secret and registered redirect URI |
+| **Per-app local auth** | Standalone public apps or independent APIs | Keeps working even if the central SSO container is down | Fragmented passwords, no unified 2FA or central brute-force rate limiting |
 
-**When not to use Forward Auth**: Don't slap Forward Auth in front of webhook receivers, mobile sync APIs, or Git over HTTPS endpoints without adding explicit `bypass` rules in Authelia. Those clients can't follow a `302` redirect to an HTML login form and will fail silently with 401 or redirect errors.
+**When not to use Forward Auth**: Don't put Forward Auth in front of webhook receivers, mobile sync APIs, or Git over HTTPS endpoints without adding explicit `bypass` rules in Authelia. Programmatic clients can't follow a `302` redirect to an HTML login form and will fail with `401` or unexpected redirect responses. For those routes, either add a targeted `bypass` rule or rely on native OIDC and API token authentication.
 
 ---
 
@@ -50,24 +50,26 @@ sequenceDiagram
     User->>NPM: GET https://health.namju.kim
     NPM->>Auth: auth_request (check session cookie)
     alt Unauthenticated (401)
-        Auth-->>NPM: 401 + Location (https://auth.namju.kim)
+        Auth-->>NPM: 401 + Location (auth.namju.kim)
         NPM-->>User: 302 Redirect to login portal
         User->>Auth: Submit credentials (LLDAP)
         Auth-->>User: Set session cookie & redirect back
     else Authenticated (200)
-        Auth-->>NPM: 200 OK + Remote-User / Remote-Groups
+        Auth-->>NPM: 200 OK + Remote-User / Groups
         NPM->>App: Proxy original request
         App-->>User: Render dashboard
     end
 ```
 
-Notice what happens on failure: Authelia returns HTTP `401` along with a `Location` header pointing to `https://auth.namju.kim/?rd=...`. Nginx catches that `401` via `error_page 401 =302 $redirection_url;` and turns it into a browser redirect. Once the user signs in against [LLDAP](/en/posts/lldap-lightweight-directory-service-homelab/), Authelia stores the session in Redis, sets a wildcard cookie scoped to `.namju.kim`, and sends the browser back to the original URL.
+Under the hood, Nginx's `ngx_http_auth_request_module` holds the incoming request while waiting for Authelia's status code, without copying the request body. On failure, Authelia returns HTTP `401` along with a `Location` header pointing to `https://auth.namju.kim/?rd=...`. Nginx catches that `401` via `error_page 401 =302 $redirection_url;` and turns it into a browser redirect. Once the user signs in against [LLDAP](/en/posts/lldap-lightweight-directory-service-homelab/), Authelia writes the active session to Redis, sets a wildcard cookie scoped to `.namju.kim`, and sends the browser back to the original URL.
+
+On subsequent requests to any other subdomain under `namju.kim`, the browser automatically sends that same session cookie. Authelia validates the cookie against Redis in memory without hitting LLDAP again, checks the requested domain against the `access_control` rules for the user's groups, and returns HTTP `200` with `Remote-User` and `Remote-Groups` headers populated. That keeps per-request latency low while still enforcing group-level isolation between admin panels and developer tools.
 
 ---
 
 ## Authelia Docker Compose and configuration
 
-In `identity/docker-compose.yaml`, Authelia waits until LLDAP passes its health check before starting. I also enable `X_AUTHELIA_CONFIG_FILTERS: template` so Authelia can read secret files (like the OIDC RSA private key) directly inside `configuration.yml`.
+In `identity/docker-compose.yaml`, Authelia waits until LLDAP passes its health check before starting. I also set `X_AUTHELIA_CONFIG_FILTERS: template` so Authelia can read secret files—such as the OIDC RSA private key—directly inside `configuration.yml`.
 
 ```yaml
 # identity/docker-compose.yaml (Authelia service excerpt)
@@ -96,7 +98,7 @@ In `identity/docker-compose.yaml`, Authelia waits until LLDAP passes its health 
 
 ### Core Authelia configuration (`authelia/configuration.yml`)
 
-The configuration ties together four pieces: LLDAP for user/group lookups, Redis for active sessions, PostgreSQL (from the [shared homelab database stack](/en/posts/homelab-v2-postgresql-redis-database-stack/)) for persistent state, and domain-level access control rules with `default_policy: deny`.
+The configuration ties together four pieces: LLDAP for user and group lookups, Redis for low-latency active session checks, PostgreSQL (from the [shared homelab database stack](/en/posts/homelab-v2-postgresql-redis-database-stack/)) for persistent state and TOTP secrets, and domain-level access control rules defaulting to `default_policy: deny` so any unlisted subdomain is blocked automatically.
 
 ```yaml
 # identity/authelia/configuration.yml
@@ -218,7 +220,7 @@ To avoid pasting 30 lines of Nginx directives into every proxy host, mount a loc
 
 ### 1. Internal auth subrequest endpoint (`authelia-location.conf`)
 
-This snippet defines the `internal` location block that proxies the auth check to Authelia without forwarding the original request body.
+This snippet marks `/internal/authelia/authz` as `internal;` so external browsers can't hit it directly, and disables request-body forwarding (`proxy_pass_request_body off;` plus an empty `Content-Length`) so large POST uploads aren't buffered through Authelia.
 
 ```nginx
 # /snippets/authelia-location.conf
@@ -291,22 +293,27 @@ flowchart TD
     Cookie -->|"Replay original request"| App["Uptime Kuma dashboard"]
 ```
 
-Save the host and open `https://health.namju.kim` in a private browser window. Instead of seeing Uptime Kuma, you should land immediately on `https://auth.namju.kim`. Sign in with an LLDAP account belonging to `group:admin`, and Authelia sets the shared session cookie and redirects you back to the dashboard.
+Save the host and open `https://health.namju.kim` in a private browser window. Instead of seeing Uptime Kuma, you should land immediately on `https://auth.namju.kim`. Sign in with an LLDAP account belonging to `group:admin`, and Authelia sets the shared `.namju.kim` session cookie and redirects you back to the dashboard. Finally, inspect `docker logs authelia` to confirm clean startup with zero LDAP bind or Redis connection errors.
+
+If the browser loops back to `auth.namju.kim` immediately after a successful login, check two things first: confirm the cookie `domain` in `configuration.yml` matches the shared parent domain (`namju.kim`), and verify that the target subdomain's ACL rule includes the exact LLDAP group name returned in `memberOf`. If Nginx returns `500` or `502` on every request, confirm that both `authelia` and Nginx Proxy Manager are attached to `proxy_network` and that `/snippets` is mounted at the expected container path.
 
 ---
 
 ## Production caveats and checklist
 
-> **Container DNS resolution**: `set $upstream_authelia http://authelia:9091/...` relies on Nginx Proxy Manager and Authelia sharing `proxy_network`. If you recreate the Authelia container and its IP changes while Nginx keeps a stale DNS cache, add `resolver 127.0.0.11 valid=30s;` inside the location block so Nginx re-resolves Docker's embedded DNS.
+Before rolling Forward Auth and OIDC across every host in your homelab, watch out for two common operational pitfalls.
+
+> **Container DNS caching and header spoofing**: `set $upstream_authelia http://authelia:9091/...` relies on Nginx Proxy Manager and Authelia sharing `proxy_network`. If you recreate the Authelia container and its IP changes while Nginx holds a stale DNS entry, add `resolver 127.0.0.11 valid=30s;` inside the location block so Nginx re-resolves Docker's embedded DNS. Also, never publish backend app ports directly to the host if the app trusts `Remote-User` headers—direct access bypasses NPM and opens the door to header spoofing.
 {: .prompt-warning }
 
 > **Cookie scope and TLS**: Authelia refuses to set session cookies over plain HTTP. Make sure `auth.namju.kim` and every protected subdomain terminate HTTPS at Nginx Proxy Manager under the same root domain (`namju.kim`).
 {: .prompt-info }
 
-Before rolling this out across all your homelab hosts, double-check:
+Before enabling this across all hosts, verify these four items:
 
-- `default_policy: deny` is set in `access_control`, with explicit rules for every protected subdomain.
-- OIDC `client_secret` values are PBKDF2 hashes generated via `authelia crypto hash generate`, never plaintext strings.
-- `X_AUTHELIA_CONFIG_FILTERS: template` is set when using `{% raw %}{{ secret "..." }}{% endraw %}` in `configuration.yml`.
-- Any API or webhook path that can't handle browser redirects has a dedicated `bypass` rule or uses OIDC/token auth instead of Forward Auth.
-- Authelia logs (`docker logs authelia`) show clean startup with zero LDAP bind or Redis connection errors.
+- [ ] `default_policy: deny` is set in `access_control`, with explicit group rules for every protected subdomain
+- [ ] OIDC `client_secret` values are PBKDF2 digests generated via `authelia crypto hash generate pbkdf2`, never plaintext strings
+- [ ] `X_AUTHELIA_CONFIG_FILTERS: template` is enabled whenever `{% raw %}{{ secret "..." }}{% endraw %}` is used in `configuration.yml`
+- [ ] Webhook, API, and Git over HTTPS endpoints have explicit `bypass` rules or use native OIDC/token auth instead of Forward Auth
+
+{% linkpreview "https://www.authelia.com/overview/prologue/introduction/" %}
