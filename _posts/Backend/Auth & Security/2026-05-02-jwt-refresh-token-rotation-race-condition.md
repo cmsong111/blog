@@ -48,26 +48,11 @@ RTR의 핵심 원칙은 **"리프레시 토큰은 단 1회만 사용 가능하�
 대시보드 페이지에 진입할 때 사용자 프로필, 알림 목록, 최근 활동 내역 등 3~4개의 API가 동시에 비동기로 호출됩니다. 만약 이때 사용자의 Access Token이 만료된 상태라면, 여러 요청이 거의 같은 밀리초(ms) 단위로 `401 Unauthorized`를 반환받고 일제히 `/api/v1/auth/refresh`로 동일한 구 리프레시 토큰을 들고 쇄도합니다.
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    actor TabA as 탭 A (요청 1)
-    actor TabB as 탭 B (요청 2)
-    participant Server as Spring Boot (Thread Pool)
-    participant Redis as Redis Database
-    TabA->>Server: POST /refresh (동일 RT-1)
-    TabB->>Server: POST /refresh (동일 RT-1)
-    
-    Note over Server,Redis: 스레드 A, B가 동시에 Redis 조회 (Read-Modify-Write 경합)
-    Server->>Redis: 스레드 A: RT-1 조회 -> 유효 확인!
-    Server->>Redis: 스레드 B: RT-1 조회 -> 유효 확인!
-    
-    Server->>Redis: 스레드 A: RT-1 소비 완료 처리 & RT-2 발급
-    Server-->>TabA: 200 OK (신규 토큰 발급 완료)
-    
-    Server->>Redis: 스레드 B: RT-1 갱신 시도 -> 이미 스레드 A가 소비함!
-    Note over Server: 스레드 B 시점에서는 이미 사용된 토큰 재전송으로 판정!
-    Server->>Redis: 탈취 감지 발동: 유저의 모든 토큰 강제 폐기(Revoke All)
-    Server-->>TabB: 401 Unauthorized (REUSED_REFRESH_TOKEN)
+flowchart TD
+    TABS["탭 A · 탭 B 동시 /refresh (동일 RT-1)"] --> READ["스레드 A·B 모두 RT-1 유효 조회"]
+    READ --> WIN["스레드 A: RT-1 소비 및 RT-2 발급"]
+    READ --> LOSE["스레드 B: 이미 소비된 RT-1 재시도"]
+    LOSE --> REVOKE["탈취 오탐: 전체 세션 강제 폐기 (401)"]
 ```
 
 애플리케이션 계층에서 흔히 작성하는 `findById()` 후 비즈니스 로직 처리, 그리고 `save()`나 `delete()`를 호출하는 전형적인 Read-Modify-Write 패턴에서는 스레드 간 원자성이 보장되지 않습니다.
@@ -78,7 +63,15 @@ sequenceDiagram
 
 ## 3. 해결 방법 1: Redis 안에서 원자적으로 처리하는 토큰 소비(Lua Script / Atomic Op)
 
-이 문제를 해결하기 위해 분산 락(Redisson)을 고려할 수도 있었지만, 토큰 갱신 엔드포인트는 호출 빈도가 잦고 응답 지연이 사용자 경험에 직결되는 지점입니다. 락 획득과 해제를 위한 추가 왕복 네트워크 비용 없이, **Redis 단일 실행 환경의 특성을 살려 한 번의 네트워크 왕복(1 RTT)으로 원자적 검증과 소비를 끝낼 수 있는 Redis Lua Script** 방식을 선택했습니다.
+이 문제를 해결하기 위해 분산 락(Redisson)이나 짧은 유예 시간(Grace Window)을 고려할 수도 있었습니다. 세 가지 전략의 트레이드오프를 비교하면 다음과 같습니다.
+
+| 전략 | 동시 요청 처리 방식 | 네트워크 비용 | 오탐 로그아웃 위험 | 탈취 감지 엄격성 | 적합한 환경 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Redis Lua 즉시 폐기 (Zero-Grace)** | 단일 Lua 스크립트로 1건만 `rotatedAt` 마킹, 나머지 즉시 폐기 | 1 RTT (락 없음) | 클라이언트 직렬화 필수 | 가장 높음 (재사용 즉시 차단) | 프론트엔드·백엔드를 함께 제어하는 웹/앱 |
+| **Grace Window (2~5초 유예)** | 최근 교체된 토큰 재요청 시 유예 시간 내 신규 토큰 재반환 | 1~2 RTT + 신규 토큰 임시 캐싱 | 낮음 (네트워크 재시도 흡수) | 유예 시간만큼 탈취 감지 지연 | 불안정한 모바일 망·서드파티 클라이언트 지원 |
+| **분산 락 (Redisson 등)** | 사용자/토큰 키 락 획득 후 순차 검증·교체 | 락 획득·해제 포함 3+ RTT | 락 대기 후 재사용 시 오탐 동일 | 높음 (단, 락 경합 시 지연 증가) | Redis 외 RDBMS 트랜잭션과 결합해야 할 때 |
+
+토큰 갱신 엔드포인트는 호출 빈도가 잦고 응답 지연이 사용자 경험에 직결됩니다. 또한 프론트엔드와 백엔드를 함께 제어할 수 있는 환경이었기 때문에, 락 획득·해제 왕복 비용 없이 **Redis 단일 스레드 실행 특성을 살려 1 RTT로 원자적 검증과 소비를 끝내는 Redis Lua Script 즉시 폐기 방식**을 선택했습니다.
 
 먼저 Redis에 저장되는 리프레시 토큰 엔티티의 메타데이터 구조입니다. 토큰 원문은 유출 방지를 위해 단방향 SHA-256 해시로 저장하며, 탈취 감지를 위해 사용 시각(`rotatedAt`)을 기록할 수 있도록 설계했습니다.
 
@@ -260,12 +253,17 @@ class TokenVersionStore(
 ```
 
 `revokeAll`이 호출되면:
-1. `TokenVersionStore`에 저장된 유저의 `token:version:<userId>` 값이 새로운 UUID로 갱신됩니다. 기존 Access Token의 payload에 담긴 `tokenVersion`과 불일치하게 되므로, 남아있는 모든 Access Token도 즉각 무효화됩니다.
+1. `TokenVersionStore`에 저장된 유저의 `token:version:<userId>` 값이 새로운 UUID로 갱신됩니다. 기존 Access Token의 payload에 담긴 `tokenVersion`과 불일치하게 되므로, 남아있는 모든 Access Token도 즉각 무효화됩니다(상세 검증기 구성은 [Redis 기반 무상태 JWT 즉시 무효화 설계](/posts/stateless-jwt-instant-revocation-redis/)를 참고할 수 있습니다).
 2. Redis에 저장되어 있던 해당 사용자의 모든 리프레시 토큰 엔티티가 일괄 삭제됩니다.
 3. 클라이언트에는 `401 Unauthorized`와 함께 `AUTH-006 (REUSED_REFRESH_TOKEN)` 에러 코드를 반환합니다.
 
 ![토큰 탈취 감지 시 HTTP 401 응답 및 서버 로그](/assets/images/2026-05-02/reused-token-theft-detection-logout-all.png)
 _그림 2. 재사용 토큰 감지 시 `AUTH-006`(401 Unauthorized) 응답과 전체 세션 폐기 서버 로그._
+
+> **운영 함정: 교체된 키 즉시 삭제와 Redis Eviction 정책**
+>
+> 토큰을 교체할 때 `DEL`로 기존 키를 바로 지워 버리면, 뒤늦게 공격자가 옛 토큰을 재전송했을 때 Lua 스크립트가 `2L`(재사용)이 아니라 `0L`(존재하지 않음)을 반환해 탈취 감지가 동작하지 않습니다. 또한 세션용 Redis에 `allkeys-lru` 같은 Eviction 정책이 걸려 있으면 `rotatedAt`이 찍힌 키가 TTL 만료 전에 밀려날 수 있으므로, 인증용 Redis는 `noeviction`으로 분리하거나 별도 인스턴스로 운영하는 편이 안전합니다.
+{: .prompt-warning }
 
 ---
 
@@ -392,14 +390,17 @@ _그림 3. 8개 스레드 동시 갱신 경합 테스트에서 Lua 스크립트�
 
 ## 7. 정리
 
-보안을 강화하기 위해 도입한 Refresh Token Rotation(RTR)은 필연적으로 **분산 환경과 다중 클라이언트의 동시성 문제**를 동반합니다. 
+보안을 강화하기 위해 도입한 Refresh Token Rotation(RTR)은 필연적으로 **분산 환경과 다중 클라이언트의 동시성 문제**를 동반합니다. 단순히 DB나 캐시 엔티티를 조회하고 수정하는 방식으로는 동시 요청 경합을 제어할 수 없으며, 정상 사용자의 세션이 통째로 날아가는 부작용을 낳게 됩니다.
 
-단순히 DB나 캐시 엔티티를 조회하고 수정하는 방식으로는 동시 요청 경합을 제어할 수 없으며, 사용자 세션이 통째로 날아가는 치명적인 부작용을 낳게 됩니다.
+다만 **언제 Zero-Grace 즉시 폐기 방식을 쓰지 말아야 하는가**도 함께 판단해야 합니다. 외부 서드파티 앱이나 네트워크 끊김이 잦아 자동 재시도를 제어하기 어려운 모바일 클라이언트를 지원해야 한다면, 즉시 전체 폐기 정책이 정상 사용자의 로그아웃 빈도를 높일 수 있습니다. 이런 환경에서는 2~5초의 짧은 Grace Window를 두어 직전에 발급된 토큰 쌍을 한시적으로 재반환하는 타협안이 현실적입니다.
 
-이번 트러블슈팅을 통해 도출한 핵심 원칙은 다음과 같습니다:
+RTR 기반 인증 시스템을 프로덕션에 배포하기 전에 아래 네 가지를 점검해 두세요.
 
-1. **상태 변경의 원자화**: 분산 락의 무거운 오버헤드 대신 **Redis Lua Script**를 활용하여 토큰 유효성 검증과 소비 마킹을 1 RTT 내에 원자적으로 끝냈습니다.
-2. **탈취 감지와 즉각적 대응**: 사용 완료된 토큰의 재사용 시도를 명확히 포착하여, OAuth 2.0 보안 표준에 부합하도록 해당 사용자의 모든 활성 토큰을 무효화했습니다.
-3. **프론트엔드 계층의 직렬화**: 단일 탭 내 Promise Mutex와 다중 탭 간 `BroadcastChannel`을 결합하여 불필요한 경쟁 요청 자체를 최소화했습니다.
+- [ ] **원자적 회전 처리**: 존재 확인과 `rotatedAt` 마킹을 별도 조회·저장 대신 단일 Redis Lua 스크립트(1 RTT)로 처리했는가?
+- [ ] **교체된 토큰 키 유지**: 교체 직후 `DEL`로 지우지 않고 원래 TTL 동안 `rotatedAt` 상태를 남겨 지연된 재사용 공격까지 탐지할 수 있는가?
+- [ ] **재사용 감지 시 전체 무효화**: `2L` 반환 시 `tokenVersion` 갱신과 전체 Refresh Token 삭제로 기존 Access Token까지 즉각 차단하는가?
+- [ ] **클라이언트 갱신 직렬화**: 단일 탭 Promise Mutex와 다중 탭 `BroadcastChannel`(또는 Web Locks API)로 정상 브라우저의 동시 갱신 경합을 사전에 막았는가?
 
-RTR 기반의 안전한 인증 시스템을 구축하고자 하시는 분들께 본 글의 원자적 처리 및 동시성 제어 방식이 실질적인 도움이 되기를 바랍니다.
+{% linkpreview "https://datatracker.ietf.org/doc/html/rfc9700" %}
+
+{% linkpreview "https://developer.mozilla.org/en-US/docs/Web/API/Broadcast_Channel_API" %}

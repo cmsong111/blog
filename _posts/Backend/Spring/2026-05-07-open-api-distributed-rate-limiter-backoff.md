@@ -127,29 +127,35 @@ class LawApiRequestGate(
 ### 동작 흐름
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    participant Node1 as Instance Node-1
-    participant Node2 as Instance Node-2
-    participant Redis as Redis (LawApiRequestGate)
-    participant External as 공공 데이터 포털 API
-    Node1->>Redis: execute(SLOT, key, 1000ms)
-    Redis-->>Node1: delay = 0ms (슬롯 선점 성공)
-    Node1->>External: GET /DRF/lawSearch.do (호출 시작)
-    Note over Node2: 200ms 뒤 Node-2 요청 발생
-    Node2->>Redis: execute(SLOT, key, 1000ms)
-    Redis-->>Node2: delay = 800ms (슬롯 점유 중)
-    Node2->>Node2: Thread.sleep(800ms)
-    External-->>Node1: 200 OK (응답 수신 완료)
-    Note over Node2: 800ms 수면 후 재확인
-    Node2->>Redis: execute(SLOT, key, 1000ms)
-    Redis-->>Node2: delay = 0ms (슬롯 선점 성공)
-    Node2->>External: GET /DRF/lawService.do (호출 시작)
+flowchart TD
+    REQ["요청 진입 (await)"] --> LUA["Redis Lua (PTTL 확인)"]
+    LUA -->|"ttl == 0"| CALL["SET PX 후 외부 API 호출"]
+    LUA -->|"ttl > 0"| WAIT["Thread.sleep(ttl) 대기"]
+    WAIT -->|"누적 <= 30s"| LUA
+    WAIT -->|"누적 > 30s"| FAIL["LawPrecedentException 차단"]
 ```
 
 1. 요청 전 `await()`를 호출하면 Redis에서 슬롯을 획득할 때까지 루프를 돕니다.
 2. 반환된 `delay`가 `0`이면 호출 즉시 진입하고, `delay > 0`이면 정확히 남은 밀리초만큼 `Thread.sleep(delay)`을 수행한 뒤 다시 확인합니다.
 3. 만약 대기 시간이 30초(`30_000ms`)를 넘어서면 무한 대기에 빠지지 않도록 `LawPrecedentException`을 발생시켜 안전하게 차단합니다.
+
+### Rate Limiting 방식 비교와 선택 기준
+
+분산 환경에서 외부 API 호출 빈도를 제어할 때는 보통 고정 윈도우, 슬라이딩 윈도우, 토큰 버킷, 그리고 이번처럼 단일 슬롯 TTL 게이트 중 하나를 고릅니다.
+
+| 방식 | 동작 원리 | 버스트(순간 집중) 허용 | 429 글로벌 쿨다운 전파 | 적합한 상황 |
+| :--- | :--- | :--- | :--- | :--- |
+| **고정 윈도우 카운터 (`INCR` + `EXPIRE`)** | 초·분 단위 버킷 카운트 증가 | 윈도우 경계에서 최대 2배 버스트 발생 | 별도 쿨다운 키 필요 | 느슨한 분당/시간당 할당량 제어 |
+| **슬라이딩 윈도우 로그 (`ZSET`)** | 요청 타임스탬프를 정렬 집합에 기록 | 경계 버스트 없음 (정확) | 별도 쿨다운 키 필요 | 정밀한 초당 N회 제한 (메모리·연산 비용 증가) |
+| **토큰 버킷 (Bucket4j + Redis)** | 일정 속도로 토큰 보충, 잔여 토큰 소비 | 버킷 크기만큼 순간 버스트 허용 | 버킷 상태 직접 조정 필요 | 고처리량 사용자 API(수십~수백 RPS) |
+| **Redis 단일 슬롯 게이트 (`PTTL` + `SET PX`)** | 키 1개의 밀리초 TTL로 최소 간격 강제 | 버스트 0 (엄격한 간격 직렬화) | 동일 키의 TTL 연장으로 1 RTT 전파 | 1~5 RPS의 엄격한 공공·외부 배치 API |
+
+공공 데이터 API는 1초 경계에 요청 두 건이 몰리는 것만으로도 `429`를 반환하는 경우가 많아, 경계 버스트가 생기는 고정 윈도우나 버킷 크기만큼 몰아치는 토큰 버킷보다 키 1개로 최소 간격을 직렬화하는 단일 슬롯 게이트가 적합했습니다.
+
+> **언제 단일 슬롯 게이트(`Thread.sleep` 루프)를 쓰지 말아야 하는가**
+>
+> 이 방식은 배치 워커나 저처리량(1~5 RPS) 외부 연동에 맞춰 설계했습니다. 대량 트래픽을 받는 사용자 대면 REST API의 서블릿 스레드에서 `Thread.sleep()`으로 슬롯을 대기하면 톰캣 스레드 풀이 빠르게 고갈됩니다. 높은 RPS나 즉각적인 실패 응답이 필요한 엔드포인트라면 토큰 버킷 기반의 즉시 거절(Fail-Fast)이나 비동기 메시지 큐로 외부 호출을 분리하는 편이 안전합니다.
+{: .prompt-warning }
 
 > Redis 연결 장애(`DataAccessException`) 발생 시 외부 API를 무방비로 마구 찌르는 사태를 막기 위해, 즉시 안전한 도메인 예외로 감싸서 요청을 중단하도록 방어했습니다.
 {: .prompt-warning }
@@ -243,14 +249,14 @@ private fun retryAfter(value: String?): Duration {
 
 ### 재시도 설계의 3가지 핵심 규칙
 1. **스마트 백오프 시간 산출**: `maxOf(Duration.ofSeconds(1L shl attempt), retryAfter)`를 취합니다. 서버가 `Retry-After: 4`를 반환했다면 1회차라도 4초를 기다리고, 서버 헤더가 없으면 1s ➔ 2s ➔ 4s 지수 백오프로 서서히 물러납니다.
-2. **비정상 긴 대기 조기 중단**: 서버가 `Retry-After: 3600`(1시간)처럼 과도한 대기를 요구하면 스레드를 쥐고 기다리지 않고 즉시 예외를 던져 다음 일배치로 미룹니다(`retryAfter > 30s`).
+2. **비정상 긴 대기 조기 중단**: 서버가 `Retry-After: 3600`(1시간)처럼 과도한 대기를 요구하면 스레드를 쥐고 기다리지 않고 Redis에 쿨다운만 기록한 뒤 즉시 예외를 던져 다음 배치 실행이 [저장된 체크포인트에서 재개](/posts/batch-checkpoint-resume-pattern/)하도록 넘깁니다(`retryAfter > 30s`).
 3. **재시도 대상 필터링**: 400 Bad Request, 401 Unauthorized, 403 Forbidden 등 클라이언트 오류는 재시도해봐야 결과가 같으므로 지체 없이 즉시 실패(`Fail-Fast`)시킵니다. 오직 429와 5xx 서버 에러, 네트워크 단절(`ResourceAccessException`)만 백오프 대상입니다.
 
 ---
 
 ## 3. RestClient 연결 설정과 비정상 응답 방어
 
-외부 통신 클라이언트는 Spring 6.1의 `RestClient`와 모던 Java 21+의 `HttpClient`를 조합하여 구성했습니다.
+외부 통신 클라이언트는 Spring 6.1의 `RestClient`와 Java 21의 `HttpClient`를 조합하여 구성했습니다. `RestClient` 커넥션 풀과 타임아웃 세부 튜닝은 [RestClient 타임아웃 및 커넥션 풀 설정 가이드](/posts/restclient-timeout-connection-pool/)를 참고할 수 있습니다.
 
 ```kotlin
 // src/main/kotlin/com/example/server/judgment/LawApiConfig.kt
@@ -403,12 +409,17 @@ fun `독립 게이트 두 개와 동시 요청이 Redis 호출 간격을 공유�
 
 ## 마치며
 
-공공 데이터 포털 Open API 연동은 단순히 HTTP GET 요청을 날리고 JSON을 파싱하는 것 이상의 엔지니어링 고려가 필요합니다. 특히 서비스가 성장하여 컨테이너가 다중화되는 순간, 단일 인스턴스 기준의 순진한 접근법은 필연적으로 호출 차단과 장애로 이어집니다.
+공공 데이터 포털 Open API 연동은 단순히 HTTP GET 요청을 보내고 JSON을 파싱하는 것 이상의 엔지니어링 고려가 필요합니다. 특히 서비스가 성장하여 컨테이너가 다중화되는 순간, 단일 인스턴스 기준의 인메모리 제한은 곧바로 호출 차단과 장애로 이어집니다.
 
-- **Redis 원자적 Lua 슬롯(`LawApiRequestGate`)**: 인스턴스가 몇 개든 초당 1회라는 공공 규정을 완벽히 준수할 수 있습니다.
-- **Retry-After 기반 지수 백오프와 클러스터 쿨다운(`defer`)**: 일시적 429 장애 시 전체 노드가 일제히 물러나 서버의 자가 회복을 돕습니다.
-- **URI 템플릿 마스킹과 에러 살균**: 로그, APM, DB 이력 어디에도 비밀 인증키가 남지 않는 탄탄한 보안 체계를 갖출 수 있습니다.
+운영 환경에 분산 Rate Limiter를 배포하기 전에 아래 네 가지를 점검해 두면 안정적으로 운영할 수 있습니다.
 
-까다로운 외부 API를 안정적으로 품어내야 하는 백엔드 엔지니어 분들께 실질적인 도움이 되기를 바랍니다. 본 포스트에서 다룬 전체 코드는 GitHub 저장소에서 확인하실 수 있습니다.
+- [ ] **슬롯 획득의 원자성 확보**: 별도의 `GET`/`SET` 대신 단일 Redis Lua 스크립트(`PTTL` + `SET PX`)로 다중 인스턴스 간 경합을 차단했는가?
+- [ ] **429 쿨다운 클러스터 전파**: `defer()`로 기존 TTL보다 긴 대기 시간만 연장해 모든 인스턴스가 함께 물러나도록 구성했는가?
+- [ ] **대기 시간과 응답 크기 상한 지정**: `Retry-After` 상한(예: 30초) 초과 시 조기 중단하고, `readNBytes`로 비정상 대용량 응답에 의한 OOM을 방어했는가?
+- [ ] **인증키 마스킹 회귀 테스트 고정**: URI 템플릿 변수 바인딩과 `hasMessageNotContaining("OC=")` · `hasNoCause()` 테스트로 로그·DB 유출을 CI에서 검증하는가?
+
+{% linkpreview "https://redis.io/docs/latest/develop/programmability/eval-intro/" %}
+
+{% linkpreview "https://docs.spring.io/spring-framework/reference/integration/rest-clients.html" %}
 
 

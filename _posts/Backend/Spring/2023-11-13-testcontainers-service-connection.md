@@ -25,7 +25,11 @@ Testcontainers는 테스트 중에 Docker 컨테이너를 띄우고 종료 시 �
 | `@ServiceConnection` | `ConnectionDetails` 빈 자동 등록 | 설정 코드 없음, 타입 안전 | 지원 목록에 없는 컨테이너 |
 | Docker Compose 지원 | `compose.yaml` 기반 | 로컬 개발 환경과 공유 | 테스트마다 격리된 DB가 필요할 때 |
 
-반대로 Docker를 쓸 수 없는 CI 러너이거나, 순수 도메인 로직만 검증하는 테스트라면 컨테이너를 띄울 이유가 없습니다. 컨테이너 기동에는 수 초가 걸리므로 슬라이스 테스트와 단위 테스트를 먼저 두고, 실제 DB가 꼭 필요한 테스트에만 적용하는 것이 맞습니다.
+### 언제 Testcontainers와 @ServiceConnection을 쓰지 말아야 하는가
+
+컨테이너 기반 통합 테스트가 모든 상황에 맞는 것은 아닙니다. Docker 데몬을 사용할 수 없거나 Docker-in-Docker 권한이 제한된 CI 러너에서는 컨테이너 기동 자체가 막히거나 추가 설정 비용이 커집니다. 또한 도메인 계산이나 단순 분기처럼 DB·캐시와 무관한 로직까지 컨테이너 위에서 돌리면 수 초의 기동 시간만 낭비하게 됩니다. 단위 테스트와 슬라이스 테스트로 빠른 피드백 루프를 유지하고, 실제 DB 방언·인덱스·트랜잭션 격리나 Redis 명령 동작을 검증해야 하는 통합 테스트에만 Testcontainers를 적용하는 편이 균형이 맞습니다.
+
+`@ServiceConnection` 자체에도 한계가 있습니다. Spring Boot가 기본으로 제공하는 `ContainerConnectionDetailsFactory` 목록에 없는 커스텀 컨테이너나 사내 미들웨어, 혹은 `ConnectionDetails` 추상화가 아직 연결되지 않은 서드파티 클라이언트 라이브러리는 `@ServiceConnection`으로 자동 주입되지 않습니다. 이런 경우에는 여전히 `@DynamicPropertySource`로 호스트와 포트를 직접 등록해야 합니다.
 
 ## 프로젝트 설정
 
@@ -125,6 +129,8 @@ class ReservationIntegrationTest(
 
 Redis처럼 전용 모듈 없이 `GenericContainer`를 쓰는 경우에는 어떤 서비스인지 알 수 없으므로 `name = "redis"`를 지정해야 합니다. PostgreSQL은 `PostgreSQLContainer` 타입만으로 판별됩니다.
 
+싱글턴 컨테이너를 공유할 때는 **테스트 간 데이터 격리**를 따로 챙겨야 합니다. 컨테이너가 JVM 종료 전까지 유지되므로, `@SpringBootTest(webEnvironment = RANDOM_PORT)`처럼 별도 스레드에서 트랜잭션이 커밋되는 테스트나 Redis에 키를 쓰는 테스트가 앞선 실행의 잔여 데이터를 남길 수 있습니다. 이런 테스트는 `@AfterEach`나 테스트 리스너에서 테이블을 비우거나 Redis의 `FLUSHDB`를 호출해 실행 순서에 따른 간헐적 실패(flakiness)를 막아야 합니다.
+
 ## 동작 원리와 @DynamicPropertySource 비교
 
 `@ServiceConnection`은 프로퍼티를 덮어쓰는 방식이 아닙니다. Spring Boot 3.1은 `JdbcConnectionDetails`, `RedisConnectionDetails` 같은 `ConnectionDetails` 추상화를 도입했고, 자동 구성은 이 빈이 있으면 `spring.datasource.*` 프로퍼티보다 우선 사용합니다.
@@ -206,3 +212,7 @@ fun main(args: Array<String>) {
 - [ ] `GenericContainer`에는 `@ServiceConnection(name = ...)`을 지정했는가?
 - [ ] 통합 테스트가 같은 부모 클래스를 상속해 컨텍스트 하나를 공유하는가?
 - [ ] 컨테이너 재사용을 CI가 아닌 로컬 개발 환경에만 켰는가?
+
+{% linkpreview "https://docs.spring.io/spring-boot/reference/testing/testcontainers.html" %}
+
+{% linkpreview "https://java.testcontainers.org/" %}

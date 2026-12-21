@@ -10,10 +10,9 @@ image:
   alt: JWT MockMvc 보안 슬라이스 테스트 통과 콘솔 화면
 ---
 
-> 단일 애플리케이션에서 무상태 REST API(JWT Resource Server)와 브라우저 세션 기반 관리자 화면(FormLogin)을 함께 운영할 때, `@WithMockUser`의 한계를 넘어 체인별 격리와 보안 필터 정책을 MockMvc Kotlin DSL로 완벽하게 검증하는 실전 테스트 전략을 소개합니다.
-{: .prompt-info }
+> 단일 애플리케이션에서 무상태 REST API(JWT Resource Server)와 브라우저 세션 기반 관리자 화면(FormLogin)을 함께 운영할 때, `@WithMockUser`의 한계를 넘어 체인별 격리와 보안 필터 정책을 MockMvc Kotlin DSL로 검증하는 테스트 전략을 정리합니다.
 
-## 왜 단순한 @WithMockUser로는 멀티 체인을 온전히 검증할 수 없는가?
+## 왜 단순한 @WithMockUser로는 멀티 체인을 온전히 검증할 수 없는가
 
 스프링 시큐리티(Spring Security)를 적용한 프로젝트에서 컨트롤러 테스트를 작성할 때 흔히 접하는 어노테이션이 `@WithMockUser`입니다. 테스트 메서드 상단에 `@WithMockUser(roles = ["ADMIN"])` 한 줄만 붙이면 별다른 인증 절차 없이 손쉽게 통과하기 때문입니다.
 
@@ -21,17 +20,13 @@ image:
 
 ```mermaid
 flowchart TD
-    subgraph MockUserApproach["단순 @WithMockUser 적용 시"]
-        A1["테스트 실행"] --> A2["TestSecurityContextHolder에 임의의 인증 객체 직접 주입"]
-        A2 --> A3["보안 필터 체인 전면 우회 (Bypass)"]
-        A3 --> A4["컨트롤러 비즈니스 로직만 실행"]
-        A4 --> A5["⚠️ 필터 오설정, 토큰 변조, 세션 누수 탐지 불가"]
+    subgraph MockUserApproach["@WithMockUser 방식"]
+        A1["TestSecurityContextHolder에 모의 인증 직접 주입"] --> A2["필터 체인 우회 (토큰·CSRF·세션 누수 미탐지)"]
     end
-    subgraph RealFilterSimulation["실전 MockMvc 보안 체인 검증"]
-        B1["실제 HTTP 요청 인입 (Bearer Token / Cookie)"] --> B2["FilterChainProxy가 URL 패턴으로 체인 매칭"]
-        B2 --> B3["BearerTokenAuthenticationFilter / CsrfFilter 실행"]
-        B3 --> B4["JwtDecoder 검증 / SessionCreationPolicy 검사"]
-        B4 --> B5["✔ 세션 미생성, 401/403 응답 형식, 체인 간 격리 실증"]
+    subgraph RealFilterSimulation["MockMvc 보안 체인 검증"]
+        B1["실제 Bearer 토큰 / SESSION 쿠키 전송"] --> B2["FilterChainProxy URL 체인 매칭"]
+        B2 --> B3["JwtDecoder / CsrfFilter / 세션 정책 실행"]
+        B3 --> B4["401/403 형식 및 체인 격리 확인"]
     end
 ```
 
@@ -146,24 +141,11 @@ abstract class IntegrationTestSupport {
 API 체인은 완벽한 무상태성을 보장해야 하며, 어떤 이유로든 브라우저 세션을 생성하거나 세션 쿠키에 의존해서는 안 됩니다.
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    actor Client as 모바일 클라이언트
-    participant Filter as BearerTokenAuthenticationFilter
-    participant JwtProvider as JwtAuthenticationProvider
-    participant Handler as ApiSecurityHandlers
-    participant Repo as NullSecurityContextRepository
-    Client->>Filter: GET /api/v1/users/me (Header: Bearer {token})
-    alt 토큰 유효
-        Filter->>JwtProvider: 토큰 서명, 만료, token_type 클레임 검증
-        JwtProvider-->>Filter: JwtAuthenticationToken (ROLE_USER)
-        Filter->>Repo: SecurityContext 보관 요청
-        Note over Repo: NullSecurityContextRepository: 세션 저장 일체 스킵
-        Filter-->>Client: 200 OK (Set-Cookie 헤더 없음)
-    else 토큰 누락 또는 서명 변조
-        Filter->>Handler: AuthenticationException 위임
-        Handler-->>Client: 401 Unauthorized (정형화된 JSON 에러 본문)
-    end
+flowchart TD
+    Req["GET /api/v1/users/me (Bearer JWT)"] --> Filter["BearerTokenAuthenticationFilter"]
+    Filter -->|"유효한 토큰"| Auth["JwtAuthenticationProvider 검증"]
+    Auth --> Ok["NullSecurityContextRepository (세션 미생성) -> 200 OK"]
+    Filter -->|"누락·위조·만료"| Err["ApiSecurityHandlers -> JSON 401 (AUTH-000~002)"]
 ```
 
 ### 1.1 무상태성 및 기본 인증 시나리오
@@ -291,15 +273,12 @@ _그림 1. `ApiSecurityTest`에서 무상태성, 토큰 검증, 세션 쿠키 �
 
 ```mermaid
 flowchart TD
-    ReqAdmin["요청: POST /admin/login"] --> CSRF{"CSRF 토큰 유효한가?"}
-    CSRF -- "누락/불일치" --> Reject403["403 Forbidden 거부"]
-    CSRF -- "일치" --> AuthCheck{"아이디 / 비밀번호 일치?"}
-    
-    AuthCheck -- "실패" --> FailRedirect["302 Redirection -> /admin/login?error"]
-    AuthCheck -- "성공" --> Fixation["SessionFixation: changeSessionId()"]
-    
-    Fixation --> StoreSession["Redis 세션 저장소에 AuthUser 저장 (비밀번호 null화)"]
-    StoreSession --> SuccessRedirect["302 Redirection -> /admin/dashboard"]
+    ReqAdmin["POST /admin/login"] --> CSRF{"CSRF 토큰 유효 여부"}
+    CSRF -->|"누락 또는 불일치"| Reject403["403 Forbidden 거부"]
+    CSRF -->|"일치"| AuthCheck{"아이디·비밀번호 일치 여부"}
+    AuthCheck -->|"실패"| FailRedirect["302 Redirect -> /admin/login?error"]
+    AuthCheck -->|"성공"| Fixation["changeSessionId() 및 Redis AuthUser 저장"]
+    Fixation --> SuccessRedirect["302 Redirect -> /admin/dashboard"]
 ```
 
 ### 2.1 세션 고정 보호와 민감 정보(비밀번호) 소거 검증
@@ -422,7 +401,13 @@ JaCoCo 커버리지 측정 결과, `ApiSecurityConfig`, `AdminWebSecurityConfig`
 
 ## 실무 테스트 팁: 단위 슬라이스 vs 풀 통합 테스트의 균형
 
-실무에서 모든 테스트를 무거운 `@SpringBootTest`로만 돌리면 빌드 속도가 저하될 수 있습니다. 상황에 따라 아래와 같은 균형 전략을 추천합니다:
+실무에서 모든 테스트를 무거운 `@SpringBootTest`로만 돌리면 빌드 속도가 저하될 수 있습니다. 테스트 목적에 따라 아래 기준으로 전략을 나누어 적용하는 편이 효율적입니다.
+
+| 테스트 방식 | 실제 필터 체인 실행 | 실행 속도 | 적합한 검증 대상 | 쓰지 말아야 하는 경우 |
+| :--- | :--- | :--- | :--- | :--- |
+| **`@WithMockUser`** | 우회 (미실행) | 가장 빠름 | 단순 권한 분기(`@PreAuthorize`) 확인 | JWT 검증, CSRF, 세션 정책·격리 테스트 |
+| **`@WebMvcTest` + `jwt()`** | 일부 슬라이스만 실행 | 빠름 | DTO 유효성 검사, JSON 직렬화, 상태 코드 | `@Order` 체인 순서, Redis 세션 직렬화 검증 |
+| **`@SpringBootTest` + `@AutoConfigureMockMvc`** | 전체 체인 실행 | 느림 | 멀티 체인 격리, 실제 서명·만료, 세션 고정 보호 | 수백 개 비즈니스 컨트롤러의 단순 입출력 테스트 |
 
 1. **비즈니스 컨트롤러 단위 테스트 (`@WebMvcTest`)**:
    - 엔드포인트의 입력값 유효성 검증이나 DTO 직렬화 테스트에는 `SecurityMockMvcRequestPostProcessors.jwt()`를 사용하는 것이 빠르고 효율적입니다:
@@ -432,16 +417,23 @@ JaCoCo 커버리지 측정 결과, `ApiSecurityConfig`, `AdminWebSecurityConfig`
    }.andExpect { status { isOk() } }
    ```
 2. **보안 아키텍처 및 체인 격리 테스트 (`@SpringBootTest` + `@AutoConfigureMockMvc`)**:
-   - `SecurityConfig`의 체인 순서(`@Order`), 실제 JWT 파서 동작, CSRF 토큰 검증, 세션 고정 보호, 체인 간 상호 배타성 검증은 반드시 실제 필터가 로드되는 통합 테스트로 단 한 번이라도 완벽하게 검증해야 배포 시 사고를 막을 수 있습니다.
+   - `SecurityConfig`의 체인 순서(`@Order`), 실제 JWT 파서 동작, CSRF 토큰 검증, 세션 고정 보호, 체인 간 상호 배타성 검증은 실제 필터가 로드되는 전용 통합 테스트 스위트로 분리해 관리합니다. 반대로 모든 컨트롤러 테스트에 `@SpringBootTest`를 남용하면 컨텍스트 기동 비용이 커져 CI 피드백 루프가 느려지므로, 보안 정책 검증에만 집중해 사용하는 편이 좋습니다.
+
+> **운영 주의: `@Order`와 `securityMatcher` 명시 누락 방지**
+> API 체인에 좁은 범위의 `securityMatcher("/api/**")`를 지정하지 않거나 `@Order` 우선순위가 뒤바뀌면 API 체인이 `/admin/**` 요청까지 가로채 브라우저 로그인이 조용히 깨질 수 있습니다. `SecurityConfig` 리팩토링 시 회귀를 즉시 잡아내려면 양방향 체인 격리 테스트를 CI에 항상 포함해야 합니다.
+{: .prompt-warning }
 
 ---
 
 ## 마치며
 
-스프링 시큐리티의 멀티 `SecurityFilterChain`은 단일 애플리케이션 안에서 상반된 인증 요구사항을 공존시키는 강력한 해법입니다. 하지만 아키텍처가 정교해질수록 테스트를 통한 검증망이 느슨하면 예상치 못한 세션 누수나 인증 우회 취약점이 발생할 위험이 커집니다.
+스프링 시큐리티의 멀티 `SecurityFilterChain`은 단일 애플리케이션 안에서 상반된 인증 요구사항을 공존시키는 효과적인 구조이지만, 체인이 늘어날수록 세션 누수나 인증 우회 같은 회귀 버그를 테스트로 막아두어야 안전합니다. 운영 반영 전 아래 네 가지 검증 항목을 테스트 스위트에 포함했는지 점검해 보시기 바랍니다.
 
-`@WithMockUser`에만 의존하지 않고 실제 HTTP 헤더와 쿠키를 모킹하는 MockMvc 테스트를 작성함으로써, 리팩토링이나 버전 업그레이드 시에도 흔들리지 않는 든든한 보안 안전망을 구축하시길 권장합니다.
+- [ ] **무상태 엔드포인트의 세션 미생성 단언**: `/api/**` 호출 시 `header { doesNotExist(HttpHeaders.SET_COOKIE) }`와 `sessionAttributeDoesNotExist("SPRING_SECURITY_CONTEXT")`를 함께 검증합니다.
+- [ ] **양방향 체인 격리 테스트 포함**: 관리자 `SESSION` 쿠키로 `/api/**` 호출 시 `401`, Bearer 토큰으로 `/admin/**` 호출 시 `302 /admin/login`이 반환되는지 확인합니다.
+- [ ] **세션 고정 보호 및 자격 증명 소거 검증**: 폼 로그인 후 세션 ID 변경 여부, `HttpOnly` 플래그, Redis 저장 `AuthUser`의 `password == null` 상태를 단언합니다.
+- [ ] **슬라이스 테스트와 통합 테스트 역할 분리**: 비즈니스 컨트롤러 검증은 `@WebMvcTest` + `jwt()`로 빠르게 돌리고, 보안 필터 배선과 체인 격리는 전용 `@SpringBootTest` + MockMvc 스위트로 유지합니다.
 
-{% linkpreview "https://docs.spring.io/spring-security/reference/servlet/test/mockmvc.html" %}
+{% linkpreview "https://docs.spring.io/spring-security/reference/servlet/test/mockmvc/index.html" %}
 
 

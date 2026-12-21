@@ -14,14 +14,16 @@ mermaid: true
 
 ## The problem
 
-I started by testing the simplest possible migration to see the exact blast radius. While v1 application threads were actively reading and writing the `nick` column, I applied a direct rename:
+I started by testing the simplest possible migration to see the exact blast radius. During a rolling deployment, the first new application pod runs Flyway migrations on startup, while the load balancer continues routing live requests to older pods until readiness checks pass and old pods finish draining. That overlap guarantees a window where **v1 application code runs against the newly mutated schema**.
+
+To reproduce this locally, I ran a direct column rename while v1 application threads were actively reading and writing the `nick` column:
 
 ```sql
 -- db/naive/V2__rename_nick_to_nickname.sql
 alter table member rename column nick to nickname;
 ```
 
-The migration itself finished in 70ms, but the next 3 seconds broke production traffic. Out of 742 operations sent by the v1 client, 724 failed immediately:
+Because `RENAME COLUMN` is a metadata-only operation, the migration itself finished in 70ms. The damage happened over the next 3 seconds. As soon as the DDL committed, 724 out of 742 operations sent by the v1 client failed immediately, with only 18 in-flight operations slipping through before the rename took effect:
 
 ```text
 phase=before-rename            ops=  1116 errors=    0
@@ -29,7 +31,7 @@ phase=after-rename(v1 running) ops=    18 errors=  724
 firstError=[V1_OLD_COLUMN] ERROR: column "nick" of relation "member" does not exist
 ```
 
-During a rolling deployment, v1 instances keep serving requests until every v2 instance passes readiness checks and takes over. If you rename the column before deploying the app, v1 breaks. If you deploy the app before renaming the column, v2 breaks. Either order guarantees downtime unless you pass through an **intermediate schema that both versions can read and write simultaneously**.
+Reversing the order—deploying app v2 first and running `RENAME COLUMN` afterward—fails in the exact same way. New v2 instances immediately query `nickname` before the migration completes and throw `column "nickname" of relation "member" does not exist`. If you rename the column first, v1 breaks; if you deploy the app first, v2 breaks. Either order guarantees downtime unless you pass through an **intermediate schema that both versions can read and write simultaneously**.
 
 ## Hidden DDL lock bottlenecks
 
@@ -180,3 +182,11 @@ Notice the `WHERE` predicate in the backfill query: `nickname is distinct from n
 - [ ] Use `is distinct from` (not `is null`) in backfill queries to catch rows updated by v1 during dual-write.
 - [ ] Place `CREATE INDEX CONCURRENTLY` in its own migration file with `transactional-lock: false`.
 - [ ] Confirm zero running instances read or write the old column before running the Contract migration.
+
+## References
+
+{% linkpreview "https://www.postgresql.org/docs/current/sql-altertable.html" %}
+
+{% linkpreview "https://www.postgresql.org/docs/current/sql-createindex.html" %}
+
+{% linkpreview "https://documentation.red-gate.com/fd/postgresql-277579114.html" %}

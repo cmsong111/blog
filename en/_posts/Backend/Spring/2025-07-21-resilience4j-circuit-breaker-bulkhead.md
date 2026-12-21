@@ -34,6 +34,8 @@ Resilience4j offers two sliding window types. `COUNT_BASED` tracks the last N ca
 
 Slow calls are just as dangerous as outright errors. Any call exceeding `slow-call-duration-threshold` counts as slow even if it returns HTTP 200, and exceeding `slow-call-rate-threshold` trips the circuit. Set `slow-call-duration-threshold` shorter than your read timeout so the breaker spots degradation before requests start timing out.
 
+Once `wait-duration-in-open-state` expires and the breaker enters `HALF_OPEN`, it admits only the number of probe calls defined by `permitted-number-of-calls-in-half-open-state` (3 here). Any extra concurrent requests arriving while those probes are in flight are rejected immediately with `CallNotPermittedException`, protecting a barely recovered upstream service from a sudden traffic spike. Setting `automatic-transition-from-open-to-half-open-enabled: true` uses a background timer to transition the breaker even during quiet periods with no incoming traffic, keeping Actuator health and Prometheus gauges accurate without waiting for the next request.
+
 ## Semaphore vs. ThreadPool Bulkhead
 
 | Aspect | Semaphore Bulkhead | ThreadPool Bulkhead |
@@ -166,6 +168,12 @@ class NoticeCache {
 
 Placing `fallbackMethod` on the outermost `@Retry` annotation is intentional. If you put the fallback on `@CircuitBreaker` instead, it swallows the exception inside the breaker and `@Retry` never sees a failure to retry. Also, when the circuit is `OPEN`, Resilience4j throws `CallNotPermittedException`, which isn't listed in `retry-exceptions`, so it skips retries and goes straight to the fallback.
 
+A few configuration choices here deserve explicit attention:
+
+- **Spring AOP proxy boundary**: `spring-boot-starter-aop` is required because Resilience4j annotations run through Spring AOP proxies. Calling an annotated method via `this` inside the same bean bypasses every aspect silently, so keep the resilience annotations on a service boundary called by another bean (such as a controller calling `NoticeQueryService`).
+- **Zero wait on Bulkhead**: Setting `max-wait-duration: 0` means the 11th concurrent request fails immediately with `BulkheadFullException` instead of parking a Tomcat worker thread in a queue, letting the fallback return cached notices right away.
+- **Selective failure recording**: `record-exceptions` includes network/timeout errors (`ResourceAccessException`) and upstream 5xx responses (`HttpServerErrorException`), while leaving out 4xx client errors (`HttpClientErrorException`) so malformed parameters on our side don't trip the circuit for healthy endpoints.
+
 ## Verification and Actuator monitoring
 
 ```bash
@@ -182,6 +190,12 @@ curl -s "localhost:8080/actuator/metrics/resilience4j.bulkhead.available.concurr
 
 Stop the `go-httpbin` mock server from my [RestClient timeout and connection pool post](/en/posts/restclient-timeout-connection-pool/) and call `/api/notices` 15 times. Since `Retry` tries twice per request, the fifth request pushes recorded calls to `minimum-number-of-calls` (10) and trips the breaker to `OPEN`. Every request after that returns the cached notices in a few milliseconds without making a network call. Bring the mock server back up after 30 seconds, and three successful probe calls in `HALF_OPEN` move the circuit back to `CLOSED`.
 
+Each of the three Actuator endpoints answers a different operational question during an outage:
+
+- `/actuator/health` gives a quick snapshot of the current state (`UP`, `CIRCUIT_OPEN`, or `CIRCUIT_HALF_OPEN`) along with buffered calls, failed calls, and the current failure rate.
+- `/actuator/circuitbreakerevents/noticeApi` shows the chronological trail—`ERROR`, `STATE_TRANSITION`, and `NOT_PERMITTED` events—so you can confirm whether the breaker tripped on error rate or slow-call rate.
+- The Micrometer gauges (`resilience4j.circuitbreaker.state` and `resilience4j.bulkhead.available.concurrent.calls`) feed Prometheus alerts when `state="open"` stays `1` or available bulkhead slots drop to `0`.
+
 ## Production caveats and checklist
 
 > Once you define `record-exceptions`, any exception not on that list is **counted as a success**. Always put local protection errors like `BulkheadFullException` into `ignore-exceptions` so they don't skew your failure rate. Also avoid setting `allow-health-indicator-to-fail: true` on health checks wired into Kubernetes or Docker readiness/liveness probes—otherwise an external API outage marks your own container `DOWN` and triggers a restart cascade.
@@ -192,3 +206,6 @@ Stop the `go-httpbin` mock server from my [RestClient timeout and connection poo
 - [ ] Is `fallbackMethod` placed on the outermost aspect so retries still run?
 - [ ] Are 4xx client errors excluded from `record-exceptions` so bad requests don't trip the breaker?
 - [ ] Are alerts wired to `resilience4j.circuitbreaker.state` so you notice immediately when a circuit opens?
+
+{% linkpreview "https://resilience4j.readme.io/docs/circuitbreaker" %}
+{% linkpreview "https://resilience4j.readme.io/docs/bulkhead" %}

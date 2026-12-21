@@ -20,11 +20,11 @@ chart: true
 
 ## 자료구조별 내부 동작
 
-**Sorted Set**은 멤버 수가 적을 때 `listpack`이라는 연속 메모리 배열로 저장되고, 기본값 128개(`zset-max-listpack-entries`)를 넘으면 `skiplist` + 해시 테이블 조합으로 바뀝니다. 실제로 `OBJECT ENCODING`을 찍어 보니 멤버 100명일 때는 `listpack`, 1만 명부터는 `skiplist`였습니다. 스킵 리스트 덕분에 점수 갱신(`ZINCRBY`)과 순위 조회(`ZREVRANK`)가 O(log N)이고, 상위 K명 조회는 O(log N + K)입니다.
+**Sorted Set**은 멤버 수가 적을 때 `listpack`이라는 연속 메모리 배열로 저장되고, 기본값 128개(`zset-max-listpack-entries`)를 넘으면 `skiplist` + 해시 테이블 조합으로 바뀝니다. 실제로 `OBJECT ENCODING`을 찍어 보니 멤버 100명일 때는 `listpack`, 1만 명부터는 `skiplist`였습니다. 해시 테이블이 멤버별 점수를 O(1)에 찾아 주고 스킵 리스트가 점수 순서를 유지하므로, 점수 갱신(`ZINCRBY`)과 순위 조회(`ZREVRANK`)가 O(log N), 상위 K명 조회는 O(log N + K)에 끝납니다.
 
 **HyperLogLog(HLL)**는 원소를 저장하지 않습니다. 원소를 64비트로 해시한 뒤 앞 14비트로 16,384개 레지스터 중 하나를 고르고, 나머지 비트에서 처음 1이 나오기까지의 0 개수 최댓값만 기록합니다. 그래서 원소가 몇 개든 dense 표현은 레지스터 16,384개 × 6비트 = 12KB로 고정되고, 공식 표준 오차는 0.81%입니다. 원소가 적을 때는 run-length 기반 sparse 표현을 쓰다가 일정 크기를 넘으면 dense로 전환됩니다.
 
-**Lua 스크립트**는 Redis의 단일 스레드 명령 실행 루프에서 스크립트 전체가 하나의 명령처럼 실행됩니다. 실행 도중 다른 클라이언트 명령이 끼어들 수 없으므로 "읽고 계산하고 쓰기"를 원자적으로 묶을 수 있습니다.
+**Lua 스크립트**는 Redis의 단일 스레드 명령 실행 루프에서 스크립트 전체가 하나의 명령처럼 실행됩니다. 실행 도중 다른 클라이언트 명령이 끼어들 수 없으므로 "읽고 계산하고 쓰기"를 원자적으로 묶을 수 있습니다. Spring Data Redis의 `RedisScript`는 스크립트의 SHA1 다이제스트를 캐싱해 `EVALSHA`로 먼저 호출하므로 매 요청마다 스크립트 본문을 다시 전송하지 않습니다.
 
 ## 측정 결과
 
@@ -168,4 +168,8 @@ class StatRedisRepository(private val redis: StringRedisTemplate) {
 - [ ] HLL 결과를 화면 표시용 근사치로만 쓰고, 정확한 집계는 원본 로그에서 하는가?
 - [ ] 주간·일별 랭킹 키에 `EXPIRE`를 걸어 오래된 Sorted Set이 메모리를 점유하지 않는가?
 - [ ] 동점자 정렬 규칙과 복합 점수의 정밀도 한계를 확인했는가?
-- [ ] Lua 스크립트가 짧은 시간 안에 끝나는 고정 개수의 키만 다루는가?
+- [ ] Lua 스크립트가 짧은 시간 안에 끝나는 고정 개수의 키만 다루는가? (Redis Cluster라면 모든 `KEYS`가 같은 해시 슬롯에 배치되도록 해시 태그 `{...}`를 적용했는가?)
+
+{% linkpreview "https://redis.io/docs/latest/develop/data-types/sorted-sets/" %}
+{% linkpreview "https://redis.io/docs/latest/develop/data-types/probabilistic/hyperloglogs/" %}
+{% linkpreview "https://redis.io/docs/latest/develop/programmability/eval-intro/" %}

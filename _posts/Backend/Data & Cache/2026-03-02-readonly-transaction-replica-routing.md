@@ -14,7 +14,7 @@ mermaid: true
 
 ## 문제 상황
 
-흔히 보이는 라우팅 코드를 그대로 썼습니다. 현재 트랜잭션이 readOnly면 `replica` 키를 돌려주는 방식입니다.
+조회 트래픽이 많은 서비스에서는 Primary DB의 CPU와 디스크 I/O 부하를 덜기 위해 읽기 전용 복제본(Replica)을 두고, Spring의 `@Transactional(readOnly = true)`로 읽기 트랜잭션을 복제본으로 분기하는 구성을 자주 사용합니다. 흔히 보이는 `AbstractRoutingDataSource` 구현을 그대로 적용했습니다. 현재 트랜잭션이 `readOnly`면 `"replica"` 키를, 아니면 `"primary"` 키를 돌려주는 방식입니다.
 
 ```kotlin
 // src/main/kotlin/lab/DataSourceConfig.kt
@@ -26,14 +26,14 @@ class ReplicationRoutingDataSource : AbstractRoutingDataSource() {
 }
 ```
 
-어디에 붙었는지 확인하려고 트랜잭션 안에서 `select pg_is_in_recovery(), inet_server_addr()`를 실행했습니다. 복제본이라면 `pg_is_in_recovery()`가 `true`여야 합니다.
+이 구성의 함정은 **아무런 에러도 나지 않는다는 점**입니다. 조회 쿼리는 Primary에서도 정상 응답하고 기능 테스트도 모두 통과합니다. 실제 어느 노드에 붙었는지 확인하려고 트랜잭션 안에서 PostgreSQL 시스템 함수인 `select pg_is_in_recovery(), inet_server_addr()`를 직접 실행했습니다. 스트리밍 복제본(Hot Standby)이라면 `pg_is_in_recovery()`가 `true`를 반환하고, 서버 IP도 Replica 컨테이너(`172.19.0.3`)여야 합니다.
 
 ```text
 readOnly tx  -> Where(txReadOnly=true,  inRecovery=false, serverAddr=172.19.0.2/32)
 readWrite tx -> Where(txReadOnly=false, inRecovery=false, serverAddr=172.19.0.2/32)
 ```
 
-트랜잭션 안에서는 분명 `readOnly=true`인데 연결된 곳은 Primary였습니다.
+트랜잭션 내부에서 Spring은 분명 `txReadOnly=true`로 보고 있는데, 실제 연결된 DB 노드는 `inRecovery=false`인 Primary(`172.19.0.2`)였습니다. 읽기 트래픽이 복제본으로 전혀 넘어가지 않고 조용히 Primary로 새고 있었습니다.
 
 ## 원인 분석
 
@@ -167,3 +167,9 @@ readOnly가 Hibernate에서 바꾸는 것도 확인했습니다. 라우팅과 �
 - [ ] 쓰기 직후 조회하는 화면을 찾아 Primary로 고정했는가?
 - [ ] `pg_stat_replication.replay_lag`를 모니터링하고 허용 지연 기준을 정했는가?
 - [ ] 바깥 트랜잭션의 readOnly 여부가 라우팅을 결정한다는 점을 팀 코드 리뷰 기준에 넣었는가?
+
+## 참고 자료
+
+{% linkpreview "https://docs.spring.io/spring-framework/docs/current/javadoc-api/org/springframework/jdbc/datasource/LazyConnectionDataSourceProxy.html" %}
+
+{% linkpreview "https://www.postgresql.org/docs/current/warm-standby.html" %}

@@ -17,28 +17,27 @@ image:
 
 ## Why `@WithMockUser` misses dual-chain security bugs
 
-When you run a stateless JWT resource server (`/api/**`) alongside a browser-session admin console (`/admin/**`) in the same Spring Boot app (as in [my dual SecurityFilterChain setup](/en/posts/spring-security-multi-filter-chain-jwt-session/)), `@WithMockUser` gives false confidence.
+When you run a stateless JWT resource server (`/api/**`) alongside a browser-session admin console (`/admin/**`) in the same Spring Boot app (as in [my dual SecurityFilterChain setup](/en/posts/spring-security-multi-filter-chain-jwt-session/)), `@WithMockUser` gives false confidence. Slapping `@WithMockUser(roles = ["ADMIN"])` on a controller test makes the test pass quickly, but it skips the exact servlet filters where dual-chain misconfigurations happen.
 
 ```mermaid
 flowchart TD
     subgraph MockApproach["@WithMockUser Shortcut"]
-        A1["Test injects mock Authentication<br/>into TestSecurityContextHolder"] --> A2["Bypasses real security filters"]
-        A2 --> A3["Misses bad tokens, CSRF,<br/>and session leaks"]
+        A1["Inject mock Authentication into TestSecurityContextHolder"] --> A2["Bypass filters (misses tokens, CSRF, session leaks)"]
     end
     subgraph RealFlow["Full MockMvc Filter Test"]
-        B1["Send real Bearer header or Cookie"] --> B2["FilterChainProxy matches URL chain"]
-        B2 --> B3["Runs JwtDecoder / CsrfFilter /<br/>SessionCreationPolicy"]
-        B3 --> B4["Proves 401/403 format and<br/>cross-chain isolation"]
+        B1["Send real Bearer header or SESSION cookie"] --> B2["FilterChainProxy matches URL chain"]
+        B2 --> B3["Run JwtDecoder / CsrfFilter / session policy"]
+        B3 --> B4["Verify 401/403 format and chain isolation"]
     end
 ```
 
 Relying on `@WithMockUser` leaves three blind spots:
 
-1. **Authentication filters never run**: `@WithMockUser` pre-populates `TestSecurityContextHolder` before the servlet filter chain executes. Signature tampering, expiration checks, and custom `JwtDecoder` errors never get exercised.
-2. **Stateless session leaks go undetected**: An API chain configured with `SessionCreationPolicy.STATELESS` and `NullSecurityContextRepository` must never emit a `Set-Cookie` header. Mocked security contexts don't prove that a misconfigured filter isn't creating sessions.
-3. **Cross-chain isolation stays unproven**: You can't verify that an admin `SESSION` cookie gets rejected on `/api/**` with `401`, or that a mobile Bearer token gets redirected to `/admin/login` on `/admin/**`.
+1. **Authentication filters never run**: `@WithMockUser` pre-populates `TestSecurityContextHolder` with a default `UsernamePasswordAuthenticationToken` before the servlet filter chain executes. Because `BearerTokenAuthenticationFilter` and `UsernamePasswordAuthenticationFilter` are never triggered, signature tampering, expiration checks, custom `token_type` claim validation, and custom `AuthenticationEntryPoint` JSON error payloads never get exercised.
+2. **Stateless session leaks go undetected**: An API chain configured with `SessionCreationPolicy.STATELESS` and `NullSecurityContextRepository` must never create an `HttpSession` or emit a `Set-Cookie` header. Injecting a mocked security context hides accidental session creation caused by a misconfigured filter or OAuth2 repository.
+3. **Cross-chain isolation stays unproven**: `FilterChainProxy` routes every request to the first `SecurityFilterChain` whose `securityMatcher` matches. With `@WithMockUser`, you can't verify that an admin `SESSION` cookie gets rejected on `/api/**` with `401 Unauthorized`, or that a mobile Bearer token gets redirected to `/admin/login` on `/admin/**`.
 
-To catch these before deployment, drive requests through the real `FilterChainProxy` with actual HTTP headers and cookies.
+To catch these bugs before deployment, drive requests through the real `FilterChainProxy` using MockMvc with actual HTTP headers and cookies.
 
 ---
 
@@ -117,33 +116,29 @@ abstract class IntegrationTestSupport {
 
 Three design choices make this base class pull its weight:
 
-- **Real signing and decoding**: `accessTokenOf` delegates to the app's own `JwtProvider`, so `JwtDecoder` and `JwtAuthenticationProvider` verify signatures, expiration timestamps, and custom claims identically to production.
-- **Direct Redis session inspection**: Injecting `SessionRepository` lets tests decode the Base64 `SESSION` cookie and inspect the exact `SecurityContext` stored in Redis, confirming that `AuthUser` deserializes cleanly without retaining password hashes.
-- **MockMvc Kotlin DSL**: Using Spring's official `mockMvc.get(...) { ... }.andExpect { ... }` DSL avoids verbose `MockMvcRequestBuilders` chaining and keeps security assertions scannable.
+- **Real signing and decoding**: `accessTokenOf` delegates to the app's own `JwtProvider` using the configured signing key. That forces `JwtDecoder` and `JwtAuthenticationProvider` to verify HMAC signatures, `exp` timestamps, and custom claims identically to production rather than accepting stubbed principals.
+- **Direct Redis session inspection**: Spring Session Base64-encodes the session ID inside the `SESSION` cookie. By injecting `SessionRepository`, `securityContextOf(cookie)` decodes `cookie.value` with `Base64.getDecoder()`, fetches the live session from Redis, and reads `SPRING_SECURITY_CONTEXT` directly. That proves both that `AuthUser` serializes and deserializes cleanly and that credential erasure actually scrubbed the password hash before Redis storage.
+- **MockMvc Kotlin DSL**: Spring's official `mockMvc.get(...) { ... }.andExpect { ... }` DSL replaces verbose static `MockMvcRequestBuilders` chains with concise blocks, making header, cookie, and JSON path assertions easy to review during PRs.
 
 ---
 
 ## Testing the stateless JWT API chain
 
-The API chain must authenticate valid Bearer tokens, return structured JSON `401` responses on failure, create zero sessions, and ignore admin cookies.
+The API chain must authenticate valid Bearer tokens, return structured JSON `401` responses for every failure mode, create zero server sessions, and ignore browser session cookies.
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    actor Client as "Mobile Client"
-    participant Filter as "BearerTokenAuthenticationFilter"
-    participant Auth as "JwtAuthenticationProvider"
-    participant Repo as "NullSecurityContextRepository"
-    Client->>Filter: GET /api/v1/users/me (Bearer token)
-    alt Valid token
-        Filter->>Auth: Verify signature, expiry, claims
-        Auth-->>Filter: JwtAuthenticationToken
-        Filter->>Repo: Save context (no-op)
-        Filter-->>Client: 200 OK (no Set-Cookie)
-    else Missing, tampered, or expired
-        Filter-->>Client: 401 Unauthorized (JSON error code)
-    end
+flowchart TD
+    Req["GET /api/v1/users/me (Bearer JWT)"] --> Filter["BearerTokenAuthenticationFilter"]
+    Filter -->|"Valid token"| Auth["JwtAuthenticationProvider verification"]
+    Auth --> Ok["NullSecurityContextRepository (no session) -> 200 OK"]
+    Filter -->|"Missing, tampered, or expired"| Err["ApiSecurityHandlers -> JSON 401 (AUTH-000~002)"]
 ```
+
+To verify all three guarantees in one suite, `ApiSecurityTest` exercises four concrete paths:
+
+1. **Valid JWT + zero session state**: Calls `/api/v1/users/me` with a real signed token and asserts both `header { doesNotExist(HttpHeaders.SET_COOKIE) }` and `request { sessionAttributeDoesNotExist("SPRING_SECURITY_CONTEXT") }`.
+2. **Structured failure codes (`AUTH-000`, `AUTH-001`, `AUTH-002`)**: Sends requests with no `Authorization` header, a token whose last 4 signature characters are altered, and a token backdated by 7,200 seconds so `ApiSecurityHandlers` maps each exception to its exact JSON error code and `WWW-Authenticate: Bearer` header.
+3. **Cross-chain cookie rejection**: Performs a real `POST /admin/login` with CSRF to obtain an authenticated Redis-backed `SESSION` cookie, then sends only that cookie to `/api/v1/users/me`. Because the API chain doesn't register a session security context repository, the request must fail with `401 Unauthorized` (`AUTH-000`).
 
 ```kotlin
 // src/test/kotlin/com/example/server/security/ApiSecurityTest.kt
@@ -239,7 +234,7 @@ _Figure 1. `ApiSecurityTest` passing statelessness, token validation, and cookie
 
 ## Testing the session-based Admin Web chain
 
-The Admin Web chain serves browser forms, so tests focus on CSRF enforcement, session fixation protection (`changeSessionId`), credential erasure in Redis, and rejecting Bearer tokens.
+The Admin Web chain serves browser forms rendered by Thymeleaf, so tests verify stateful browser protections rather than JSON API contracts: CSRF token enforcement, session fixation protection (`changeSessionId()`), credential erasure in Redis, and rejecting mobile Bearer tokens.
 
 ```mermaid
 flowchart TD
@@ -247,9 +242,15 @@ flowchart TD
     CSRF -->|"No"| Forbidden["403 Forbidden"]
     CSRF -->|"Yes"| Auth{"Valid credentials?"}
     Auth -->|"No"| Fail["302 -> /admin/login?error"]
-    Auth -->|"Yes"| Rotate["SessionFixation: changeSessionId()"]
-    Rotate --> Store["Store AuthUser in Redis (password = null)<br/>302 -> /admin/dashboard"]
+    Auth -->|"Yes"| Rotate["changeSessionId() and store AuthUser in Redis"]
+    Rotate --> Dash["302 -> /admin/dashboard"]
 ```
+
+Three assertions in `AdminWebSecurityTest` catch the most common back-office regressions:
+
+- **Session fixation defense and credential scrubbing**: First fetch `GET /admin/login` to capture the anonymous `SESSION` cookie, then submit `POST /admin/login` with `with(csrf())`. After the `302` redirect to `/admin/dashboard`, assert that `sessionCookie.value` changed from `anonymousCookie.value` (proving `changeSessionId()` ran), that `isHttpOnly` is `true`, and that the `AuthUser` loaded from Redis via `securityContextOf(sessionCookie)` has `password == null`.
+- **CSRF rejection**: Omit `with(csrf())` on the same login form POST and verify `CsrfFilter` blocks the request with `403 Forbidden` before authentication even runs.
+- **Reverse cross-chain isolation**: Send a valid admin Bearer token to `GET /admin/dashboard` without a session cookie. Because `adminWebFilterChain` does not register `BearerTokenAuthenticationFilter`, Spring Security must treat the caller as anonymous and redirect (`302`) to `/admin/login`.
 
 ```kotlin
 // src/test/kotlin/com/example/server/security/AdminWebSecurityTest.kt
@@ -345,27 +346,37 @@ Running all 19 scenarios (8 API chain + 11 Admin Web chain) produced 100% line c
 ![JaCoCo coverage report for Spring Security dual filter chains](/assets/images/2026-05-20/security-slice-test-coverage-report.png)
 _Figure 3. Coverage report verifying both security filter chains and custom error handlers._
 
-### When to use `@WebMvcTest` instead of `@SpringBootTest`
+## Balancing `@WebMvcTest` slices and full MockMvc integration tests
 
-Don't write every controller test as a full `@SpringBootTest`—context reloads slow down CI (see [Spring Test slice context caching](/en/posts/spring-test-slice-context-caching/)). Split the work:
+Running every controller test as a full `@SpringBootTest` slows down CI as the codebase grows (see [Spring Test slice context caching](/en/posts/spring-test-slice-context-caching/)). Match the test style to what you actually need to prove:
 
-- **Controller validation and serialization (`@WebMvcTest`)**: Use `SecurityMockMvcRequestPostProcessors.jwt()` to test DTO validation, status codes, and JSON shapes quickly:
+| Approach | Runs real filter chains? | Speed | Best for | When not to use |
+| :--- | :--- | :--- | :--- | :--- |
+| **`@WithMockUser`** | No (bypasses filters) | Fastest | Simple `@PreAuthorize` role checks | JWT verification, CSRF, session policies, chain isolation |
+| **`@WebMvcTest` + `jwt()`** | Partial slice only | Fast | DTO validation, JSON serialization, HTTP status mapping | `@Order` chain precedence, Redis session serialization |
+| **`@SpringBootTest` + `@AutoConfigureMockMvc`** | Yes (full `FilterChainProxy`) | Slowest | Dual-chain isolation, real JWT decoding, session fixation | High-volume controller input/output validation suites |
+
+Split your test suite along that boundary:
+
+- **Controller validation and serialization (`@WebMvcTest`)**: Use `SecurityMockMvcRequestPostProcessors.jwt()` to test request binding, DTO validation, status codes, and JSON shapes without booting the full context:
   ```kotlin
   mockMvc.get("/api/v1/articles") {
       with(jwt().jwt { it.claim("roles", listOf("USER")) })
   }.andExpect { status { isOk() } }
   ```
-- **Security wiring and isolation (`@SpringBootTest` + `@AutoConfigureMockMvc`)**: Keep a dedicated security test suite (`ApiSecurityTest`, `AdminWebSecurityTest`) that boots the real filter chains, tests `@Order` precedence, verifies CSRF and session rotation, and proves cross-chain isolation.
+- **Security wiring and isolation (`@SpringBootTest` + `@AutoConfigureMockMvc`)**: Keep a dedicated security test suite (`ApiSecurityTest`, `AdminWebSecurityTest`) that boots the real filter chains, tests `@Order` precedence, verifies CSRF and session rotation, and proves cross-chain isolation. Don't copy this heavy setup into every feature controller test—reserve it for security contracts so CI stays fast while still catching filter-chain regressions.
 
 > **Production caveat: keep `@Order` and `securityMatcher` explicit**  
 > If the API chain omits a tight `securityMatcher("/api/**")` or loses its lower `@Order` value, it can swallow `/admin/**` requests and break browser logins silently. Keep both chains covered by cross-chain tests in CI so any `SecurityConfig` refactor fails fast.
 {: .prompt-warning }
 
+---
+
 ## Checklist
 
-- [ ] Assert `header { doesNotExist(HttpHeaders.SET_COOKIE) }` on stateless JWT endpoints.
-- [ ] Test both directions of cross-chain isolation (cookie against `/api/**`, Bearer token against `/admin/**`).
-- [ ] Verify session ID rotation and `principal.password == null` after form login.
-- [ ] Keep `@WebMvcTest` + `jwt()` for business controllers, and reserve full MockMvc integration tests for security configuration.
+- [ ] Assert `header { doesNotExist(HttpHeaders.SET_COOKIE) }` and `sessionAttributeDoesNotExist("SPRING_SECURITY_CONTEXT")` on stateless JWT endpoints.
+- [ ] Test both directions of cross-chain isolation (admin `SESSION` cookie against `/api/**` returning `401`, Bearer token against `/admin/**` redirecting to `/admin/login`).
+- [ ] Verify session ID rotation, `HttpOnly`, and `principal.password == null` in Redis after form login.
+- [ ] Keep `@WebMvcTest` + `jwt()` for business controllers, and reserve full `@SpringBootTest` MockMvc suites for security configuration and chain isolation.
 
-{% linkpreview "https://docs.spring.io/spring-security/reference/servlet/test/mockmvc.html" %}
+{% linkpreview "https://docs.spring.io/spring-security/reference/servlet/test/mockmvc/index.html" %}

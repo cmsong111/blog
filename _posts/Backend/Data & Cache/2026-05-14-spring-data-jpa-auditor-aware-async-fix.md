@@ -92,19 +92,19 @@ Spring에서 싱글톤 빈(`@Component`)에 `HttpServletRequest`를 생성자 �
 ```mermaid
 sequenceDiagram
     autonumber
-    participant App as AuditorAwareImpl (Singleton)
+    participant App as AuditorAwareImpl
     participant Proxy as HttpServletRequest Proxy
-    participant Holder as RequestContextHolder (ThreadLocal)
-    Note over App,Holder: 케이스 1: 톰캣 HTTP 요청 스레드 (http-nio-exec)
-    App->>Proxy: request.getHeader("X-Forwarded-For")
+    participant Holder as RequestContextHolder
+    Note over App,Holder: HTTP 요청 스레드 (http-nio-exec)
+    App->>Proxy: getHeader("X-Forwarded-For")
     Proxy->>Holder: currentRequestAttributes()
-    Holder-->>Proxy: ServletRequestAttributes 반환 (성공)
-    Proxy-->>App: "192.168.1.15" 반환 (정상 동작)
-    Note over App,Holder: 케이스 2: 백그라운드 스케줄러 스레드 (scheduling-1)
-    App->>Proxy: request.getHeader("X-Forwarded-For")
+    Holder-->>Proxy: ServletRequestAttributes
+    Proxy-->>App: "192.168.1.15"
+    Note over App,Holder: 스케줄러 스레드 (scheduling-1)
+    App->>Proxy: getHeader("X-Forwarded-For")
     Proxy->>Holder: currentRequestAttributes()
-    Holder-->>Proxy: null (ThreadLocal에 바인딩된 요청 없음!)
-    Proxy-->>App: IllegalStateException / ScopeNotActiveException 투척! 💥
+    Holder-->>Proxy: null (바인딩된 요청 없음)
+    Proxy-->>App: IllegalStateException 발생
 ```
 
 - **HTTP 요청 스레드 (`http-nio-exec`)**: `DispatcherServlet`을 거치며 `RequestContextHolder`에 요청 객체가 바인딩되므로 정상 작동합니다.
@@ -312,16 +312,31 @@ _그림 3. DataGrip을 통해 확인한 judgment 테이블. 관리자 수동 등
 
 ---
 
-## 마치며
+## 전파 방식 비교와 실무 적용 정리
 
-스프링 프레임워크가 제공하는 강력한 편의 기능(Request Scope Proxy, SecurityContextHolder 등)은 대부분 **단일 HTTP 서블릿 요청-응답 라이프사이클**을 전제로 설계되어 있습니다.
+백그라운드 스레드에서 엔티티를 저장할 때 항상 `SYSTEM`으로만 기록해야 하는 것은 아닙니다. 상황에 따라 `SecurityContext` 전파 전략을 구분해서 선택해야 합니다.
 
-하지만 현대 백엔드 애플리케이션은 웹 서버의 역할뿐만 아니라 비동기 이벤트 리스너, 스케줄러, 배치 워커 등 다양한 백그라운드 작업을 함께 수행합니다. 
+| 전략 | 적용 상황 | 장점 | 주의할 한계 |
+| :--- | :--- | :--- | :--- |
+| **`AuditorAware` `SYSTEM` Fallback** | `@Scheduled`, 배치, 기동 초기화 | 웹 컨텍스트 의존성 완전 제거, 예외 없음 | 사용자 요청에서 파생된 `@Async` 작업의 실행자 구분 불가 |
+| **`DelegatingSecurityContextAsyncTaskExecutor`** | 사용자 요청이 트리거한 `@Async` 작업 | 작업 완료 후 `SecurityContext` 자동 정리, 스레드 풀 안전 | `HttpServletRequest`는 전파되지 않음(IP 등은 별도 전달 필요) |
+| **`MODE_INHERITABLETHREADLOCAL`** | 비권장 (스레드 풀 환경 금지) | 자식 스레드 생성 시 자동 상속 | **스레드 풀 재사용 시 이전 사용자의 인증 컨텍스트가 누수됨** |
+| **명시적 인자 / `TaskDecorator` 스냅샷** | 감사자 ID와 클라이언트 IP를 모두 보존할 때 | 요청 객체 생명주기와 분리되어 가장 안전 | 비동기 메서드 시그니처나 데코레이터 설정 추가 필요 |
 
-이번 트러블슈팅을 통해 얻은 핵심 교훈은 다음과 같습니다:
+**언제 `SYSTEM` Fallback 대신 컨텍스트 전파를 써야 하는가**: 관리자가 엑셀 내보내기나 대량 상태 변경을 요청해 `@Async` 워커가 엔티티를 수정하는 경우, 감사 컬럼에 `SYSTEM`이 찍히면 누가 작업을 지시했는지 추적할 수 없습니다. 이런 흐름에서는 `DelegatingSecurityContextAsyncTaskExecutor`로 인증 주체를 전파하거나, 요청 진입 시점에 추출한 사용자 ID·IP 스냅샷을 비동기 작업 인자로 명시 전달해야 합니다.
 
-1. **싱글톤 컴포넌트의 웹 종속성 경계**: `AuditorAware`처럼 애플리케이션 전역에서 호출될 수 있는 공통 컴포넌트는 절대 특정 요청 스코프 빈에 강하게 결합되어서는 안 됩니다.
-2. **명시적인 Fallback 전략**: 컨텍스트가 주어지지 않는 비동기 환경에서도 NPE나 빈 생성 실패가 나지 않도록 `RequestUtils` 형태의 방어적 조회를 기본 구조로 설계해야 합니다.
-3. **일관된 감사자 포맷**: 시스템 작업이라 하더라도 컬럼이 비어있지 않도록 `SYSTEM` 등의 대표 식별자를 남겨두면, 추후 장애 분석이나 데이터 이력 추적 시 작업 주체를 손쉽게 식별할 수 있습니다.
+> 주의: 비동기 스레드에서 클라이언트 IP를 얻겠다고 `HttpServletRequest` 참조를 그대로 넘기거나 `RequestContextHolder.setRequestAttributes(..., true)`로 상속 설정을 켜면 안 됩니다. Tomcat은 HTTP 응답이 끝나는 즉시 요청 객체를 풀로 회수(recycle)하므로, 비동기 작업이 늦게 실행되면 헤더가 비어 있거나 다른 요청의 헤더를 읽는 치명적인 레이스 컨디션이 발생합니다. 마찬가지로 스레드 풀에서 `SecurityContextHolder.MODE_INHERITABLETHREADLOCAL`을 켜면 풀 스레드가 재사용될 때 다른 사용자의 인증 정보가 섞일 수 있으므로 사용하지 않아야 합니다.
+{: .prompt-warning }
 
-비동기 작업이나 스케줄러에서 엔티티를 다룰 때 원인을 알 수 없는 감사자 예외를 마주하셨다면, 현재의 `AuditorAware`가 웹 요청 바깥의 세계를 안전하게 품고 있는지 꼭 한 번 점검해 보시기 바랍니다.
+### 실무 적용 체크리스트
+
+- [ ] JPA 리스너·스케줄러·비동기 워커에서 호출되는 싱글톤 빈에 `HttpServletRequest`를 생성자 주입하지 않았는가?
+- [ ] 예외를 던지는 `currentRequestAttributes()` 대신 `null`을 반환하는 `RequestContextHolder.getRequestAttributes()`를 사용했는가?
+- [ ] `@CreatedBy`·`@LastModifiedBy` 컬럼이 `NOT NULL`일 때 `Optional.empty()` 대신 명시적 기본값(`SYSTEM (unknown)`)을 반환하는가?
+- [ ] `MockMvc` 없이 `SecurityContextHolder.clearContext()` 상태에서 엔티티를 저장하는 `@SpringBootTest`를 CI에 포함했는가?
+
+## 참고 자료
+
+{% linkpreview "https://docs.spring.io/spring-data/jpa/reference/auditing.html" %}
+
+{% linkpreview "https://docs.spring.io/spring-security/reference/features/integrations/concurrency.html" %}

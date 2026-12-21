@@ -10,10 +10,9 @@ image:
   alt: 전체 로그아웃 API 성공 응답 화면
 ---
 
-> 무상태(Stateless) JWT는 서버가 세션 상태를 저장하지 않는 확장성을 제공하지만, 전체 로그아웃이나 회원 탈퇴 시 잔여 유효기간이 남은 액세스 토큰을 즉시 무효화하기 어렵다는 구조적 딜레마를 가집니다. 본 글에서는 개별 토큰 블랙리스트의 메모리 낭비를 극복하고, Redis 기반의 사용자별 '토큰 버전(Token Version)' 관리 기법을 통해 O(1) 메모리로 즉각적인 토큰 폐기를 구현한 실무 아키텍처를 소개합니다.
-{: .prompt-info }
+> 무상태(Stateless) JWT는 서버가 세션 상태를 저장하지 않는 확장성을 제공하지만, 전체 로그아웃이나 회원 탈퇴 시 잔여 유효기간이 남은 액세스 토큰을 즉시 무효화하기 어렵다는 구조적 딜레마를 가집니다. 이 글에서는 개별 토큰 블랙리스트의 메모리 낭비를 극복하고, Redis 기반의 사용자별 토큰 버전(Token Version) 관리 기법으로 `O(1)` 메모리를 유지하면서 즉각적인 토큰 폐기를 구현한 아키텍처를 정리합니다.
 
-## 문제 상황: "탈퇴한 회원이 여전히 API를 호출할 수 있다?" 무상태 JWT의 딜레마
+## 문제 상황: 무상태 JWT의 전체 로그아웃과 탈퇴 시 잔여 토큰 딜레마
 
 JWT(JSON Web Token) 기반 인증의 가장 큰 매력은 **무상태성(Stateless)**입니다. 서버는 사용자의 세션을 메모리나 데이터베이스에 유지할 필요 없이, 토큰 내부의 암호화 서명(`Signature`)과 만료 일시(`exp`)만 검증하면 즉시 유효한 요청으로 신뢰할 수 있습니다.
 
@@ -37,7 +36,7 @@ JWT(JSON Web Token) 기반 인증의 가장 큰 매력은 **무상태성(Statele
 | :--- | :--- | :--- | :--- |
 | **저장 방식** | 로그아웃된 모든 토큰의 `jti`를 Redis에 저장 | 유저별 로그아웃 시각(`invalidatedAt`) 기록 | 유저별 토큰 버전 식별자(UUID) 1개 저장 |
 | **전체 로그아웃 지원** | 불가능 (발급된 모든 JTI 추적 불가) | 가능 (`iat < invalidatedAt` 비교) | 가능 (버전 값만 새로운 UUID로 갱신) |
-| **메모리 복잡도** | $O(N)$ (활성 토큰 수에 비례하여 급증) | $O(1)$ (유저당 1개 키) | $O(1)$ (유저당 1개 키, 약 88 Bytes) |
+| **메모리 복잡도** | `O(N)` (활성 토큰 수에 비례하여 급증) | `O(1)` (유저당 1개 키) | `O(1)` (유저당 1개 키, 약 88 Bytes) |
 | **경합 및 동기화 이슈** | 없음 | 분산 서버 간 시계 오차(Clock Skew) 및 초 단위 정밀도 경합 존재 | 없음 (UUID 단순 일치 여부 비교) |
 
 ### 1. 개별 토큰 블랙리스트 (JTI Blacklist)
@@ -62,32 +61,12 @@ JWT(JSON Web Token) 기반 인증의 가장 큰 매력은 **무상태성(Statele
 전체적인 인증 및 검증 아키텍처의 흐름은 다음과 같습니다.
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    actor Client as 클라이언트 (App/Web)
-    participant Filter as JwtDecoder (Spring Security)
-    participant Redis as Redis (TokenVersionStore)
-    participant DB as UserRepository (RDB)
-    participant Controller as Business API
-    Client->>Filter: API 요청 (Bearer AccessToken)
-    Note over Filter: 1차: 암호화 서명(HS256) 및 exp 검증
-    alt 서명 위조 또는 만료
-        Filter-->>Client: 401 Unauthorized (AUTH-001 / AUTH-002)
-    else 유효한 서명
-        Filter->>Redis: GET token:version:{userId}
-        Redis-->>Filter: 현재 활성 버전 반환
-        alt 토큰 내 version != Redis currentVersion
-            Filter-->>Client: 401 Unauthorized (AUTH-008 REVOKED_TOKEN)
-        else 버전 일치
-            Filter->>DB: 계정 활성 상태 확인 (existsById)
-            alt 계정 탈퇴/삭제 상태
-                Filter-->>Client: 401 Unauthorized (AUTH-008 REVOKED_TOKEN)
-            else 활성 회원
-                Filter->>Controller: SecurityContext 인증 위임 및 비즈니스 로직 수행
-                Controller-->>Client: 200 OK 응답
-            end
-        end
-    end
+flowchart TD
+    Req["API 요청 (Bearer AccessToken)"] --> Sig{"1차: 서명 및 exp 검증"}
+    Sig -->|"위조 또는 만료"| ErrSig["401 Unauthorized (AUTH-001 / AUTH-002)"]
+    Sig -->|"유효"| Ver{"2차: Redis token:version 및 활성 계정 확인"}
+    Ver -->|"버전 불일치 또는 탈퇴"| ErrRev["401 Unauthorized (AUTH-008 REVOKED_TOKEN)"]
+    Ver -->|"일치 및 활성"| Ok["SecurityContext 인증 및 200 OK"]
 ```
 
 ### Redis 토큰 버전 저장소 구현
@@ -263,11 +242,14 @@ class UserService(
 공격자가 임의로 위조한 비정상 JWT나 이미 만료된 쓰레기 토큰이 무차별적으로 들어올 때 매번 Redis 네트워크 I/O가 발생하면 Redis 서버에 DoS 공격이 될 수 있습니다.
 따라서 `JwtConfig` 코드에서 볼 수 있듯이, **1단계로 CPU 기반의 암호학적 서명(Signature)과 `exp` 만료 검증을 먼저 통과한 토큰에 한해서만** 2단계로 Redis `token:version` 조회를 수행하도록 구성했습니다.
 
-### 2. 단일 Key 단순 GET 연산 ($O(1)$)
+### 2. 단일 Key 단순 GET 연산 (`O(1)`)
 Redis에서 Set을 조회하거나 키 패턴 검색(`KEYS`)을 수행하지 않고, 정확히 `token:version:{userId}` 단일 String Key에 대해 인메모리 `GET` 연산만 수행합니다. 일반적으로 Redis 단일 인스턴스에서 단순 GET 연산은 **0.1~0.3ms 미만**으로 처리되므로 애플리케이션 응답 속도에 주는 영향이 극히 미미합니다.
 
 ### 3. 고트래픽 대응: 로컬 캐시(Caffeine) 계층 도입 (선택적)
 초당 수만 건 이상의 트래픽이 집중되는 대규모 환경이라면, 앞단에 1~3초의 아주 짧은 TTL을 가진 로컬 인메모리 캐시(Caffeine Cache)를 둘 수 있습니다. 1~3초의 무효화 지연(Eventual Consistency)을 용인하는 대신, 동일 사용자의 연속 API 호출 시 발생하는 Redis I/O를 95% 이상 절감할 수 있습니다.
+
+> **이 패턴을 쓰지 말아야 하는 경우**: 액세스 토큰 TTL 자체가 1~2분 내외로 매우 짧고 즉시 차단에 대한 엄격한 보안 컴플라이언스 요구가 없다면, 순수 무상태 JWT 검증만 유지해 Redis를 요청 경로에서 빼는 편이 단순하고 장애 지점도 적습니다. 또한 영속화(AOF/RDB) 없이 Redis 인스턴스가 재시작되거나 메모리 정책으로 키가 축출되면 `token:version:{userId}`가 비어(`""`) 기존 토큰 버전이 있는 사용자가 모두 재로그인해야 하므로, 도입 전에 영속화 전략이나 폴백 정책을 반드시 함께 설계해야 합니다.
+{: .prompt-warning }
 
 ---
 
@@ -316,14 +298,19 @@ _그림 3. `redis-cli`로 확인한 `token:version:{userId}` 키의 UUID 값, TT
 
 ---
 
-## 정리
+## 정리 및 적용 체크리스트
 
-무상태 JWT의 높은 확장성을 유지하면서도 보안 요구사항(전체 로그아웃, 회원 탈퇴 즉시 차단)을 만족하기 위해 다음과 같은 설계를 적용했습니다.
+무상태 JWT의 확장성을 유지하면서도 전체 로그아웃·회원 탈퇴 시 잔여 토큰을 즉시 차단하려면 운영 반영 전 아래 네 가지를 점검해야 합니다.
 
-1. **토큰 버전 패턴**: 개별 JTI 블랙리스트 방식의 메모리 폭증과 타임스탬프 방식의 시계 오차/경합 문제를 동시에 해결했습니다.
-2. **원자적 TTL 연장 (`GETEX`)**: 토큰 발급 시마다 버전 키의 TTL을 원자적으로 연장하여, 활성 세션의 무효화 표식이 먼저 증발하는 엣지 케이스를 방지했습니다.
-3. **단계별 검증 파이프라인**: Spring Security 디코더에서 CPU 암호 서명 검증을 1차로 수행한 후 유효한 토큰에 대해서만 Redis를 조회하도록 최적화하여 인프라 부하를 최소화했습니다.
+- [ ] **타임스탬프 대신 토큰 버전(UUID) 사용**: `iat` 초 단위 경합과 시계 오차를 피하기 위해 JWT에 `token_version` 클레임을 담고 Redis 유저당 1개 키와 문자열 동등성으로 비교하는지 확인합니다.
+- [ ] **발급 시 `GETEX`로 TTL 원자적 연장**: `forIssue()`에서 버전 조회와 TTL 연장을 한 번에 수행해 활성 사용자의 무효화 표식이 토큰보다 먼저 만료되지 않도록 보장합니다.
+- [ ] **선(先) 서명 검증, 후(後) Redis 조회 파이프라인 구성**: `NimbusJwtDecoder`에서 암호화 서명과 `exp`를 먼저 검증해 위조·만료 토큰이 Redis 부하로 이어지지 않게 차단합니다.
+- [ ] **계정 활성 상태 검증 및 Redis 영속화 계획 수립**: 탈퇴 계정의 즉시 차단을 위해 `existsById` 검증을 병행하고, Redis 재시작 시 버전 키 유실에 대비한 AOF 영속화나 폴백 정책을 마련합니다.
 
-무상태 아키텍처와 즉각적인 세션 제어 사이에서 고민하고 계신 분들에게 실용적인 레퍼런스가 되기를 바랍니다. 실제 전체 소스코드는 아래 GitHub 저장소에서 확인하실 수 있습니다.
+### 참고 자료
+
+{% linkpreview "https://docs.spring.io/spring-security/reference/servlet/oauth2/resource-server/jwt.html" %}
+
+{% linkpreview "https://redis.io/docs/latest/commands/getex/" %}
 
 

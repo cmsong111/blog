@@ -14,7 +14,9 @@ chart: true
 
 ## 배경
 
-동아리 서비스의 피드 API는 `PageRequest`와 `Page<Article>`을 그대로 쓰고 있었습니다. 첫 페이지는 빠른데 응답마다 전체 건수를 세고, 무한 스크롤로 깊이 내려갈수록 느려진다는 제보가 있었습니다. 원인을 숫자로 확인하려고 로컬에 게시글 500만 건을 만들었습니다. 두 행마다 같은 `created_at`을 갖게 해서 정렬 키 중복도 재현했습니다.
+동아리 서비스의 피드 API는 `PageRequest`와 `Page<Article>`을 그대로 쓰고 있었습니다. 첫 페이지는 빠르게 느껴졌지만, 요청마다 전체 건수를 세는 `count` 쿼리가 함께 실행됐고 무한 스크롤로 오래된 게시글을 내려갈수록 응답이 눈에 띄게 느려진다는 제보가 들어왔습니다. 여기에 Offset 방식 특유의 정합성 문제도 겹쳤습니다. 사용자가 1페이지를 보는 사이 새 게시글이 등록되면 전체 행이 뒤로 밀리면서, 2페이지를 불러올 때 직전 페이지 마지막 글이 다시 노출되는 중복 현상이 간헐적으로 발생했습니다.
+
+문제의 규모를 숫자로 확인하려고 로컬 PostgreSQL에 게시글 500만 건을 적재했습니다. 실제 서비스에서는 같은 시각에 여러 글이 동시에 올라올 수 있으므로, 두 행마다 같은 `created_at`을 갖도록 데이터를 만들어 정렬 키 중복 상황까지 함께 재현했습니다. 타임스탬프 단독 커서로 비교하면 같은 시각에 작성된 행이 페이지 경계에서 누락되기 때문에, 복합 정렬 키와 복합 인덱스가 어떻게 맞물리는지 확인하려는 목적이었습니다.
 
 ```sql
 create table article (
@@ -40,7 +42,7 @@ Limit (actual time=103.681..103.684 rows=20 loops=1)
 Execution Time: 103.718 ms
 ```
 
-Keyset은 직전 페이지 마지막 행의 `(created_at, id)`를 커서로 받아 "그보다 작은 것부터 20개"를 읽습니다. PostgreSQL은 행 값 비교 `(a, b) < (x, y)`를 복합 인덱스의 **탐색 조건(Index Cond)** 으로 바로 씁니다. 그래서 위치와 무관하게 B-Tree에서 시작점을 찾고 20개만 읽습니다.
+Keyset은 직전 페이지 마지막 행의 `(created_at, id)`를 커서로 받아 "그보다 작은 것부터 20개"를 읽습니다. PostgreSQL은 행 값 비교 `(a, b) < (x, y)`를 복합 인덱스의 **탐색 조건(Index Cond)** 으로 바로 씁니다. 그래서 위치와 무관하게 B-Tree에서 시작점을 찾고 20개만 읽습니다. 단, 행 값 비교는 두 컬럼의 정렬 방향이 모두 `DESC`이거나 모두 `ASC`일 때만 그대로 적용할 수 있습니다. `created_at DESC, id ASC`처럼 방향이 섞여 있다면 단일 튜플 부등식으로 표현할 수 없으므로 정렬 방향을 통일해 인덱스를 맞추는 편이 깔끔합니다.
 
 ```text
 -- (created_at, id) < ('2025-01-23 18:33:20+00', 4000001) LIMIT 20
@@ -179,6 +181,8 @@ class ArticleFeedService(private val repo: ArticleRepository) {
 }
 ```
 
+커서를 URL-safe Base64로 감싸 불투명한 토큰 형태로 내려 주면 클라이언트가 내부 정렬 컬럼 구조에 의존하지 않게 됩니다. 첫 페이지 요청(`cursor == null`)은 위처럼 상한 센티널 값을 넘기거나, `where` 조건 없는 첫 페이지 전용 쿼리로 분기할 수 있습니다. 또한 `Limit.of(size + 1)`로 1건을 더 읽어 다음 페이지 존재 여부만 판별하면 `count` 쿼리를 완전히 없앨 수 있습니다. 운영 API에서는 클라이언트가 임의로 변조한 커서 문자열이 들어올 수 있으므로 `ArticleCursor.decode` 단계에서 파싱 실패를 검증해 400 응답으로 처리하는 편이 안전합니다.
+
 ## 선택 기준
 
 | 상황 | 권장 방식 | 이유 |
@@ -200,3 +204,6 @@ class ArticleFeedService(private val repo: ArticleRepository) {
 - [ ] 커서 조건이 `Index Cond`로 잡히는지 `EXPLAIN ANALYZE`로 확인했는가?
 - [ ] `Window` API나 OR 전개 조건이 `Filter`와 `Rows Removed by Filter`로 떨어지지 않는가?
 - [ ] 정렬 순서와 같은 방향·순서의 복합 인덱스가 있는가?
+
+{% linkpreview "https://www.postgresql.org/docs/current/functions-comparisons.html" %}
+{% linkpreview "https://use-the-index-luke.com/no-offset" %}

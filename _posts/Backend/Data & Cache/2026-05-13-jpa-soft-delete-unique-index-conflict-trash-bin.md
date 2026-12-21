@@ -54,15 +54,15 @@ flowchart TD
 PostgreSQL은 인덱스 생성 시 `WHERE` 절 조건을 부여하여 특정 조건을 만족하는 행만 인덱싱하는 **부분 인덱스(Partial Index)**를 완벽하게 지원합니다.
 
 ```mermaid
-flowchart LR
+flowchart TD
     subgraph Table["users 테이블"]
-        R1["Row 1: test@example.com<br>deleted_at: 2027-01-02"]
-        R2["Row 2: test@example.com<br>deleted_at: NULL"]
+        R1["Row 1: test@example.com\ndeleted_at: 2027-01-02"]
+        R2["Row 2: test@example.com\ndeleted_at: NULL"]
     end
     subgraph PartialIndex["부분 유니크 인덱스 (WHERE deleted_at IS NULL)"]
         Idx["test@example.com (Row 2만 포함)"]
     end
-    Table -. "deleted_at IS NULL 조건 만족 행만 인덱싱" .-> PartialIndex
+    R2 -.->|"deleted_at IS NULL 행만 인덱싱"| Idx
 ```
 
 `deleted_at IS NULL`인 **"살아 있는 행"에 대해서만 Unique 제약을 강제**하면, 이미 소프트 삭제된 행은 유니크 검사 대상에서 완전히 제외됩니다.
@@ -553,9 +553,20 @@ PostgreSQL의 `uk_users_email_active ... WHERE (deleted_at IS NULL)` 인덱스 �
 
 ## 정리 및 실무 권장 사항
 
-JPA 환경에서 소프트 삭제와 복합 Unique 제약을 조화롭게 공존시키기 위해 실무에서 기억해야 할 4가지 원칙입니다:
+소프트 삭제가 모든 테이블의 정답은 아닙니다. 세션 토큰이나 일회성 웹훅 로그처럼 생성·삭제 빈도가 높은 대용량 테이블에 소프트 삭제를 적용하면 삭제된 행이 누적되어 인덱스가 비대해지고 조회 성능이 저하되므로, 이런 도메인은 하드 삭제나 별도 아카이브 테이블 이관을 선택하는 편이 낫습니다.
 
-1. **부분 유니크 인덱스(Partial Unique Index) 적극 활용**: `UNIQUE (col, deleted_at)` 대신 `CREATE UNIQUE INDEX ... ON table (col) WHERE deleted_at IS NULL`을 사용하여 활성 행의 유니크 무결성과 삭제 후 재등록 유연성을 동시에 확보하세요.
-2. **`@SQLRestriction("deleted_at IS NULL")`을 통한 기본 격리**: 공통 `BaseEntity`에 전역 제약 조건을 부여하여, 일반 서비스 코드에서 삭제 데이터가 노출되는 실수를 원천 방지하세요.
-3. **휴지통 도메인은 Spring JDBC 네이티브 SQL로 분리**: `@SQLRestriction`으로 막힌 소프트 삭제 행은 억지로 JPA로 풀려 하지 말고, 네이티브 SQL을 사용하는 별도의 관리자 서비스(`AdminTrashService`)로 분리하는 것이 가장 직관적이고 깔끔합니다.
-4. **네이티브 UPDATE 시 감사 정보와 `@Version` 수동 갱신**: 네이티브 쿼리로 복구할 때는 영속성 컨텍스트의 Auditing 리스너가 동작하지 않으므로, 쿼리문 안에 `updated_at`, `updated_user`, `version = version + 1`을 명시하여 데이터 정합성을 유지하세요.
+> 주의: 네이티브 SQL(`NamedParameterJdbcTemplate`)로 `deleted_at = NULL` 복구를 실행할 때는 JPA 영속성 컨텍스트와 2차 캐시를 거치지 않습니다. 같은 트랜잭션 안에서 복구 대상 엔티티를 JPA로 이미 조회했거나, 복구 시 `updated_at`, `updated_user`, `version = version + 1` 갱신을 누락하면 낙관적 락 충돌 감지나 감사 이력이 어긋납니다. 또한 MySQL 8+는 PostgreSQL과 달리 인덱스 `WHERE` 절을 지원하지 않으므로, 생성 컬럼(Generated Column)과 일반 유니크 인덱스를 조합해 우회해야 합니다.
+{: .prompt-warning }
+
+### 실무 적용 체크리스트
+
+- [ ] `UNIQUE (col, deleted_at)` 대신 PostgreSQL `CREATE UNIQUE INDEX ... ON table (col) WHERE deleted_at IS NULL` 부분 유니크 인덱스를 적용했는가?
+- [ ] 공통 `BaseEntity`에 `@SQLRestriction("deleted_at IS NULL")`을 선언해 일반 조회에서 삭제 데이터가 새지 않도록 격리했는가?
+- [ ] 관리자 휴지통 조회·복구 로직을 JPA 우회용 `NamedParameterJdbcTemplate` 서비스로 분리했는가?
+- [ ] 네이티브 복구 쿼리에서 `updated_at`, `updated_user`, `version = version + 1`을 명시적으로 갱신하고 상위 참조 무결성과 이메일 중복을 사전 검증하는가?
+
+## 참고 자료
+
+{% linkpreview "https://www.postgresql.org/docs/current/indexes-partial.html" %}
+
+{% linkpreview "https://docs.jboss.org/hibernate/orm/current/userguide/html_single/Hibernate_User_Guide.html#pc-filter-sql-restriction" %}

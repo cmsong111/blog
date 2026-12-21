@@ -223,3 +223,6 @@ There are clear cases where you shouldn't reach for `Sequence`. Stateful operati
 - [ ] Check that `sorted()`, `groupBy()`, or repeated iteration aren't quietly defeating lazy evaluation.
 - [ ] Mark stored or forwarded lambda parameters as `noinline` when writing `inline` higher-order utilities.
 - [ ] Treat sub-nanosecond timings or 0 B/op allocations in JMH with suspicion until you verify the JIT didn't inline or fold away the work.
+
+{% linkpreview "https://kotlinlang.org/docs/sequences.html" %}
+{% linkpreview "https://kotlinlang.org/docs/inline-functions.html" %}

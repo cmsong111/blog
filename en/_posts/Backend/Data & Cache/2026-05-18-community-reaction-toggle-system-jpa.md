@@ -183,13 +183,13 @@ data class ReactionCount(val type: ReactionType, val count: Long)
 data class ArticleReactionTotal(val articleId: Long, val total: Long)
 ```
 
-Notice there is no separate index on `article_id`. Because `article_id` is the leading column of the composite unique index `uk_article_reaction_user(article_id, user_id)`, PostgreSQL reuses that B-Tree index for both `WHERE article_id = ?` and `WHERE article_id IN (...)` lookups (see [composite B-Tree index column ordering](/en/posts/btree-index-composite-column-order/)). Skipping a redundant index keeps write amplification low.
+Notice there is no separate index on `article_id`. Because `article_id` is the leading column of the composite unique index `uk_article_reaction_user(article_id, user_id)`, PostgreSQL reuses that B-Tree index for both `WHERE article_id = ?` (Index Scan) and `WHERE article_id IN (...)` (Bitmap Index Scan) lookups (see [composite B-Tree index column ordering](/en/posts/btree-index-composite-column-order/)). Skipping a redundant index keeps write amplification low on inserts and deletes. Meanwhile, `totalsByArticleIds` collects counts for an entire page of 20 articles in a single SQL query and converts them into a `Map<Long, Long>`, completely eliminating N+1 queries on the feed endpoint.
 
 ---
 
-## Service layer and zero-filled DTOs
+## Service layer, zero-filled DTOs, and REST endpoints
 
-When a user switches reactions, the service updates the existing row in place rather than deleting and re-inserting it. Canceling a reaction that doesn't exist deletes zero rows and still succeeds, keeping both `PUT` and `DELETE` idempotent.
+When a user switches reactions, the service updates the existing row in place through JPA dirty checking rather than deleting and re-inserting it, avoiding unnecessary index churn. Canceling a reaction that doesn't exist deletes zero rows and still succeeds, keeping both `PUT` and `DELETE` strictly idempotent. If two concurrent first-time requests from the same user slip past `findByArticleIdAndUserId` in the same millisecond, PostgreSQL's `uk_article_reaction_user` constraint rejects the second `INSERT` with a `DataIntegrityViolationException`, which a global exception handler can map cleanly to HTTP `409 Conflict` or retry safely.
 
 ```mermaid
 sequenceDiagram
@@ -312,7 +312,7 @@ data class ReactionSummaryResponse(
 }
 ```
 
-Both `PUT` and `DELETE` endpoints return the updated `ReactionSummaryResponse` directly, so the client updates counts and active state in a single round-trip with no follow-up `GET`.
+Both `PUT` and `DELETE` endpoints return the updated `ReactionSummaryResponse` directly, so the client updates counts and active state in a single round-trip with no follow-up `GET`. Using `PUT` reflects idempotent replacement of the user's single reaction resource on that article, while `DELETE` removes it. The authenticated user's `UUID` comes directly from the Spring Security OAuth2 resource server's JWT `subject` claim rather than trusting a user ID in the request body.
 
 ```kotlin
 // src/main/kotlin/com/example/server/reaction/presentation/ReactionController.kt
@@ -371,7 +371,9 @@ HashAggregate (cost=18.45..18.50 rows=20 width=16) (actual time=0.072..0.075 row
 Execution Time: 0.091 ms
 ```
 
-To lock down the contract end-to-end, I wrote MockMvc integration tests covering four scenarios: full add/switch/cancel/re-add lifecycle, detail and feed aggregation, user withdrawal preservation, and HTTP error responses (`401`, `400`, `404`).
+In the detail query, PostgreSQL reads just 3 shared buffer pages through `uk_article_reaction_user` to aggregate 118 reactions in `0.058 ms`. In the feed query, batching 20 article IDs with `IN (...) GROUP BY` finishes in `0.091 ms`, avoiding 15–30 ms of cumulative network round-trip latency that 20 separate `COUNT(*)` queries would incur.
+
+To lock down the contract end-to-end, I wrote MockMvc integration tests covering four scenarios: the full add/switch/cancel/re-add lifecycle (confirming hard delete prevents unique violations), detail and feed aggregation for both anonymous and logged-in viewers, reaction count preservation after a user withdraws their account, and HTTP error responses (`401 Unauthorized` for anonymous writes, `400 Bad Request` for invalid or missing enum values, and `404 Not Found` for soft-deleted articles).
 
 ```kotlin
 // src/test/kotlin/com/example/server/reaction/ReactionApiTest.kt
@@ -433,7 +435,7 @@ class ReactionApiTest : IntegrationTestSupport() {
 
 ---
 
-## Trade-offs and when not to use live `GROUP BY`
+## Trade-offs and production checklist
 
 | Design choice | Approach | Benefit and trade-off |
 | :--- | :--- | :--- |
@@ -447,9 +449,15 @@ class ReactionApiTest : IntegrationTestSupport() {
 > Live `GROUP BY` over an indexed table stays sub-millisecond for articles with hundreds or low thousands of reactions. If a viral post accumulates 100,000+ reactions under heavy read traffic, scanning that many index entries on every page view will heat up CPU. At that scale, move to a denormalized counter cache (or Redis hash) updated asynchronously, while keeping `article_reactions` as the source of truth.
 {: .prompt-warning }
 
-## Checklist
+### Production checklist
 
 - [ ] Put `article_id` first in `(article_id, user_id)` so `WHERE article_id = ?` and `IN (...)` reuse the unique index.
 - [ ] Use hard delete for toggleable reactions unless compliance strictly requires cancel history.
 - [ ] Guard `change(type)` against same-value updates so Hibernate doesn't emit no-op `UPDATE` statements.
 - [ ] Return zero-filled counts and `myReaction` directly from `PUT`/`DELETE` to avoid extra client fetches.
+
+## References
+
+{% linkpreview "https://docs.spring.io/spring-data/jpa/reference/jpa/query-methods.html" %}
+
+{% linkpreview "https://www.postgresql.org/docs/current/indexes-multicolumn.html" %}

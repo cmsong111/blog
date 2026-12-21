@@ -26,7 +26,9 @@ I found Naver's Fixture Monkey while looking for a way to generate Java and Kotl
 | Explicit builders | Boundary cases and cases where each value matters | Repeated setup grows with the number of fields |
 | Fixture Monkey | Populating fields that don't drive the assertion | Generated variation needs a replay path when a test fails |
 
-For a duplicate-email test, I would still choose the duplicate explicitly. The generator can fill in the phone and name. Keeping the value under test visible makes the failure easier to understand.
+### When not to use random fixtures
+
+Random generation isn't the right choice for every field in a test. For a duplicate-email test, I still hardcode the duplicate address explicitly and let Fixture Monkey fill in the phone number and name. Keeping the value under test visible makes any assertion failure immediately readable, and boundary cases (empty strings, exact max lengths, invalid inputs) belong in explicit test inputs rather than randomized fixtures.
 
 ## Put reusable builders in Gradle's test fixtures
 
@@ -50,7 +52,7 @@ The Kotlin starter supplies Kotlin-aware construction and the Jqwik integration 
 
 ## Build one generator for the registration request
 
-I assemble the generator once in `UsersFixture`. `KotlinPlugin()` handles Kotlin types, `SimpleValueJqwikPlugin()` provides Jqwik-backed values, and `JakartaValidationPlugin()` applies supported Jakarta constraints. `giveMe(size)` returns a list for a batch test, while `giveMeOne()` is enough when a test needs a single request.
+I assemble the generator once in `UsersFixture`. Under the hood, `FixtureMonkey.builder()` composes object introspectors and constraint resolvers from its plugin chain: `KotlinPlugin()` handles Kotlin primary constructors, default parameters, and nullability; `SimpleValueJqwikPlugin()` supplies Jqwik-backed primitive and string generators; and `JakartaValidationPlugin()` reads supported Jakarta Bean Validation annotations (`@NotBlank`, `@Size`, `@Pattern`) and feeds those constraints into value generation. Calling `giveMe(size)` returns a list for a batch test, while `giveMeOne()` is enough when a test needs a single request.
 
 `src/testFixtures/kotlin/UsersFixture.kt`
 
@@ -166,17 +168,26 @@ The generated output varies by run. This sample shows a mix of email lengths, ph
 } ]
 ```
 
+Notice the generated `password` values above: they are long and packed with mixed punctuation, backslashes, and quotes. Hand-written fixtures like `"Password1234~!"` rarely exercise that kind of input, so generated data surfaces escaping bugs, unexpected character handling, and length limits early.
+
 ## Keep random fixtures useful in tests
 
-Generated values make unexpected combinations easier to find, especially once tests have grown beyond the examples in `data.sql`. A fixture generator does not know that an email must be unique in the database or that a start date must precede an end date. Put those relationships in the fixture builder or spell them out in the test.
+Generated values make unexpected combinations easier to find, especially once tests have grown beyond the static rows in `data.sql`. Still, a fixture generator only inspects single-field annotations—it does not know that an email must be unique in the database, that a start date must precede an end date, or that a database column is capped at `VARCHAR(255)` while your `@Pattern` regex (`.{5,}`) has no upper bound. Notice how the generated passwords above stretch past 250 characters; pair open-ended regex patterns with `@Size(max = ...)` or enforce a length cap in your fixture builder so integration tests don't trip over column-length errors.
 
-- Validate a small generated batch with the same Jakarta validator as the application before relying on it in integration tests.
-- Set exact values for boundaries, duplicate identifiers, and failure cases that carry meaning in the assertion.
-- Capture the failing input or the property test seed so a randomized failure can be replayed.
-- Keep stable database reference data in a deterministic setup when multiple tests need that specific data.
+> Randomized fixtures can introduce flaky tests if you don't log the generated input or random seed when an assertion fails. Complex regular expressions with multiple lookaheads (`(?=...)`) can also slow down generation or fail to find a match within default retry limits. Validate a small generated batch against your real Jakarta `Validator` and check generation latency before rolling a new fixture out across integration tests.
+{: .prompt-warning }
 
 The follow-up on [advanced Kotlin fixtures](/en/posts/fixture-monkey-kotlin-advanced/) covers rules that depend on more than one field.
 
-## References
+## Summary and references
 
-{% linkpreview "https://naver.github.io/fixture-monkey/v1-1-0/" %}
+Combining Fixture Monkey with Gradle's `java-test-fixtures` breaks the hidden coupling of shared `data.sql` files and keeps validation-aware test data close to your domain types. Run through these four checks before adopting random fixtures in a test suite:
+
+- [ ] Validate a small generated batch with the same Jakarta `Validator` as the application before relying on it in integration tests.
+- [ ] Set exact values for boundaries, duplicate identifiers, and failure cases that carry meaning in the assertion.
+- [ ] Capture the failing input or random seed in test logs so a randomized failure can be replayed locally.
+- [ ] Keep stable database reference data in a deterministic setup when multiple tests depend on exact rows.
+
+{% linkpreview "https://naver.github.io/fixture-monkey/" %}
+
+{% linkpreview "https://docs.gradle.org/current/userguide/java_testing.html" %}

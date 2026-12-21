@@ -70,14 +70,12 @@ In `demo-backend-server`, I built a two-stage safety net for admin edit forms so
 
 ```mermaid
 flowchart TD
-    FormReq["Admin save request (includes form.version)"] --> S1{"Stage 1: Service pre-check<br/>(entity.version == form.version?)"}
-    S1 -->|"Mismatch (stale form)"| FastFail["Throw BusinessException(STALE_UPDATE)<br/>Skip unnecessary UPDATE"]
-    S1 -->|"Match"| DBCommit{"Stage 2: DB commit<br/>(JPA @Version check)<br/>UPDATE ... WHERE version = ?"}
-    DBCommit -->|"UPDATE 1"| Success["Save succeeds and redirect to list"]
-    DBCommit -->|"UPDATE 0 (race)"| StaleEx["Throw OptimisticLockingFailureException"]
-    FastFail --> CatchHandler["AdminEditController shared save handler"]
-    StaleEx --> CatchHandler
-    CatchHandler --> FormRender["Re-render edit form<br/>Keep draft title/body<br/>Show conflict banner with latest editor"]
+    Req["Admin save request\n(includes form.version)"] --> S1{"Stage 1: Pre-check\nentity.version == form.version?"}
+    S1 -->|"Mismatch (stale form)"| Catch["Catch conflict\n(STALE_UPDATE / OptimisticLock)"]
+    S1 -->|"Match"| S2{"Stage 2: DB UPDATE\nWHERE version = ?"}
+    S2 -->|"UPDATE 1"| Ok["Save succeeds and redirect"]
+    S2 -->|"UPDATE 0 (race)"| Catch
+    Catch --> Retry["Re-render form with draft intact\nShow conflict banner"]
 ```
 
 1. **Stage 1 — Service-level pre-check (fail-fast)**: Compare `form.version` (captured when the form loaded) against the current `version` loaded from PostgreSQL. If another admin already saved a newer version, throw `BusinessException(AdminErrorCode.STALE_UPDATE)` immediately without issuing an `UPDATE`.
@@ -486,11 +484,15 @@ Choosing a locking strategy is as much about operator UX as it is about database
 
 When not to use optimistic locking: if hundreds of workers contend on the same row every second (such as a hot inventory counter or balance ledger), optimistic locking produces constant rollbacks and retry storms. Use a pessimistic lock, an atomic SQL update (`SET stock = stock - 1 WHERE stock >= 1`), or a distributed lock instead.
 
-**Production checklist:**
-- Declare `@Version` as a mutable `var` on your base entity and default existing rows to `0`.
-- Pass `version` through a hidden form input (or an `If-Match` / `ETag` header for REST APIs) and validate it in the service layer before mutating fields.
-- Apply `LockModeType.OPTIMISTIC_FORCE_INCREMENT` whenever an edit only modifies child collections or join tables.
-- Catch both your domain `STALE_UPDATE` exception and Spring's `OptimisticLockingFailureException` in the controller, preserving the user's unsaved form fields on conflict.
+> Watch out for `@Modifying` bulk JPQL updates and child-only edits: bulk updates bypass the persistence context and do not check or increment `@Version` automatically, and editing only child collections leaves the parent row untouched. Always include `SET version = version + 1` in bulk statements and apply `LockModeType.OPTIMISTIC_FORCE_INCREMENT` when only child rows change.
+{: .prompt-warning }
+
+### Production checklist
+
+- [ ] Declare `@Version` as a mutable `var` on your base entity and default existing rows to `0`.
+- [ ] Pass `version` through a hidden form input (or an `If-Match` / `ETag` header for REST APIs) and validate it in the service layer before mutating fields.
+- [ ] Apply `LockModeType.OPTIMISTIC_FORCE_INCREMENT` whenever an edit only modifies child collections or join tables.
+- [ ] Catch both your domain `STALE_UPDATE` exception and Spring's `OptimisticLockingFailureException` in the controller, preserving the user's unsaved form fields on conflict.
 
 ---
 

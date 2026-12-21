@@ -25,7 +25,9 @@ mermaid: true
 | 강점 | 요구사항 문서화, 읽기 쉬움 | 경계값·조합 누락 발견 |
 | 실패 시 | 입력 그대로 보고 | 최소 반례로 줄여서 보고 |
 
-속성 기반 테스트를 쓰지 말아야 할 때도 분명합니다. 외부 API 호출이나 DB 저장이 섞인 테스트를 1,000번 반복하면 느리고 불안정해집니다. 불변식을 말로 정의하기 어려운 화면 문구나 단순 위임 메서드도 대상이 아닙니다. 저는 순수 함수로 분리할 수 있는 계산·판정 로직에만 적용했습니다.
+### 언제 속성 기반 테스트를 쓰지 말아야 하는가
+
+속성 기반 테스트를 쓰지 말아야 할 때도 분명합니다. 외부 HTTP API 호출, DB 저장, 파일 I/O가 섞인 테스트를 1,000번 반복하면 테스트 스위트가 느리고 불안정해집니다. 현재 시각(`Instant.now()`)이나 랜덤 UUID처럼 비결정적인 요소가 로직 내부에 숨어 있어도 같은 시드로 실패를 재현하기 어렵습니다. 또한 불변식을 문장으로 정의하기 어려운 화면 문구나 단순 위임(CRUD pass-through) 메서드, 혹은 속성 검증 코드가 프로덕션 구현을 그대로 복사해야만 하는 로직도 대상이 아닙니다. 저는 외부 I/O가 없는 순수 함수로 분리할 수 있는 계산·판정·파싱 로직에만 `@Property`를 적용했습니다.
 
 ## 프로젝트 설정
 
@@ -200,7 +202,7 @@ class TimeSlotPropertyTest {
 
 ## 동작 원리와 실패 재현
 
-`@Property` 메서드 하나는 기본 1,000회 실행됩니다. 각 시도에서 Jqwik은 파라미터마다 `Arbitrary`를 찾아 값을 만들고, `0`, `1`, 범위의 최솟값·최댓값 같은 경계값(edge case)을 일반 난수 사이에 섞어 넣습니다.
+`@Property` 메서드 하나는 기본 1,000회(`tries = 1000`) 실행됩니다. 각 시도에서 Jqwik은 파라미터마다 `Arbitrary`를 찾아 값을 만들고, `EdgeCasesMode.MIXIN`(기본값) 정책에 따라 `0`, `1`, 범위의 최솟값·최댓값 같은 경계값(edge case)을 일반 난수 사이에 자동으로 섞어 넣습니다. 경계값만 먼저 집중적으로 확인하고 싶다면 `EdgeCasesMode.FIRST`, 순수 난수 분포만 보고 싶다면 `EdgeCasesMode.NONE`으로 조절할 수 있습니다.
 
 ```mermaid
 flowchart TD
@@ -213,7 +215,7 @@ flowchart TD
 
 Shrinking은 생성된 값이 어떤 단계를 거쳐 만들어졌는지 기억해 두었다가, 그 단계를 거꾸로 줄여 가며 여전히 실패하는 가장 작은 입력을 찾는 과정입니다. `combine`으로 만든 `TimeSlot`도 시작 시각과 길이를 각각 줄이기 때문에 조합 객체 단위로 최소 반례가 나옵니다. 기본 모드인 `ShrinkingMode.BOUNDED`는 10초가 지나면 그때까지 찾은 최선의 값을 보고합니다.
 
-실패하면 리포트에 `seed`가 함께 출력됩니다. 기본 설정(`AfterFailureMode.SAMPLE_FIRST`)에서는 다음 실행 때 직전에 실패한 샘플부터 다시 시도하므로, 코드를 고친 뒤 같은 반례로 바로 확인할 수 있습니다. 다른 개발자 PC에서 재현하려면 `@Property(seed = "...")`에 리포트의 값을 넣으면 됩니다.
+실패하면 리포트에 `seed`가 함께 출력됩니다. 기본 설정(`AfterFailureMode.SAMPLE_FIRST`)에서는 다음 실행 때 직전에 실패한 샘플부터 다시 시도하므로, 코드를 고친 뒤 같은 반례로 바로 확인할 수 있습니다. 다른 개발자 PC나 CI에서 같은 실패를 재현하려면 `@Property(seed = "...")`에 리포트의 값을 넣으면 됩니다. 또한 새 생성기를 작성했을 때는 `Statistics.collect`로 실제 입력 분포를 한 번씩 확인해 두는 편이 좋습니다. 생성기가 의도와 달리 한쪽 분기(예: 나누어떨어지는 값이나 빈 리스트)만 집중적으로 만들고 있다면 테스트가 통과해도 검증력이 떨어지기 때문입니다.
 
 > 생성기에서 `filter`로 조건을 과하게 거르면 Jqwik이 유효한 값을 충분히 만들지 못해 `TooManyFilterMissesException`으로 실패합니다. 또한 Kotlin에서 `net.jqwik.api.constraints.IntRange`를 그대로 import하면 표준 라이브러리의 `kotlin.ranges.IntRange`와 이름이 겹쳐 혼란스럽기 때문에, 저는 정수 범위를 `Int.any(1..30)` 같은 `@Provide` 생성기로 표현했습니다.
 {: .prompt-warning }
@@ -227,3 +229,7 @@ Shrinking은 생성된 값이 어떤 단계를 거쳐 만들어졌는지 기억�
 - [ ] `Statistics.collect`로 생성된 입력 분포가 의도대로인지 확인했는가?
 - [ ] JUnit Jupiter와 Jqwik이 사용하는 JUnit Platform 버전을 일치시켰는가?
 - [ ] 실패 리포트의 `seed`와 최소 반례를 회귀용 `@Example` 테스트로 남겼는가?
+
+{% linkpreview "https://jqwik.net/docs/current/user-guide.html" %}
+
+{% linkpreview "https://github.com/jqwik-team/jqwik" %}

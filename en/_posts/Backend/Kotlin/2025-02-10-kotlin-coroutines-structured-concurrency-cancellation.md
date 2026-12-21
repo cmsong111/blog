@@ -20,7 +20,7 @@ In my earlier post comparing [Kotlin Coroutines and Java Virtual Threads](/en/po
 
 ## Root cause
 
-Coroutine cancellation is cooperative. Calling `job.cancel()` only flips the `Job` into the `Cancelling` state. The coroutine doesn't actually stop until it hits a suspension point (`delay`, `await`, `yield`, and similar) that throws `CancellationException` and unwinds the call stack. Because `CancellationException` extends `IllegalStateException`, a broad `catch (e: Exception)` catches it immediately.
+Coroutine cancellation is cooperative. Calling `job.cancel()` only moves the `Job` from `Active` into the `Cancelling` state. The coroutine doesn't reach `Cancelled` until it hits a suspension point (`delay`, `await`, `yield`, and similar) that checks the job state, throws `CancellationException`, and unwinds the call stack. Because `CancellationException` extends `IllegalStateException`, a broad `catch (e: Exception)` catches it immediately and prevents the coroutine from completing its transition.
 
 What happens next is worse than a missed stop. Because the `Job` is already cancelled, the next loop iteration calls `delay()`, which throws `CancellationException` **immediately** without suspending. The loop spins through `delay` → exception allocation → `catch` as fast as the CPU allows, and `join()` hangs forever because the child never terminates.
 
@@ -74,7 +74,7 @@ Across three test runs, the five failure modes behaved as follows:
 | `GlobalScope.launch` worker | Kept firing 16 more ticks in the 1s after context shutdown |
 | Bean-owned scope + `@PreDestroy` cancel | 0 ticks after context shutdown |
 
-Notice that `isActive=false` and `isCancelled=true` didn't stop execution on their own. Flipping the job state and stopping user code are two separate things. Explicitly catching and rethrowing `CancellationException` also finished with zero swallowed exceptions; I left its 18.8–20.4ms timing out of the table because it ran first and included cold initialization overhead.
+Notice that `isActive=false` and `isCancelled=true` didn't stop execution on their own. Flipping the job state and stopping user code are two separate things. The `runCatching` trap is easy to miss for the same reason: in `kotlin-stdlib`, `runCatching` catches `Throwable` unconditionally and wraps it in `Result.failure`, so a cancelling coroutine's `JobCancellationException` gets routed straight into `getOrElse`. Explicitly catching and rethrowing `CancellationException` also finished with zero swallowed exceptions; I left its 18.8–20.4ms timing out of the table because it ran first and included cold initialization overhead.
 
 Next, I tested failure propagation and timeouts using one child that fails at 100ms alongside two 300ms sibling coroutines.
 
@@ -128,7 +128,7 @@ suspend inline fun <T> runSuspendCatching(block: () -> T): Result<T> =
     }
 ```
 
-For background workers in Spring Boot, bind a `CoroutineScope` to the bean and cancel it in `@PreDestroy`. Calling `ensureActive()` at the top of `catch (e: Exception)` guarantees the loop exits immediately on cancellation.
+For background workers in Spring Boot, bind a `CoroutineScope` backed by `SupervisorJob()` to the bean and cancel it in `@PreDestroy`. Using `SupervisorJob()` ensures that if one background task fails unexpectedly, it doesn't permanently cancel the bean's shared scope for future work. Calling `ensureActive()` at the top of `catch (e: Exception)` guarantees the loop exits immediately on cancellation, while `spring.lifecycle.timeout-per-shutdown-phase: 10s` gives the worker a bounded window to finish unwinding cleanly during deployment.
 
 ```kotlin
 // src/main/kotlin/com/example/club/worker/ScopedNoticeSync.kt
@@ -208,3 +208,6 @@ Cancellation is a **control signal** delivered as an exception. Swallowing it br
 - [ ] Are all-or-nothing parallel calls using `coroutineScope`, and independent tasks using `supervisorScope` with explicit per-child error handling?
 - [ ] Are `withTimeout` exceptions converted so they don't vanish in top-level `launch`, and are blocking I/O calls wrapped in `runInterruptible`?
 - [ ] Are background workers running on a bean-owned `CoroutineScope` cancelled in `@PreDestroy` instead of `GlobalScope`?
+
+{% linkpreview "https://kotlinlang.org/docs/cancellation-and-timeouts.html" %}
+{% linkpreview "https://kotlinlang.org/docs/exception-handling.html" %}

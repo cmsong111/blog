@@ -48,26 +48,11 @@ Everything worked fine during single-request local testing. The failure showed u
 When a user opens the dashboard, the page fires three or four asynchronous API calls at once—profile, notifications, recent activity, and so on. If the access token just expired, all of those requests fail with `401 Unauthorized` within the same millisecond and hit `/api/v1/auth/refresh` simultaneously with the exact same refresh token (`RT-1`).
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    actor TabA as Tab A (Request 1)
-    actor TabB as Tab B (Request 2)
-    participant Server as Spring Boot (Thread Pool)
-    participant Redis as Redis
-    TabA->>Server: POST /refresh (RT-1)
-    TabB->>Server: POST /refresh (RT-1)
-
-    Note over Server,Redis: Threads A and B race on Read-Modify-Write
-    Server->>Redis: Thread A: read RT-1 -> valid
-    Server->>Redis: Thread B: read RT-1 -> valid
-
-    Server->>Redis: Thread A: mark RT-1 rotated & issue RT-2
-    Server-->>TabA: 200 OK (AT-2 + RT-2)
-
-    Server->>Redis: Thread B: attempts rotation -> already used
-    Note over Server: Thread B flags RT-1 reuse as theft
-    Server->>Redis: Trigger theft detection: Revoke All
-    Server-->>TabB: 401 Unauthorized (REUSED_REFRESH_TOKEN)
+flowchart TD
+    TABS["Tab A & Tab B call /refresh (same RT-1)"] --> READ["Threads A & B both read RT-1 as valid"]
+    READ --> WIN["Thread A marks RT-1 rotated & issues RT-2"]
+    READ --> LOSE["Thread B retries already-rotated RT-1"]
+    LOSE --> REVOKE["False theft alert: Revoke All (401)"]
 ```
 
 A standard application-layer `findById()` → check → `save()` flow is a textbook Read-Modify-Write race. Threads interleave between the read and the write, so atomicity breaks down.
@@ -78,7 +63,15 @@ In practice, a normal user with two tabs open triggered the reuse detector. The 
 
 ## Step 1: Atomic token consumption with a Redis Lua script
 
-I considered using a distributed lock like Redisson here, but token refresh sits directly on the user's critical path. Acquiring and releasing a separate lock adds extra network round trips and lock-contention overhead. Because Redis executes Lua scripts atomically on its single command thread, I can validate and mark a token as rotated in **one round trip (1 RTT)** with no external lock.
+Before settling on an atomic Lua script, I compared three concurrency strategies for Refresh Token Rotation:
+
+| Strategy | How concurrent refreshes behave | Network cost | False-logout risk | Theft detection strictness | Best fit |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Redis Lua zero-grace (chosen)** | Single Lua script marks `rotatedAt` for one winner; duplicates trigger immediate revocation | 1 RTT (lock-free) | Requires client-side serialization | Strictest (zero replay window) | First-party web/mobile apps where you control client serialization |
+| **Short grace window (2–5s)** | Replaying a just-rotated token within a few seconds returns the newly issued pair | 1–2 RTT + temporary pair cache | Low (absorbs flaky network retries) | Delayed by the grace window | Third-party clients or high-packet-loss mobile networks |
+| **Distributed lock (e.g., Redisson)** | Acquires a per-token/user lock, then validates and rotates sequentially | 3+ RTT (acquire + op + release) | Same false-logout risk unless paired with a grace window | High (adds lock-contention latency) | Flows that must coordinate rotation with RDBMS transactions |
+
+Token refresh sits directly on the user's critical path, and we controlled both the frontend and backend. Because Redis executes Lua scripts atomically on its single command thread, I can validate and mark a token as rotated in **one round trip (1 RTT)** with no external lock.
 
 First, here is the Redis hash model for stored refresh tokens. I store only a one-way SHA-256 hash of the raw token so a Redis leak doesn't expose usable credentials, and I keep a `rotatedAt` field to record when the token was consumed.
 
@@ -270,6 +263,11 @@ _Figure 2. `401 Unauthorized` response with `AUTH-006` and server log confirming
 > Notice the second `tokenVersions.current(stored.userId)` check after `issue(...)` in `TokenService.rotate`. If another request triggered `revokeAll` while `issue` was mid-flight, that trailing check catches the version bump and deletes the newly minted refresh token instead of leaking a valid session after revocation.
 {: .prompt-info }
 
+> **Production pitfall: immediate `DEL` and Redis eviction policies**
+>
+> Deleting the old refresh token key immediately on rotation breaks replay detection: a late replay returns `0L` (not found) instead of `2L` (reused) and never triggers `revokeAll`. For the same reason, don't run refresh token hashes on a cache instance configured with `allkeys-lru`—if Redis evicts a rotated hash before its TTL expires, reuse detection silently stops working for that token. Keep auth state on a `noeviction` Redis instance.
+{: .prompt-warning }
+
 ---
 
 ## Step 3: Serializing refresh requests on the frontend
@@ -399,7 +397,11 @@ Strict zero-grace-period RTR works well when you control both the frontend and b
 
 Before shipping RTR to production, verify these four items:
 
-- **Atomic rotation**: Validate existence and set `rotatedAt` inside one Redis Lua script rather than separate read/write calls.
-- **No immediate delete**: Keep the rotated hash in Redis until its original TTL expires so late replay attempts are still caught.
-- **Global revocation on reuse**: Bump the user's `tokenVersion` and delete all refresh tokens on `2L` so both access and refresh tokens stop working immediately.
-- **Client deduplication**: Pair an in-tab promise mutex with `BroadcastChannel` (or the Web Locks API) so normal multi-tab browsing doesn't trigger theft detection.
+- [ ] **Atomic rotation**: Validate existence and set `rotatedAt` inside one Redis Lua script rather than separate read/write calls.
+- [ ] **No immediate delete**: Keep the rotated hash in Redis until its original TTL expires so late replay attempts are still caught.
+- [ ] **Global revocation on reuse**: Bump the user's `tokenVersion` and delete all refresh tokens on `2L` so both access and refresh tokens stop working immediately.
+- [ ] **Client deduplication**: Pair an in-tab promise mutex with `BroadcastChannel` (or the Web Locks API) so normal multi-tab browsing doesn't trigger theft detection.
+
+{% linkpreview "https://datatracker.ietf.org/doc/html/rfc9700" %}
+
+{% linkpreview "https://developer.mozilla.org/en-US/docs/Web/API/Broadcast_Channel_API" %}

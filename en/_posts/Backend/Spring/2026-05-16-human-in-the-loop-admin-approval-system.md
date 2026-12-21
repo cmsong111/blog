@@ -40,19 +40,13 @@ _Figure 1. Admin judgment discovery dashboard (`/admin/judgment-discoveries`) sh
 Every candidate moves through a six-state lifecycle from initial AI discovery to official database ingestion:
 
 ```mermaid
-stateDiagram-v2
-    direction LR
-    [*] --> NEW: AI discovery batch
-    NEW --> AWAITING_SOURCE: Waiting for official API match
-    AWAITING_SOURCE --> NEEDS_REVIEW: 14-day timeout or missing ID
-    AWAITING_SOURCE --> VERIFIED: Matched official precSerial
-
-    state "Human-in-the-Loop (Admin)" as HITL {
-        NEEDS_REVIEW --> NEW: Admin corrects metadata (correct)
-        NEEDS_REVIEW --> REJECTED: Admin rejects (reject)
-    }
-    VERIFIED --> IMPORTED: Admin approves import (approve)
-    IMPORTED --> [*]
+flowchart TD
+    NEW["NEW (Pending Check)"] -->|"Verifier batch"| AWAIT["AWAITING_SOURCE (Awaiting Source)"]
+    AWAIT -->|"Matched precSerial"| VERIFIED["VERIFIED (Ready to Import)"]
+    AWAIT -.->|"14-day timeout or missing ID"| REVIEW["NEEDS_REVIEW (Admin Queue)"]
+    REVIEW -->|"Admin corrects (correct)"| NEW
+    REVIEW -.->|"Admin rejects (reject)"| REJECTED["REJECTED (Excluded)"]
+    VERIFIED ==>|"Admin approves (approve)"| IMPORTED["IMPORTED (Persisted)"]
 ```
 
 ### Status definitions (`DiscoveryStatus`)
@@ -430,13 +424,33 @@ _Figure 3. Approved candidate linked to official serial `249811` and production 
 
 ---
 
-## Trade-offs and production checklist
+## Approval strategies, operational pitfalls, and checklist
 
-A human approval gate is not free. If your pipeline ingests tens of thousands of low-stakes records per day where an occasional formatting error is acceptable, putting an operator in front of every item creates an unmanageable backlog—in that case, rely on automated schema validation plus sampled audits instead. HITL pays off when **precision matters more than raw throughput** (legal, medical, financial, or canonical master data).
+LLM-driven discovery finds high-signal events faster than keyword crawlers, but writing unverified extractions straight into production tables turns hallucinations into user-facing bugs. Choose the review model that matches your domain's tolerance for bad records:
 
-**Production checklist:**
-- Keep AI scoped to discovery and summarization; source canonical records from an authoritative API or database.
-- Protect human edits with a sticky `corrected` flag so repeat batch runs never overwrite verified fields.
-- Run external API verification and payload fetches outside `@Transactional` to protect your DB connection pool.
-- Guard admin edits against concurrent batch updates with `@Version` optimistic locking.
-- Reuse your existing ingestion pipeline on approval, and archive raw payloads even if downstream parsing fails.
+| Strategy | Throughput | Corruption risk | Operator load | Best fit |
+| :--- | :--- | :--- | :--- | :--- |
+| **Full auto-import** | Very high | High (hallucinations hit production immediately) | Low (sampled post-hoc audits) | Low-stakes tagging, internal search hints |
+| **Admin approval queue (Single-stage HITL)** | Moderate | Low (official API match + single human check) | Moderate (operators focus on `NEEDS_REVIEW` and `VERIFIED`) | Legal, catalog, or canonical master records where precision matters |
+| **Dual review (Maker-Checker)** | Low | Very low | High (two independent sign-offs) | Financial settlements, medical orders, regulatory filings |
+
+### When not to use a human approval gate
+
+A human approval gate is not free. If your pipeline ingests tens of thousands of low-stakes records per day where an occasional formatting error is acceptable, putting an operator in front of every item creates an unmanageable backlog and stalls ingestion—in that case, rely on strict schema validation, automated rollback, and sampled audits instead. HITL pays off when **precision and source provenance cost far more than raw throughput**.
+
+> **Operational pitfall: `@Transactional` self-invocation and unbounded retry queues**  
+> Moving external HTTP calls outside `@Transactional` only works when the non-transactional orchestrator (`AdminDiscoveryService`) calls a **separate Spring bean** (`JudgmentDiscoveryService`). Calling a `@Transactional` method on `this` inside the same class bypasses the Spring AOP proxy and silently drops transaction boundaries. In addition, always cap how long a candidate stays in `AWAITING_SOURCE` (14 days in my setup) before transitioning to `NEEDS_REVIEW`; without a timeout ceiling, unpublished cases loop indefinitely and burn external API quota.
+{: .prompt-warning }
+
+### Production checklist
+
+- [ ] **Separate discovery from truth**: Scope the LLM to candidate discovery and summarization; source canonical records strictly from an authoritative API or database.
+- [ ] **Guard human edits with `corrected`**: Persist a sticky flag so repeat discovery batches never overwrite verified case numbers or court names.
+- [ ] **Isolate external API calls from transactions**: Run 1–3 second HTTP lookups outside `@Transactional` and delegate short writes to a dedicated transactional bean to protect HikariCP connections.
+- [ ] **Combine `@Version` locking with one ingestion path**: Block concurrent admin-vs-batch overwrites via optimistic locking, and delegate approvals to the same `collect()` pipeline that archives raw JSON even when downstream parsing fails.
+
+### References
+
+{% linkpreview "https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/annotations.html" %}
+
+{% linkpreview "https://docs.spring.io/spring-data/jpa/reference/jpa/locking.html" %}

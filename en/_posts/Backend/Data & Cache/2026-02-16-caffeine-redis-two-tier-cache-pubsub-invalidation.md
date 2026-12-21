@@ -193,6 +193,8 @@ class PubSubConfig {
 }
 ```
 
+Notice that `update()` wraps only the PostgreSQL statement in `TransactionTemplate` instead of putting `@Transactional` on the whole method. That makes the commit boundary explicit in code: Redis L2 writes and the `PUBLISH` call only run after PostgreSQL commits, so a rolled-back transaction never updates L2 or broadcasts a bogus invalidation. Watch three operational details before deploying this pattern. First, enable `recordStats()` on the Caffeine builder so L1 hit ratios and eviction counts appear in your Micrometer or Prometheus dashboards. Second, if your key space is dynamic rather than a fixed set of configuration keys, replace the unbounded `latestSeen` `ConcurrentHashMap` with a bounded Caffeine cache using a short TTL so memory can't grow indefinitely. Third, `L1VersionSweeper` checks all L1 keys in a single round trip via a Lua script on standalone Redis; on Redis Cluster, keys hash to different slots, so replace that cross-slot Lua script with pipelined `GET` calls or slot-grouped batches.
+
 ## Propagation latency and message loss
 
 To measure end-to-end invalidation latency, Instance A updated a single key 500 times at 20ms intervals while Instance B polled it continuously and logged the first timestamp it observed each new version. Both JVMs ran on the same host, so wall-clock microsecond timestamps were directly comparable.
@@ -234,3 +236,7 @@ Knowing **when not to add L1** saves you from nasty consistency bugs. Never put 
 - [ ] Are invalidation messages published only after both the DB commit and the L2 update succeed?
 - [ ] Do cached values carry a version so late-arriving stale reads cannot repopulate L1?
 - [ ] Are subscriber reconnect events logged or exported as metrics so silent disconnects show up in monitoring?
+
+{% linkpreview "https://github.com/ben-manes/caffeine/wiki" %}
+{% linkpreview "https://redis.io/docs/latest/develop/pubsub/" %}
+{% linkpreview "https://docs.spring.io/spring-data/redis/reference/redis/pubsub.html" %}

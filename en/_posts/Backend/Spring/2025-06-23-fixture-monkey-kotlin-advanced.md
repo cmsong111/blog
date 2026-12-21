@@ -30,7 +30,7 @@ Fixture Monkey isn't always the right choice. For small value objects with three
 
 ## Project setup
 
-Just like in [property-based testing for booking and billing logic with Jqwik](/en/posts/jqwik-property-based-testing/), I separated shared fixtures using Gradle's `java-test-fixtures` plugin and added Jqwik alongside `jqwik-kotlin`. `fixture-monkey-starter-kotlin` already brings in the Jakarta Validation plugin transitively.
+Just like in [property-based testing for booking and billing logic with Jqwik](/en/posts/jqwik-property-based-testing/), I separated shared fixtures using Gradle's `java-test-fixtures` plugin and added Jqwik alongside `jqwik-kotlin`. `fixture-monkey-starter-kotlin` already brings in the Jakarta Validation plugin transitively. I used `testFixturesApi` instead of `testFixturesImplementation` so tests consuming `ClubFixtures` can directly import Fixture Monkey's Kotlin DSL extensions (`giveMeKotlinBuilder`, `into`) without redeclaring the dependency. Enabling `javaParameters = true` and `-Xemit-jvm-type-annotations` in `compilerOptions` preserves primary constructor parameter names and JVM type-use annotations at runtime so `KotlinPlugin` and the validation constraint generator read them accurately.
 
 ```kotlin
 // build.gradle.kts
@@ -123,9 +123,11 @@ object ClubFixtures {
 }
 ```
 
+Setting `defaultNotNull(true)` on the shared `FixtureMonkey` instance keeps nullable Kotlin fields populated by default, avoiding noisy null checks in happy-path tests while still letting you opt into nulls explicitly with `setNullExp` when testing edge cases.
+
 ## Step 1. Pinning scenarios with the Kotlin builder
 
-`giveMeKotlinBuilder` provides `setExp`, `sizeExp`, and `setPostCondition`, all accepting Kotlin property references. Using `Host::name` instead of a raw string path like `"host.name"` means a renamed property fails at compile time rather than silently breaking a test at runtime.
+`giveMeKotlinBuilder` provides `setExp`, `sizeExp`, and `setPostCondition`, all accepting Kotlin property references. Using `Host::name` instead of a raw string path like `"host.name"` means a renamed property fails at compile time rather than silently breaking a test at runtime. For nested objects, the `into` infix function chains property references cleanly without losing type safety.
 
 ```kotlin
 // src/test/kotlin/com/example/club/reservation/ReservationFixtureTest.kt
@@ -164,7 +166,7 @@ class ReservationFixtureTest {
 }
 ```
 
-Watch out for `setPostCondition`: it acts as a retry filter that keeps resampling until the predicate passes. Between 30 and 240, only 8 values are multiples of 30, so filtering causes frequent retries. Whenever you know the valid set upfront, passing a value directly with `setExp` is much faster.
+Watch out for `setPostCondition`: it acts as a retry filter that keeps resampling until the predicate passes. Between 30 and 240, only 8 values are multiples of 30, so filtering causes frequent retries and can exhaust `generateMaxTries` on tighter predicates. Whenever you know the valid set upfront, passing a value directly with `setExp` is much faster and more predictable. Similarly, `thenApply` runs a two-pass sample—first building an initial instance so you can inspect `sampled.headCount`, then re-evaluating the builder with the updated collection size—so reserve it for genuinely dependent fields rather than static scenario values.
 
 ## Step 2. Combining Fixture Monkey with Jqwik properties
 
@@ -205,7 +207,7 @@ class ReservationPolicyPropertyTest {
 }
 ```
 
-This test failed on its very first run. Jqwik injected the upper boundary `10` from `Int.any(1..10)` into its samples and shrank the failure straight down to `headCount = 10`. Our policy had `headCount >= ROOM_CAPACITY` instead of `>`, rejecting reservations that filled the room to exact capacity. Pure random Fixture Monkey runs rarely hit `10` on a single test invocation, so that off-by-one bug had gone unnoticed.
+This test failed on its very first run. Jqwik injected the upper boundary `10` from `Int.any(1..10)` into its samples and shrank the failure straight down to `headCount = 10`. Our policy had `headCount >= ROOM_CAPACITY` instead of `>`, rejecting reservations that filled the room to exact capacity. Pure random Fixture Monkey runs rarely hit `10` on a single test invocation, so that off-by-one bug had gone unnoticed. With `combine`, Jqwik actively biases early tries toward edge values (`1`, `10`, and `8` slots) while Fixture Monkey still varies `roomName`, `contactEmail`, and `host` across all 200 tries to make sure unrelated fields don't accidentally mask or trigger policy checks.
 
 ## How it works under the hood
 
@@ -220,7 +222,7 @@ flowchart TD
     E --> F["Validate and retry on failure"]
 ```
 
-`KotlinPlugin` uses `PrimaryConstructorArbitraryIntrospector` first so data class primary constructor parameters are recognized as properties. `JakartaValidationPlugin` translates annotations like `@Size`, `@Min`, `@Pattern`, and `@Email` into generation constraints via `JakartaValidationConstraintGenerator`, then runs `JakartaArbitraryValidator` over the constructed instance. If validation or `setPostCondition` fails, Fixture Monkey retries up to `generateMaxTries`.
+`KotlinPlugin` uses `PrimaryConstructorArbitraryIntrospector` first so data class primary constructor parameters are recognized as properties. `JakartaValidationPlugin` translates annotations like `@Size`, `@Min`, `@Pattern`, and `@Email` into generation constraints via `JakartaValidationConstraintGenerator`, then runs `JakartaArbitraryValidator` over the constructed instance. Notice that `@field:Valid` on `host: Host` matters for fixtures just as much as it does for Spring MVC controllers: without it, Bean Validation does not cascade into nested objects, so `Host.studentId` would no longer be checked against `^\d{9}$` during validation. If validation or `setPostCondition` fails, Fixture Monkey retries up to `generateMaxTries` before failing the test.
 
 Now for why `.build()` broke shrinking: in Fixture Monkey 1.1.12, `DefaultArbitraryBuilder.build()` wraps generation inside `Arbitraries.ofSuppliers { ... }`. From Jqwik's perspective, an `ofSuppliers` arbitrary is an opaque supplier function—it has no visibility into the internal fields and therefore no way to shrink them. By contrast, when `headCount` and `slots` come from Jqwik's `combine`, Jqwik tracks how those integers were generated, so both boundary injection and shrinking work as expected.
 
@@ -236,3 +238,6 @@ Splitting responsibilities cleanly—Fixture Monkey for filling valid background
 - [ ] Replace low-hit-rate `setPostCondition` filters with direct `setExp` assignments.
 - [ ] Drive key rule-bearing fields through Jqwik `combine` so boundary injection and shrinking stay intact.
 - [ ] Check the resolved Jqwik version and pin a Fixture Monkey seed when debugging non-deterministic failures.
+
+{% linkpreview "https://naver.github.io/fixture-monkey/docs/introduction/overview/" %}
+{% linkpreview "https://jqwik.net/docs/current/user-guide.html" %}

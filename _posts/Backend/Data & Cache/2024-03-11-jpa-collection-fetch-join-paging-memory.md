@@ -15,7 +15,7 @@ chart: true
 
 ## 문제 상황
 
-스터디에서 만들던 게시판 토이 프로젝트의 목록 API는 게시글 10개와 각 글의 댓글 수를 보여 줍니다. N+1을 피하려고 리포지토리에 컬렉션 fetch join을 쓰고 페이징을 붙였습니다.
+스터디에서 만들던 게시판 토이 프로젝트의 목록 API는 게시글 10개와 각 글의 댓글 수를 보여 줍니다. 기본 지연 로딩 상태에서는 게시글 10건을 조회한 뒤 각 게시글의 `comments` 컬렉션에 접근할 때마다 추가 쿼리가 10번 더 실행되는 N+1 문제가 생깁니다. 이를 한 번의 조인으로 해결하려고 리포지토리에 컬렉션 `join fetch`를 쓰고, 목록 페이징을 위해 Spring Data JPA의 `Pageable`을 함께 붙였습니다. 이때 `join fetch`가 들어간 쿼리는 Hibernate가 자동으로 count 쿼리를 파생할 수 없으므로 `countQuery`도 별도로 지정했습니다.
 
 ```kotlin
 // src/main/kotlin/lab/PostRepository.kt
@@ -26,19 +26,21 @@ chart: true
 fun findPageWithComments(pageable: Pageable): Page<Post>
 ```
 
-결과는 정상으로 보였지만 로그에 경고가 찍혔습니다.
+로컬 개발 DB에 테스트 게시글이 몇십 건만 들어 있을 때는 API가 요청한 10건을 정확히 돌려주고 응답도 빨라서 문제가 드러나지 않았습니다. 그런데 애플리케이션 로그를 자세히 보니 실행할 때마다 Hibernate가 경고 한 줄을 남기고 있었습니다.
 
 ```text
 WARN --- [main] org.hibernate.orm.query : HHH90003004: firstResult/maxResults specified with collection fetch; applying in memory
 ```
 
-`org.hibernate.SQL`을 DEBUG로 켜 보니 실제 SQL에는 `LIMIT`도 `OFFSET`도 없었습니다.
+`org.hibernate.SQL`을 DEBUG로 켜서 실제로 PostgreSQL에 전달되는 SQL을 확인해 보니 `LIMIT`도 `OFFSET`도 완전히 빠져 있었습니다.
 
 ```sql
 select p1_0.id,c1_0.post_id,c1_0.id,c1_0.content,p1_0.title
 from post p1_0 join comment c1_0 on p1_0.id=c1_0.post_id
 order by p1_0.id
 ```
+
+화면에는 게시글 10건만 필요하지만, DB에서는 `post`와 `comment` 테이블을 조건 없이 전체 조인한 결과를 JDBC로 전부 끌어온 뒤 JVM 힙에서 잘라내고 있었던 셈입니다. 데이터가 쌓일수록 응답 지연과 메모리 사용량이 테이블 전체 크기에 비례해 커지는 구조였습니다.
 
 ## 원인 분석
 
@@ -208,3 +210,6 @@ select c1_0.post_id,c1_0.id,c1_0.content from comment c1_0 where c1_0.post_id = 
 - [ ] 테스트 프로필에 `hibernate.query.fail_on_pagination_over_collection_fetch=true`를 설정했는가?
 - [ ] `default_batch_fetch_size` 또는 ID 선조회 방식으로 목록 쿼리 수가 고정되는지 확인했는가?
 - [ ] `countQuery`를 별도로 지정해 count 쿼리에서 불필요한 조인을 제거했는가?
+
+{% linkpreview "https://docs.hibernate.org/orm/6.4/userguide/html_single/Hibernate_User_Guide.html" %}
+{% linkpreview "https://docs.spring.io/spring-data/jpa/reference/jpa/query-methods.html" %}

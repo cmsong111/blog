@@ -209,32 +209,30 @@ B-Tree 인덱스의 특성상, 복합 유니크 제약인 `uk_article_reaction_u
 
 ---
 
-## 서비스 계층: 멱등적인 토글(Toggle)과 프론트엔드 최적화 응답
+## 서비스 계층, Zero-Fill DTO, REST API 구성
 
 사용자가 반응 버튼을 누를 때의 서비스 흐름은 매우 매끄러워야 합니다.
 
 ```mermaid
 sequenceDiagram
     autonumber
-    actor User as 사용자 (클라이언트)
-    participant Ctrl as ReactionController
-    participant Svc as ReactionService
-    participant Repo as ReactionRepository
-    participant DB as PostgreSQL
-    User->>Ctrl: PUT /api/v1/articles/{id}/reaction (type: RELIEVED)
+    actor User as "사용자 (클라이언트)"
+    participant Ctrl as "ReactionController"
+    participant Svc as "ReactionService"
+    participant DB as "PostgreSQL"
+    User->>Ctrl: PUT /api/v1/articles/{id}/reaction (RELIEVED)
     Ctrl->>Svc: react(articleId, userId, RELIEVED)
-    Svc->>Repo: findByArticleIdAndUserId(articleId, userId)
-    alt 기존에 남긴 반응이 있는 경우 (ANGRY)
-        Repo-->>Svc: 기존 Reaction 반환
-        Svc->>Svc: reaction.change(RELIEVED) [In-place Dirty Checking]
-    else 반응이 없는 경우
-        Repo-->>Svc: null
-        Svc->>Repo: save(Reaction(articleId, userId, RELIEVED))
+    Svc->>DB: SELECT by (article_id, user_id)
+    alt 기존 반응 존재 (ANGRY)
+        DB-->>Svc: 기존 Reaction 반환
+        Svc->>Svc: reaction.change(RELIEVED) [In-place UPDATE]
+    else 반응 없음
+        DB-->>Svc: null
+        Svc->>DB: INSERT Reaction(articleId, userId, RELIEVED)
     end
-    Svc->>Repo: countByType(articleId)
-    Repo->>DB: GROUP BY r.type (인덱스 레인지 스캔)
-    DB-->>Repo: List<ReactionCount>
-    Svc-->>Ctrl: ReactionSummaryResponse (5개 감정 카운트 + myReaction)
+    Svc->>DB: SELECT type, COUNT(*) GROUP BY type
+    DB-->>Svc: List<ReactionCount>
+    Svc-->>Ctrl: ReactionSummaryResponse (5개 카운트 + myReaction)
     Ctrl-->>User: 200 OK
 ```
 
@@ -312,9 +310,7 @@ class ReactionService(
 - 기존 반응이 없으면 `Reaction` 인스턴스를 생성하여 즉시 `save()`합니다.
 - 취소(`cancel()`)의 경우에도, 설령 이미 삭제되었거나 반응을 남기지 않았더라도 에러를 발생시키지 않고 `0`건 삭제로 정상 처리하여 **완전한 멱등성(Idempotency)**을 유지합니다.
 
----
-
-## DTO 설계: 클라이언트 Null 방어와 5개 감정 카운트 Zero-Fill
+### 3. DTO 설계: 클라이언트 Null 방어와 5개 감정 카운트 Zero-Fill
 
 데이터베이스에서 `GROUP BY r.type`으로 집계하면, 사용자가 아직 한 번도 누르지 않은 감정(예: `SURPRISED`)은 쿼리 결과 리스트에서 완전히 누락됩니다.
 
@@ -374,9 +370,7 @@ data class ReactionSummaryResponse(
 ![반응 토글/변경 API 200 OK 응답](/assets/images/2026-05-18/reaction-toggle-api-200-ok-response.png)
 _그림 2. 반응 변경 API (`PUT /api/v1/articles/1024/reaction`) 200 OK 응답 화면. 단일 요청으로 5가지 감정 카운트(`counts`), 총합(`total`), 본인이 변경한 선택(`myReaction`)이 즉시 반환됩니다._
 
----
-
-## API 컨트롤러: RESTful 엔드포인트 구성
+### 4. API 컨트롤러: RESTful 엔드포인트 구성
 
 HTTP 메서드의 의미론을 살려, 반응을 생성하거나 다른 종류로 교체하는 행위는 **멱등한 리소스 대체**이므로 `PUT`을, 반응을 취소하는 행위는 리소스 회수이므로 `DELETE`를 적용했습니다.
 
@@ -429,7 +423,7 @@ class ReactionController(private val reactionService: ReactionService) {
 
 ---
 
-## 쿼리 실행 계획(EXPLAIN ANALYZE) 분석 및 성능 검증
+## 쿼리 실행 계획(EXPLAIN ANALYZE)과 통합 테스트 검증
 
 실제 운영 환경(PostgreSQL 17)에서 대량의 반응 데이터가 적재되었을 때, 앞서 설계한 쿼리들이 기대한 대로 인덱스를 활용하는지 실행 계획(`EXPLAIN ANALYZE`)을 통해 검증했습니다.
 
@@ -482,9 +476,7 @@ Execution Time: 0.091 ms
 
 목록 피드 조회 시 20번의 카운트 쿼리를 날렸다면 최소 15~30ms의 네트워크 왕복 지연이 누적되었겠지만, `IN (...) GROUP BY`를 통해 **단 0.091ms** 만에 20개 게시글의 총 반응 수를 한 번에 수확할 수 있었습니다.
 
----
-
-## 통합 테스트 검증: MockMvc로 검증하는 4대 핵심 시나리오
+### 통합 테스트 검증: MockMvc로 검증하는 4대 핵심 시나리오
 
 Spring Boot의 `@SpringBootTest` 및 `MockMvc` 환경에서 실무적으로 반드시 검증해야 하는 4가지 핵심 시나리오를 작성했습니다.
 
@@ -662,7 +654,7 @@ class ReactionApiTest : IntegrationTestSupport() {
 
 ---
 
-## 정리 및 실무 교훈
+## 트레이드오프와 실무 적용 체크리스트
 
 커뮤니티 멀티 반응 시스템을 구축하며 얻은 실무 설계 원칙을 정리하면 다음과 같습니다.
 
@@ -674,4 +666,19 @@ class ReactionApiTest : IntegrationTestSupport() {
 | **응답 데이터 규격** | 5개 Enum 전체 Zero-Fill (`ReactionSummaryResponse`) | 프론트엔드의 조건부 Null 체크 제거, 변경/취소 후 즉시 렌더링 지원 |
 | **목록 피드 성능 최적화** | `WHERE article_id IN :ids GROUP BY` (1회 일괄 쿼리) | N+1 데이터베이스 쿼리를 완전히 없애고 0.09ms 수준으로 집계 종결 |
 
-단순히 카운트 컬럼 하나를 늘리고 줄이는 방식에서 벗어나, 데이터베이스 유니크 제약과 멱등한 도메인 메서드, 그리고 프론트엔드가 다루기 편한 Zero-null DTO를 조합하면 안정적이고 확장성 높은 상호작용 시스템을 구축할 수 있습니다.
+> **언제 실시간 `GROUP BY` 집계를 쓰지 말아야 하는가**  
+> 인덱스를 탄 실시간 `GROUP BY`는 게시글당 반응이 수백~수천 건 수준일 때 서브 밀리초로 끝납니다. 하지만 바이럴 게시글 하나에 수십만 건 이상의 반응이 몰리고 초당 수천 건의 조회가 동시에 들어오면, 매 요청마다 인덱스 엔트리를 집계하는 비용이 DB CPU를 빠르게 소진합니다. 이 규모에 도달하면 `article_reactions`를 원본 저장소(Source of Truth)로 유지하되, 조회용 카운터 캐시 테이블이나 Redis Hash로 비동기 집계하는 구조로 전환해야 합니다.
+{: .prompt-warning }
+
+### 실무 적용 체크리스트
+
+- [ ] 복합 유니크 키 `(article_id, user_id)`에서 `article_id`를 선두 컬럼으로 배치해 `WHERE article_id = ?`와 `IN (...)` 조회가 인덱스를 재사용하는가?
+- [ ] 취소 이력 감사가 필수인 도메인이 아니라면, 반응 취소 시 소프트 삭제 대신 하드 삭제를 적용해 인덱스 팽창을 막았는가?
+- [ ] `change(type)` 메서드에 동일 값 조기 반환 가드를 두어 불필요한 더티 체킹 `UPDATE`를 차단했는가?
+- [ ] `PUT`/`DELETE` 응답으로 5개 감정 Zero-Fill 카운트와 `myReaction`을 즉시 반환해 프론트엔드의 추가 `GET` 호출을 없앴는가?
+
+## 참고 자료
+
+{% linkpreview "https://docs.spring.io/spring-data/jpa/reference/jpa/query-methods.html" %}
+
+{% linkpreview "https://www.postgresql.org/docs/current/indexes-multicolumn.html" %}

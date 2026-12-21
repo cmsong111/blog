@@ -14,9 +14,9 @@ mermaid: true
 
 ## 도입 배경
 
-학교 팀 프로젝트로 스터디룸 예약 서비스를 만들면서 처음에는 모든 테스트에 `@SpringBootTest`를 붙였습니다. 테스트가 60개를 넘기자 전체 실행 시간이 1분을 넘겼고, 로그에는 클래스마다 Hibernate 초기화가 반복되고 있었습니다.
+학교 팀 프로젝트로 스터디룸 예약 서비스를 만들면서 처음에는 모든 테스트에 `@SpringBootTest`를 붙였습니다. 테스트 클래스가 몇 개 없을 때는 큰 차이를 느끼지 못했지만, 테스트가 60개를 넘기자 로컬에서 `./gradlew test`를 한 번 실행하는 데 1분을 넘기기 시작했습니다. 콘솔 로그를 자세히 살펴보니 테스트 클래스가 바뀔 때마다 Spring 배너가 반복 출력되면서 Hibernate `SessionFactory` 초기화, 스키마 DDL 생성, HikariCP 커넥션 풀 기동까지 매번 처음부터 다시 돌고 있었습니다. 테스트가 느려지자 팀원들이 커밋 전에 전체 테스트를 돌리지 않고 CI 결과에만 의존하는 악순환으로 이어졌습니다.
 
-원인은 두 가지였습니다. 컨트롤러 하나를 검증하는데도 JPA 설정까지 모두 띄우고 있었고, 클래스마다 다른 `@MockBean` 조합을 써서 이미 만든 컨텍스트를 재사용하지 못했습니다. 앞의 문제는 테스트 슬라이스로, 뒤의 문제는 캐시 키를 맞추는 방식으로 해결했습니다.
+원인을 뜯어보니 두 가지 문제가 겹쳐 있었습니다. 첫째, 컨트롤러의 요청 매핑이나 JSON 직렬화만 확인하려는 테스트에서도 JPA와 데이터소스 자동 구성까지 전부 띄우고 있었습니다. 둘째, 테스트 클래스마다 서로 다른 `@MockBean` 조합이나 설정을 선언해 두어서, 이미 만들어 둔 `ApplicationContext`를 캐시에서 재사용하지 못하고 새 컨텍스트를 계속 생성하고 있었습니다. 앞의 문제는 Spring Boot의 테스트 슬라이스로 로딩 범위를 줄여 해결했고, 뒤의 문제는 Spring TestContext 프레임워크가 컨텍스트 캐시 키를 만드는 규칙에 맞춰 테스트 구조를 정리해 해결했습니다.
 
 ## 테스트 슬라이스 선택 기준
 
@@ -30,7 +30,11 @@ Spring Boot는 계층별로 필요한 자동 구성만 골라 올리는 슬라�
 | `@JsonTest` | `ObjectMapper`, `@JsonComponent`, Jackson 모듈 | DTO 필드명, 날짜 포맷, null 처리 | 웹 계층 없이 직렬화만 검증 |
 | 순수 단위 테스트 | 스프링 없음 | 도메인 계산 로직 | 가장 빠르며 가능하면 우선 선택 |
 
-슬라이스가 만능은 아닙니다. 서비스 로직을 검증하려고 `@WebMvcTest`에 `@MockBean`을 다섯 개씩 붙이고 있다면 스프링 없는 단위 테스트가 맞습니다. 또한 `@DataJpaTest`는 기본으로 H2 같은 내장 DB로 바꿔 끼우기 때문에 PostgreSQL 전용 문법이나 `jsonb` 타입을 쓰는 쿼리는 통과하더라도 운영에서 실패할 수 있습니다. 이런 쿼리는 슬라이스 테스트만으로 검증했다고 판단하지 않아야 합니다.
+### 언제 슬라이스 테스트 대신 통합 테스트를 써야 하는가
+
+슬라이스가 만능은 아닙니다. 서비스 로직을 검증하려고 `@WebMvcTest`에 `@MockBean`을 다섯 개씩 붙이고 있다면 스프링 없는 순수 단위 테스트로 옮기는 편이 낫습니다. 반대로 계층 간 경계가 핵심인 시나리오는 슬라이스 테스트만으로 잡히지 않으므로 `@SpringBootTest` 기반 통합 테스트를 선택해야 합니다.
+
+구체적으로는 다음 네 가지 경우에 슬라이스 대신 통합 테스트가 필요합니다. 첫째, 서비스에서 시작한 `@Transactional` 경계와 전파 속성(`REQUIRES_NEW` 등), 롤백 시점이 리포지토리와 맞물려 동작하는지 확인할 때입니다. 둘째, Spring Security 필터 체인과 실제 `AuthenticationManager`, 커스텀 `OncePerRequestFilter`가 컨트롤러까지 이어지는 전체 요청 파이프라인을 검증할 때입니다. 셋째, `@DataJpaTest`는 기본으로 H2 같은 내장 DB로 바꿔 끼우기 때문에 PostgreSQL 전용 문법이나 `jsonb` 연산자, 락 모드를 쓰는 네이티브 쿼리는 H2에서 통과하더라도 운영에서 실패할 수 있습니다. 넷째, 여러 모듈의 자동 구성 빈이 충돌하거나 프로퍼티 바인딩이 어긋나는 문제는 전체 컨텍스트를 띄워야만 조기에 발견할 수 있습니다. 이런 영역은 슬라이스 테스트 통과만으로 검증했다고 판단하지 않아야 합니다.
 
 ## 프로젝트 설정과 슬라이스 테스트 코드
 
@@ -246,3 +250,7 @@ abstract class WebSliceTestSupport {
 - [ ] `@DirtiesContext` 대신 롤백이나 명시적 정리로 대체할 수 있는지 검토했는가?
 - [ ] `org.springframework.test.context.cache` 디버그 로그로 `missCount`를 주기적으로 확인하는가?
 - [ ] 내장 DB에서만 통과하는 쿼리를 슬라이스 테스트 통과만으로 안심하고 있지 않은가?
+
+{% linkpreview "https://docs.spring.io/spring-boot/reference/testing/spring-boot-applications.html" %}
+
+{% linkpreview "https://docs.spring.io/spring-framework/reference/testing/testcontext-framework/ctx-management/caching.html" %}

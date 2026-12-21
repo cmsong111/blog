@@ -542,10 +542,20 @@ _Figure 3. PostgreSQL index definition (`uk_users_email_active ... WHERE (delete
 
 ## Caveats and checklist
 
-Soft delete is not always the right default. If a table accumulates millions of high-churn rows (such as session tokens or ephemeral webhook logs), keeping deleted rows in the hot table bloats indexes and slows scans—use hard deletes or an archive table instead. Also note that MySQL does not support `WHERE` predicates on indexes; on MySQL 8+, you need a generated column (e.g., `active_email VARCHAR(255) GENERATED ALWAYS AS (IF(deleted_at IS NULL, email, NULL))`) with a standard unique index.
+Soft delete is not always the right default. If a table accumulates millions of high-churn rows (such as session tokens, transient reactions, or ephemeral webhook logs), keeping deleted rows in the hot table bloats indexes, degrades sequential scans, and increases `VACUUM` overhead—use hard deletes or move expired rows to an archive table instead.
 
-**Production checklist:**
-- Replace `UNIQUE (col, deleted_at)` with `CREATE UNIQUE INDEX ... ON table (col) WHERE deleted_at IS NULL` in PostgreSQL.
-- Put `@SQLRestriction("deleted_at IS NULL")` on your shared `BaseEntity` so normal JPA queries never leak deleted rows.
-- Isolate trash-bin queries and restores in a `NamedParameterJdbcTemplate` service instead of working around `@SQLRestriction` inside JPA.
-- Update `updated_at`, `updated_user`, and `version = version + 1` explicitly in native restore queries, and validate parent/unique dependencies before clearing `deleted_at`.
+> Watch out for persistence context bypasses and database dialect differences: restoring a row with `NamedParameterJdbcTemplate` bypasses Hibernate's first-level cache, second-level cache, and JPA auditing listeners. If you forget to update `updated_at`, `updated_user`, and `version = version + 1` in the native `UPDATE`, optimistic locking and audit trails drift out of sync. Also note that MySQL 8+ does not support `WHERE` predicates on indexes; on MySQL, emulate partial uniqueness with a generated column (such as `active_email VARCHAR(255) GENERATED ALWAYS AS (IF(deleted_at IS NULL, email, NULL))`) paired with a standard unique index.
+{: .prompt-warning }
+
+### Production checklist
+
+- [ ] Replace `UNIQUE (col, deleted_at)` with `CREATE UNIQUE INDEX ... ON table (col) WHERE deleted_at IS NULL` in PostgreSQL.
+- [ ] Put `@SQLRestriction("deleted_at IS NULL")` on your shared `BaseEntity` so normal JPA queries never leak deleted rows.
+- [ ] Isolate trash-bin queries and restores in a `NamedParameterJdbcTemplate` service instead of working around `@SQLRestriction` inside JPA.
+- [ ] Update `updated_at`, `updated_user`, and `version = version + 1` explicitly in native restore queries, and validate parent/unique dependencies before clearing `deleted_at`.
+
+## References
+
+{% linkpreview "https://www.postgresql.org/docs/current/indexes-partial.html" %}
+
+{% linkpreview "https://docs.jboss.org/hibernate/orm/current/userguide/html_single/Hibernate_User_Guide.html#pc-filter-sql-restriction" %}

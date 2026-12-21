@@ -241,3 +241,6 @@ class StampedeCache(private val redis: StringRedisTemplate) {
 - [ ] 없는 키 조회에 Null 캐싱 TTL을 짧게 두고, 생성 시 무효화하는가?
 - [ ] 배치·워밍업으로 한꺼번에 적재하는 키에 TTL Jitter를 넣었는가?
 - [ ] 캐시 미스율과 DB 조회 수를 대시보드에서 만료 시점과 함께 볼 수 있는가?
+
+{% linkpreview "https://redis.io/docs/latest/develop/data-types/probabilistic/bloom-filter/" %}
+{% linkpreview "https://docs.spring.io/spring-framework/reference/integration/cache/annotations.html" %}

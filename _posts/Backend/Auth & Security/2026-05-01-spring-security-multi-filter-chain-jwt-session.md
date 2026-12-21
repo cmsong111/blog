@@ -20,18 +20,11 @@ image:
 하지만 스프링 시큐리티를 단일 `SecurityFilterChain`으로 구성하면 두 영역의 상반된 요구사항이 충돌합니다.
 
 ```mermaid
-flowchart LR
-    subgraph Client["클라이언트 요청"]
-        Mobile["모바일 앱 / SPA"]
-        AdminUser["사내 관리자 브라우저"]
-    end
-    subgraph SingleChain["단일 SecurityFilterChain 구성 시의 충돌"]
-        Conflict1["무상태 JWT (Stateless) vs 브라우저 세션 (Stateful)"]
-        Conflict2["인증 실패 시 JSON 401 vs 로그인 페이지 HTML 302 리다이렉트"]
-        Conflict3["CSRF 비활성화 (REST) vs CSRF 토큰 필수 (Web Form)"]
-    end
-    Mobile --> Conflict1
-    AdminUser --> Conflict1
+flowchart TD
+    REQ["API (/api/**) + Admin (/admin/**)"] --> SINGLE["단일 SecurityFilterChain"]
+    SINGLE --> S1["세션 충돌: STATELESS JWT vs 쿠키 세션"]
+    SINGLE --> S2["오류 충돌: JSON 401 vs 302 로그인 리다이렉트"]
+    SINGLE --> S3["CSRF 충돌: REST 비활성 vs 폼 토큰 필수"]
 ```
 
 대표적인 충돌 지점은 세 가지입니다:
@@ -50,24 +43,30 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    Req["HTTP 요청 인입"] --> Proxy["FilterChainProxy"]
-    
-    Proxy --> C0{"@Order(0)<br>/swagger-ui/**, /v3/api-docs/**"}
-    C0 -- "일치" --> ChainSwagger["Swagger 체인<br>(전체 허용, CSRF 해제)"]
-    
-    C0 -- "불일치" --> C1{"@Order(1)<br>/api/v1/auth/social/**"}
-    C1 -- "일치" --> ChainSocial["API 소셜 로그인 체인<br>(쿠키 기반 OAuth2 State)"]
-    
-    C1 -- "불일치" --> C2{"@Order(2)<br>/api/**"}
-    C2 -- "일치" --> ChainApi["API 체인 (JWT 무상태)<br>• Stateless + NullSecurityContextRepository<br>• Bearer JWT 검증<br>• JSON 401/403 응답"]
-    
-    C2 -- "불일치" --> C3{"@Order(3)<br>/admin/**"}
-    C3 -- "일치" --> ChainAdmin["Admin Web 체인 (세션 FormLogin)<br>• SessionCreationPolicy.IF_REQUIRED<br>• 세션 고정 보호 (changeSessionId)<br>• CSRF 활성화 + /admin/login 리다이렉트"]
-    
-    C3 -- "불일치" --> CFallback["@Order(LOWEST_PRECEDENCE)<br>Fallback 체인<br>정적 리소스, /error, Actuator 외 전체 차단(denyAll)"]
+    PROXY["FilterChainProxy (@Order 순 검사)"] --> C0["@Order(0) /swagger-ui/** (permitAll)"]
+    PROXY --> C1["@Order(1) /api/v1/auth/social/** (OAuth2)"]
+    PROXY --> C2["@Order(2) /api/** (JWT 무상태 + JSON 401)"]
+    PROXY --> C3["@Order(3) /admin/** (세션 FormLogin + CSRF)"]
+    PROXY --> CF["@Order(LOWEST) Fallback (denyAll)"]
 ```
 
 체인 순서는 **범위가 좁고 구체적인 경로 매처를 상위에 배치**해야 합니다. 넓은 범위를 갖는 체인을 상단에 배치하면 하위 전용 체인들이 호출되지 않고 가로채입니다.
+
+### 다중 SecurityFilterChain vs 단일 체인 분기 비교
+
+인증 정책이 다른 두 영역을 한 애플리케이션에서 다룰 때 선택할 수 있는 세 가지 구조를 비교하면 다음과 같습니다.
+
+| 기준 | 단일 체인 내부 분기 (`RequestMatcher` 조건) | 다중 `SecurityFilterChain` (`@Order` + `securityMatcher`) | 별도 Spring Boot 서비스 분리 |
+| :--- | :--- | :--- | :--- |
+| **세션·CSRF 격리** | 커스텀 필터·예외 분기가 얽혀 실수 여지 큼 | 체인별 필터 목록이 물리적으로 분리됨 | 프로세스·네트워크 레벨까지 완전 격리 |
+| **예외 응답 제어** | `DelegatingAuthenticationEntryPoint` 등 수동 분기 필요 | 체인별 `EntryPoint` / `AccessDeniedHandler` 독립 선언 | 서비스별 단일 정책으로 단순 유지 |
+| **배포·운영 비용** | 낮음 (단일 배포) | 낮음 (단일 배포, 설정 클래스만 분리) | 높음 (CI/CD, 도메인 모델·인증 공유 비용 발생) |
+| **적합한 상황** | 예외 경로가 1~2개뿐인 단순 서비스 | 모놀리스에서 JWT API + 세션 어드민 공존 | 어드민의 트래픽·배포 주기·VPN 망 분리가 필수일 때 |
+
+> **운영 함정: `securityMatcher` 누락과 예외 핸들러 이중 등록**
+>
+> 상위 `@Order` 체인에 `securityMatcher(...)`를 빼먹으면 기본값인 `/**`로 동작해 하위 체인 전체를 가로채 버립니다. 또한 API 체인에서 `oauth2ResourceServer`와 `exceptionHandling` 양쪽 모두에 `apiSecurityHandlers`를 등록해야 `BearerTokenAuthenticationFilter`의 토큰 검증 실패와 `ExceptionTranslationFilter`의 인가 실패가 모두 일관된 JSON 401/403으로 내려갑니다.
+{: .prompt-warning }
 
 ### 공통 보안 설정 및 Fallback 체인
 
@@ -457,9 +456,15 @@ class AdminWebSecurityTest : IntegrationTestSupport() {
 
 ## 정리 및 실무 권장 사항
 
-단일 스프링 부트에서 이질적인 인증 모델을 공존시킬 때 기억해야 할 핵심 체크리스트입니다:
+멀티 `SecurityFilterChain`은 단일 스프링 부트 모놀리스의 배포 단순성을 유지하면서도 인증 정책을 깔끔하게 격리해 줍니다. 다만 **언제 쓰지 말아야 하는가**도 분명히 그어 두어야 합니다. 관리자 화면의 배포 주기가 API와 달라지거나, 무거운 통계·리포트 쿼리가 API 서버의 커넥션 풀과 힙 메모리를 잠식하거나, 사내 VPN 망에서만 접근하도록 인프라 수준에서 격리해야 한다면 필터 체인을 늘리기보다 별도의 Spring Boot 서비스로 분리하는 편이 안전합니다.
 
-1. **`@Order` 우선순위의 엄격한 배치**: 구체적인 URL 패턴(`Swagger` ➔ `OAuth Callback` ➔ `/api/**` ➔ `/admin/**` ➔ `Fallback`) 순으로 배치해야 보안 필터 우회나 가로채기 사고를 예방할 수 있습니다.
-2. **REST API 체인의 완전 무상태 봉인**: `SessionCreationPolicy.STATELESS` 선언뿐만 아니라 `NullSecurityContextRepository()`를 함께 지정하여 기존 세션 컨텍스트 조회를 차단하세요.
-3. **체인별 맞춤 예외 핸들러 지정**: API 체인은 `ApiSecurityHandlers`로 정형화된 JSON과 `WWW-Authenticate` 헤더를 내려주고, 관리자 웹은 `LoginUrlAuthenticationEntryPoint`로 로그인 화면 이동을 분리하세요.
-4. **명시적 Fallback 체인 구축**: 보안 설정이 누락된 신규 엔드포인트가 무방비로 노출되지 않도록 최하단 체인(`Ordered.LOWEST_PRECEDENCE`)에서 화이트리스트 외 요청을 `denyAll()`로 차단하는 방어적 설계를 권장합니다.
+단일 애플리케이션에서 두 체인을 함께 운영할 때 배포 전 점검할 네 가지 체크리스트입니다:
+
+- [ ] **`@Order` 우선순위의 엄격한 배치**: 구체적인 URL 패턴(`Swagger` → `OAuth Callback` → `/api/**` → `/admin/**` → `Fallback`) 순으로 배치하고, 최하위 체인을 제외한 모든 체인에 `securityMatcher`를 명시했는가?
+- [ ] **REST API 체인의 완전 무상태 봉인**: `SessionCreationPolicy.STATELESS`와 `NullSecurityContextRepository()`, `requestCache.disable()`을 함께 지정해 브라우저의 관리자 세션 쿠키가 `/api/**`로 스며들지 않도록 차단했는가?
+- [ ] **체인별 맞춤 예외 핸들러 지정**: API 체인은 `oauth2ResourceServer`와 `exceptionHandling` 모두에 `ApiSecurityHandlers`를 연결해 JSON과 `WWW-Authenticate: Bearer`를 내려주고, 관리자 웹은 `LoginUrlAuthenticationEntryPoint`로 로그인 화면 이동을 분리했는가?
+- [ ] **명시적 Fallback 체인 구축**: 보안 설정이 누락된 신규 엔드포인트가 무방비로 노출되지 않도록 최하단 체인(`Ordered.LOWEST_PRECEDENCE`)에서 화이트리스트 외 요청을 `denyAll()`로 차단했는가?
+
+{% linkpreview "https://docs.spring.io/spring-security/reference/servlet/architecture.html" %}
+
+{% linkpreview "https://docs.spring.io/spring-security/reference/servlet/oauth2/resource-server/jwt.html" %}

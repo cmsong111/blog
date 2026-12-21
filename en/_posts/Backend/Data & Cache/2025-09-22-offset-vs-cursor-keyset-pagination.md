@@ -14,7 +14,9 @@ chart: true
 
 ## Background
 
-Our feed API originally returned Spring Data JPA's `Page<Article>` backed by `PageRequest`. The first page felt quick, yet every request ran a full count query, and users reported sluggish infinite scroll once they paged deep into older posts. To measure the problem locally, I populated an `article` table with 5 million rows. Every pair of rows shared the same `created_at` timestamp so I could test duplicate sort keys too.
+Our feed API originally returned Spring Data JPA's `Page<Article>` backed by `PageRequest`. The first page felt quick, yet every request ran a full count query, and users reported sluggish infinite scroll once they paged deep into older posts. Offset pagination also introduced a subtle consistency issue on an active feed: whenever new posts arrived while a user was reading page 1, every subsequent row shifted down, causing the last item of page 1 to reappear at the top of page 2.
+
+To measure both the latency curve and tie-breaking behavior locally, I populated an `article` table with 5 million rows in PostgreSQL. Because real traffic can insert multiple posts within the same timestamp, every pair of rows shared an identical `created_at` value. Paginating on `created_at` alone silently drops rows that share the boundary timestamp, so this setup let me verify a composite `(created_at, id)` cursor against a matching composite index.
 
 ```sql
 create table article (
@@ -40,7 +42,7 @@ Limit (actual time=103.681..103.684 rows=20 loops=1)
 Execution Time: 103.718 ms
 ```
 
-Keyset pagination takes the `(created_at, id)` pair from the last row of the previous page and asks for the next 20 rows strictly smaller than that cursor. PostgreSQL feeds the row-value comparison `(a, b) < (x, y)` straight into the composite index as an **Index Cond**. Regardless of how deep the page is, PostgreSQL seeks to the starting point in the B-Tree and reads only 20 rows:
+Keyset pagination takes the `(created_at, id)` pair from the last row of the previous page and asks for the next 20 rows strictly smaller than that cursor. PostgreSQL feeds the row-value comparison `(a, b) < (x, y)` straight into the composite index as an **Index Cond**. Regardless of how deep the page is, PostgreSQL seeks to the starting point in the B-Tree and reads only 20 rows. One constraint applies here: a single tuple inequality only works when every column in the `ORDER BY` clause shares the same direction (both `DESC` or both `ASC`). If you mix directions such as `created_at DESC, id ASC`, align both columns and the composite index to a single direction before using row-value comparison:
 
 ```text
 -- (created_at, id) < ('2025-01-23 18:33:20+00', 4000001) LIMIT 20
@@ -179,6 +181,8 @@ class ArticleFeedService(private val repo: ArticleRepository) {
 }
 ```
 
+Encoding the cursor as an opaque, URL-safe Base64 token keeps clients decoupled from the underlying sort columns so you can evolve the internal format without breaking API consumers. For the initial request (`cursor == null`), you can either pass an upper-bound sentinel like the example above or branch to a dedicated first-page query with no `WHERE` clause. Requesting `Limit.of(size + 1)` rows tells you whether a next page exists without running a `COUNT(*)` query. In production, validate and reject malformed cursor strings inside `ArticleCursor.decode` with HTTP 400 rather than letting `IllegalArgumentException` or `DateTimeParseException` surface as a 500 error.
+
 ## Selection guide
 
 | Scenario | Recommended choice | Why |
@@ -200,3 +204,6 @@ class ArticleFeedService(private val repo: ArticleRepository) {
 - [ ] Have you confirmed with `EXPLAIN ANALYZE` that the cursor predicate appears under `Index Cond`?
 - [ ] Have you verified that Spring Data's `Window` API or an `OR` predicate isn't falling back to `Filter` with `Rows Removed by Filter`?
 - [ ] Does a composite index exist matching the exact column order and sort direction of `ORDER BY`?
+
+{% linkpreview "https://www.postgresql.org/docs/current/functions-comparisons.html" %}
+{% linkpreview "https://use-the-index-luke.com/no-offset" %}

@@ -57,32 +57,12 @@ When a user triggers logout-all, changes their password, or deletes their accoun
 Here is the full validation path for an incoming API request:
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    actor Client as Client (App/Web)
-    participant Filter as JwtDecoder (Spring Security)
-    participant Redis as Redis (TokenVersionStore)
-    participant DB as UserRepository (RDB)
-    participant Controller as Business API
-    Client->>Filter: API request (Bearer AccessToken)
-    Note over Filter: Stage 1: Verify signature (HS256) and exp
-    alt Forged signature or expired
-        Filter-->>Client: 401 Unauthorized (AUTH-001 / AUTH-002)
-    else Valid signature
-        Filter->>Redis: GET token:version:{userId}
-        Redis-->>Filter: Current active version
-        alt token version != Redis currentVersion
-            Filter-->>Client: 401 Unauthorized (AUTH-008 REVOKED_TOKEN)
-        else Version matches
-            Filter->>DB: Check active account (existsById)
-            alt Account deleted
-                Filter-->>Client: 401 Unauthorized (AUTH-008 REVOKED_TOKEN)
-            else Active user
-                Filter->>Controller: Populate SecurityContext & handle request
-                Controller-->>Client: 200 OK
-            end
-        end
-    end
+flowchart TD
+    Req["API request (Bearer AccessToken)"] --> Sig{"Stage 1: Verify signature and exp"}
+    Sig -->|"Forged or expired"| ErrSig["401 Unauthorized (AUTH-001 / AUTH-002)"]
+    Sig -->|"Valid"| Ver{"Stage 2: Check Redis token:version and active account"}
+    Ver -->|"Mismatch or deleted"| ErrRev["401 Unauthorized (AUTH-008 REVOKED_TOKEN)"]
+    Ver -->|"Match and active"| Ok["Populate SecurityContext and return 200 OK"]
 ```
 
 ### Implementing `TokenVersionStore` in Redis
@@ -315,7 +295,13 @@ _Figure 3. Redis key inspection showing the UUID value, ~14-day TTL, and 88-byte
 
 ## Summary checklist
 
-- **Use token versions over timestamps**: Comparing a UUID claim against one Redis key avoids `O(N)` JTI blacklists and 1-second `iat` race conditions.
-- **Extend TTL atomically with `GETEX`**: Refresh the version key's TTL whenever issuing a new token so active revocation markers never expire early.
-- **Keep Redis behind signature verification**: Run cryptographic and `exp` checks first so invalid traffic never reaches Redis.
-- **Pair with account-state checks**: Check `existsById` (or a cached user status) alongside the version so soft-deleted accounts are blocked immediately.
+- [ ] **Use token versions over timestamps**: Compare a UUID `token_version` claim against one Redis key per user to avoid `O(N)` JTI blacklists and 1-second `iat` race conditions.
+- [ ] **Extend TTL atomically with `GETEX`**: Refresh the version key's TTL whenever issuing a new token so active revocation markers never expire before the tokens they guard.
+- [ ] **Keep Redis behind signature verification**: Run cryptographic and `exp` checks first in `NimbusJwtDecoder` so invalid traffic never reaches Redis.
+- [ ] **Pair with account-state checks and Redis persistence**: Check `existsById` (or a cached user status) alongside the version, and configure AOF persistence or a fallback policy before enabling it in production.
+
+### References
+
+{% linkpreview "https://docs.spring.io/spring-security/reference/servlet/oauth2/resource-server/jwt.html" %}
+
+{% linkpreview "https://redis.io/docs/latest/commands/getex/" %}

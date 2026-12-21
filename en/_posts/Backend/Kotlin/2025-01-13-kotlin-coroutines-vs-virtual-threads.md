@@ -20,11 +20,11 @@ Two fixes stood out right away. I could set `spring.threads.virtual.enabled=true
 
 ## How they work under the hood
 
-**Kotlin Coroutines** operate at the compiler and library level. The Kotlin compiler rewrites every `suspend` function to accept a trailing `Continuation` parameter and compiles the body into a state machine with a `label` for each suspension point. When a suspending call like `delay()` or `await()` returns `COROUTINE_SUSPENDED`, the coroutine releases its carrier thread and keeps local variables in the heap-allocated `Continuation` object. That means a coroutine only yields at **`suspend` points**. If it hits a regular blocking call such as JDBC, it holds onto the underlying thread until the database responds.
+**Kotlin Coroutines** operate at the compiler and library level via Continuation-Passing Style (CPS). The Kotlin compiler rewrites every `suspend` function to accept a trailing `Continuation` parameter and compiles the body into a state machine with a `label` for each suspension point. When a suspending call like `delay()` or `await()` returns `COROUTINE_SUSPENDED`, the coroutine saves local variables in its heap-allocated `Continuation` frame, unwinds the call stack, and returns the carrier thread to its dispatcher. That means a coroutine only yields at **`suspend` points**. If it hits a regular blocking call such as JDBC, it holds onto the underlying thread until the database responds.
 
-**Virtual Threads** operate inside the JVM runtime. When code reaches a JDK blocking point—socket I/O, `LockSupport.park()`, or a blocking queue—the JVM copies the virtual thread's stack frames to the heap and unmounts it from the OS carrier thread. Your existing blocking code runs unchanged without adding `suspend` anywhere. For a closer look at carrier scheduling and pinning diagnostics, see [my earlier post on Java 21 Virtual Threads scheduling and pinning](/en/posts/java-21-virtual-threads-carrier-pinning-guide/).
+**Virtual Threads** operate inside the JVM runtime using internal continuations mounted on a shared ForkJoinPool of OS carrier threads. When code reaches a JDK blocking point—socket I/O, `LockSupport.park()`, or a blocking queue—the JVM copies the virtual thread's stack frames to the heap and unmounts it from the carrier thread automatically. Your existing blocking code runs unchanged without adding `suspend` anywhere. For a closer look at carrier scheduling and pinning diagnostics, see [my earlier post on Java 21 Virtual Threads scheduling and pinning](/en/posts/java-21-virtual-threads-carrier-pinning-guide/).
 
-Put simply, Virtual Threads make waiting threads cheap, while Coroutines give you structured concurrency to start, cancel, and fail a group of tasks together. Java 21 ships `StructuredTaskScope` as a preview API, which I didn't want to depend on in this service. Using Coroutines' `coroutineScope` gave me stable structured concurrency for parallel calls today.
+Put simply, Virtual Threads make waiting threads cheap, while Coroutines give you structured concurrency to start, cancel, and fail a group of tasks together. Java 21 ships `StructuredTaskScope` as a preview API, which requires enabling `--enable-preview` across build and runtime flags and wasn't something I wanted to depend on in this service. Using Coroutines' `coroutineScope` gave me stable structured concurrency for parallel calls today.
 
 ## Comparison and decision guide
 
@@ -49,7 +49,7 @@ Knowing **when not to use them** matters just as much. If an endpoint is straigh
 
 ## Combining both in Spring MVC
 
-When `kotlinx-coroutines-reactor` is on the classpath, Spring MVC adapts `suspend` controller methods into a Reactor `Mono` and executes them through Servlet async support. Inside the parallel fan-out, I dispatch each blocking call onto a Virtual Thread-backed `CoroutineDispatcher`. That avoids hitting `Dispatchers.IO`'s default parallelism cap (`max(64, CPU cores)`) when many requests wait on slow JDBC or HTTP calls at once.
+When `kotlinx-coroutines-reactor` is on the classpath, Spring MVC adapts `suspend` controller methods into a Reactor `Mono` and executes them through Servlet async support. Inside the parallel fan-out, I wrap `Executors.newVirtualThreadPerTaskExecutor()` with `asCoroutineDispatcher()` so each blocking call runs on its own Virtual Thread. That avoids hitting `Dispatchers.IO`'s default parallelism cap (`max(64, CPU cores)`) when many requests wait on slow JDBC or HTTP calls at once, while `withContext(MDCContext())` snapshots the caller's SLF4J MDC map and restores it across every dispatcher hop.
 
 ```kotlin
 // build.gradle.kts (excerpt)
@@ -141,17 +141,22 @@ class MemberQueryService(private val memberRepository: MemberRepository) {
 }
 ```
 
-Notice that `MemberQueryService.findProfile()` stays a plain blocking method rather than becoming `suspend`. All three `async` calls run as children of the `withContext` scope, so if any call throws an exception or the total runtime crosses the 2-second timeout, the sibling tasks cancel right away instead of leaking work in the background. Implementing `DisposableBean` also ensures `vtDispatcher.close()` shuts down the executor cleanly when the Spring context stops. After deploying this setup, dashboard response times dropped from over 600 ms down to the 300 ms range, matching the slowest single downstream call.
+Notice that `MemberQueryService.findProfile()` stays a plain blocking method rather than becoming `suspend`. Likewise, Spring's synchronous `RestClient` works naturally inside `vtDispatcher` because its blocking socket reads unmount the virtual thread automatically while waiting on the remote API.
+
+Wrapping the entire `withContext(MDCContext())` block in `withTimeout(2_000)` enforces a single end-to-end latency budget across all three downstream calls instead of letting individual client timeouts stack sequentially. All three `async` calls run as children of that scope, so if any call throws an exception or the total runtime crosses the 2-second limit, the sibling tasks cancel right away instead of leaking work in the background. Implementing `DisposableBean` also ensures `vtDispatcher.close()` shuts down the executor cleanly when the Spring context stops. After deploying this setup, dashboard response times dropped from over 600 ms down to the 300 ms range, matching the slowest single downstream call.
 
 ## Production pitfalls and checklist
 
-> Warning: JPA transactions and `EntityManager` instances bind to `ThreadLocal`. Annotating a `suspend` function with `@Transactional` and switching dispatchers inside it breaks transaction boundaries. Keep the entire transaction inside a regular blocking function and call that function as a unit from your dispatcher. SLF4J MDC is also `ThreadLocal`, so switching dispatchers without `MDCContext()` drops request IDs from logs; pass any custom `ThreadLocal` values using `ThreadLocal.asContextElement()`. Finally, on Java 21, blocking I/O inside a `synchronized` block pins the carrier thread, so test older JDBC drivers and connection pools with `-Djdk.tracePinnedThreads=full` before rolling out.
+> Warning: Spring's `TransactionSynchronizationManager` binds JPA transactions, JDBC connections, and `EntityManager` instances to `ThreadLocal`. Annotating a `suspend` function with `@Transactional` and switching dispatchers inside it breaks transaction boundaries because the resumed coroutine can land on a different thread with no bound connection. Keep the entire transaction inside a regular blocking function and call that function as a unit from your dispatcher. SLF4J MDC is also `ThreadLocal`, so switching dispatchers without `MDCContext()` drops request IDs from logs; pass any custom `ThreadLocal` values using `ThreadLocal.asContextElement()`. Finally, on Java 21, blocking I/O inside a `synchronized` block pins the carrier thread, so test older JDBC drivers and connection pools with `-Djdk.tracePinnedThreads=full` before rolling out.
 {: .prompt-warning }
 
-On the Kotlin side, calling a `suspend` function such as `delay()` inside a `synchronized` block fails to compile, so your own coroutine code rarely triggers carrier pinning. In practice, pinning almost always hides inside third-party Java libraries that your coroutines invoke.
+On the Kotlin side, calling a `suspend` function such as `delay()` inside a `synchronized` block fails to compile, so your own coroutine code rarely triggers carrier pinning. In practice, pinning almost always hides inside third-party Java libraries—such as older JDBC drivers, connection pools, or logging appenders—that your coroutines invoke. Upgrading those libraries or switching internal locks to `ReentrantLock` removes the pinning without changing your coroutine orchestration.
 
 - [ ] Did you check whether `spring.threads.virtual.enabled=true` alone is enough for endpoints without parallel calls?
 - [ ] Are parallel tasks grouped inside `coroutineScope` or `withContext` with `async` so failures and timeouts cancel sibling work?
 - [ ] Do blocking JDBC and HTTP calls run on a Virtual Thread dispatcher or `Dispatchers.IO` instead of `Dispatchers.Default`?
 - [ ] Does `@Transactional` live on a plain blocking method, with all dispatcher switches kept outside the transaction boundary?
 - [ ] Did you verify that `MDCContext()` preserves request IDs in logs and that `-Djdk.tracePinnedThreads=full` shows no pinning events?
+
+{% linkpreview "https://docs.spring.io/spring-framework/reference/languages/kotlin/coroutines.html" %}
+{% linkpreview "https://docs.oracle.com/en/java/javase/21/core/virtual-threads.html" %}

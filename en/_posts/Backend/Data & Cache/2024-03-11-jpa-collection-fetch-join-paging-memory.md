@@ -15,7 +15,7 @@ chart: true
 
 ## The problem
 
-While building a board API for a study project, I needed a paginated list endpoint returning 10 posts along with each post's comment count. To avoid the N+1 query problem, I wrote a repository method combining a collection `join fetch` with Spring Data JPA's `Pageable`.
+While building a board API for a study project, I needed a paginated list endpoint returning 10 posts along with each post's comment count. With default lazy loading, fetching 10 posts and reading `p.comments` on each triggers 10 extra queries (the N+1 problem). To load everything in a single join, I wrote a repository method combining a collection `join fetch` with Spring Data JPA's `Pageable`. Because Hibernate cannot derive a count query automatically from a `join fetch` JPQL statement, I also declared an explicit `countQuery`.
 
 ```kotlin
 // src/main/kotlin/lab/PostRepository.kt
@@ -26,7 +26,7 @@ While building a board API for a study project, I needed a paginated list endpoi
 fun findPageWithComments(pageable: Pageable): Page<Post>
 ```
 
-At first glance, the endpoint returned the exact 10 posts I expected. When I checked the application logs, though, Hibernate had printed a single warning line:
+Against a small local development database with a few dozen posts, the endpoint returned the exact 10 posts I expected and felt fast. When I checked the application logs, though, Hibernate was printing a single warning on every call:
 
 ```text
 WARN --- [main] org.hibernate.orm.query : HHH90003004: firstResult/maxResults specified with collection fetch; applying in memory
@@ -40,7 +40,7 @@ from post p1_0 join comment c1_0 on p1_0.id=c1_0.post_id
 order by p1_0.id
 ```
 
-Even though the API only asked for 10 posts, PostgreSQL scanned and returned every single joined row in the table.
+Even though the API only asked for 10 posts, PostgreSQL scanned and streamed every single joined row over JDBC so Hibernate could slice the result in JVM memory. Latency and heap usage now scaled with total table size rather than page size.
 
 ## Root cause
 
@@ -218,3 +218,6 @@ Constraining the JVM heap made the failure mode even clearer. On the 1M-comment 
 - [ ] Enable `hibernate.query.fail_on_pagination_over_collection_fetch=true` in test profiles.
 - [ ] Confirm list endpoints execute a fixed query count via `default_batch_fetch_size` or ID-first paging.
 - [ ] Provide an explicit `countQuery` so count queries don't carry unnecessary joins.
+
+{% linkpreview "https://docs.hibernate.org/orm/6.4/userguide/html_single/Hibernate_User_Guide.html" %}
+{% linkpreview "https://docs.spring.io/spring-data/jpa/reference/jpa/query-methods.html" %}

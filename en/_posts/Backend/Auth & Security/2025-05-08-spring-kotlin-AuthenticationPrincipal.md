@@ -84,10 +84,10 @@ flowchart TD
     INV -->|"NullPointerException"| ERR["HTTP 500 response"]
 ```
 
-1. **Anonymous authentication**: Without a JWT header, `JwtTokenFilter` leaves `SecurityContextHolder` empty. `AnonymousAuthenticationFilter` runs next and populates an `AnonymousAuthenticationToken` whose `principal` is the String `"anonymousUser"`.
+1. **Anonymous authentication**: Without a JWT header, `JwtTokenFilter` leaves `SecurityContextHolder` empty. `AnonymousAuthenticationFilter` runs next—even in stateless JWT chains unless you explicitly call `.anonymous { it.disable() }`—and populates an `AnonymousAuthenticationToken` whose `principal` is the String `"anonymousUser"`.
 2. **Filter authorization passes**: Because `anyRequest().permitAll()` allows anonymous requests, `AuthorizationFilter` forwards the request straight to `DispatcherServlet`.
-3. **Built-in resolver returns `null`**: Spring Security's auto-registered `org.springframework.security.web.method.annotation.AuthenticationPrincipalArgumentResolver` reads `authentication.principal` and checks whether it's assignable to the parameter type (`AuthenticatedUser`). `"anonymousUser"` (`String`) isn't assignable to `AuthenticatedUser`, so by default the resolver silently returns **`null`** instead of throwing.
-4. **Kotlin non-null check fails**: `InvocableHandlerMethod` passes that `null` into `getNotifications(...)`. Kotlin's generated `checkNotNullParameter()` immediately throws `NullPointerException`, producing HTTP `500`.
+3. **Built-in resolver returns `null`**: Spring Security's auto-registered `org.springframework.security.web.method.annotation.AuthenticationPrincipalArgumentResolver` reads `authentication.principal` and checks via `ClassUtils.isAssignable` whether it matches the parameter type (`AuthenticatedUser`). `"anonymousUser"` (`String`) isn't assignable to `AuthenticatedUser`, and because `errorOnInvalidType` defaults to `false`, the resolver silently returns **`null`** instead of throwing. Disabling `AnonymousAuthenticationFilter` doesn't avoid this either: when `authentication` itself is `null`, the resolver returns `null` immediately without ever checking `errorOnInvalidType`.
+4. **Kotlin non-null check fails**: `InvocableHandlerMethod` passes that `null` into `getNotifications(...)`. Because Spring MVC resolves arguments through Java reflection, the compiler can't catch the mismatch statically; Kotlin's generated `checkNotNullParameter()` immediately throws `NullPointerException`, producing HTTP `500`.
 
 ## Comparing the four ways to fix it
 
@@ -100,6 +100,8 @@ Choosing the right fix comes down to **which layer should own authentication enf
 | **3. `@AuthenticationPrincipal(errorOnInvalidType = true)`** | Throws `ClassCastException` on type mismatch | Map to `401` in `@RestControllerAdvice` | Quick distinction for anonymous mismatch (still doesn't catch `principal == null`) |
 | **4. Custom `ArgumentResolver` + dedicated annotation** | Throws a domain `UnauthorizedException` during argument binding | Unified `401` via global exception handler | `permitAll()` setups or explicit separation of required vs. optional user parameters |
 
+Note the subtle gap in option 3: `errorOnInvalidType = true` only throws `ClassCastException` when `authentication.principal` is non-null and has the wrong type (such as the `"anonymousUser"` String). If `AnonymousAuthenticationFilter` is disabled or a `MockMvc` test runs without populating `SecurityContextHolder`, `authentication` itself is `null`, so Spring Security skips the type check and returns `null` anyway—bringing back the exact same Kotlin `NullPointerException`. Option 1 avoids that boundary altogether by rejecting unauthenticated calls before `DispatcherServlet` invokes the controller.
+
 > **When not to use a custom `ArgumentResolver`**
 >
 > If your goal is simply to block unauthenticated access to protected routes, enforce it in `SecurityFilterChain` or with `@PreAuthorize("isAuthenticated()")`. Deferring authentication checks to MVC argument binding leaves a security gap: any protected endpoint whose controller forgets to declare the user parameter becomes publicly accessible. For separating public and protected routes cleanly, use the whitelist pattern I covered in [configuring multiple Spring Security filter chains](/en/posts/spring-security-multi-filter-chain-jwt-session/).
@@ -111,7 +113,7 @@ If you want argument binding itself to throw a clean `401 Unauthorized` on unaut
 
 ### Watch out: overriding `@AuthenticationPrincipal` causes ordering conflicts
 
-Spring Security's `WebMvcSecurityConfiguration` registers its built-in `AuthenticationPrincipalArgumentResolver` through `WebMvcConfigurer.addArgumentResolvers()`—the exact same hook your custom config uses. If your resolver also checks for `@AuthenticationPrincipal` in `supportsParameter()`, bean registration order can put Spring Security's resolver first, leaving you with the same `null` return value.
+Spring Security's `WebMvcSecurityConfiguration` registers its built-in `AuthenticationPrincipalArgumentResolver` through `WebMvcConfigurer.addArgumentResolvers()`—the exact same hook your custom config uses. At runtime, `RequestMappingHandlerAdapter` wraps all resolvers in a `HandlerMethodArgumentResolverComposite` and caches the first resolver whose `supportsParameter()` returns `true` for each `MethodParameter`. If your custom resolver also matches `@AuthenticationPrincipal`, bean registration order can place Spring Security's resolver ahead of yours, leaving you with the same silent `null` return value and a `500` error.
 
 The safest fix is to introduce a dedicated annotation like `@CurrentUser` so the two resolvers never compete:
 
@@ -161,6 +163,8 @@ This resolver handles both required and optional authentication cleanly:
 - Declaring `@CurrentUser user: AuthenticatedUser` (non-null) immediately throws `UnauthorizedException` whenever authentication is missing or anonymous.
 - Declaring `@CurrentUser user: AuthenticatedUser?` (nullable) returns `null` without throwing, so public endpoints can reuse the exact same annotation.
 
+Under the hood, `isKotlinNullable` uses `kotlin-reflect` (included by default in Spring Boot's Kotlin setup) to inspect the Kotlin `KParameter`'s `type.isMarkedNullable` flag. Checking `parameter.isOptional` alongside it keeps Java's `Optional` or Spring's `@Nullable` metadata working too, and if `kotlinFunction` ever returns `null` (for example on a Java-authored controller), the expression safely evaluates to `false` and treats the parameter as required.
+
 ### Registering with `WebMvcConfigurer` and mapping to `401`
 
 Annotating the resolver with `@Component` alone doesn't plug it into Spring MVC—you must register it in `WebMvcConfigurer.addArgumentResolvers()`:
@@ -177,7 +181,7 @@ class WebMvcConfig(
 }
 ```
 
-Next, map `UnauthorizedException` to a `401 Unauthorized` `ProblemDetail` response in your global exception handler and switch the controller parameter to `@CurrentUser`:
+Next, map `UnauthorizedException` to a `401 Unauthorized` `ProblemDetail` response in your global exception handler and switch the controller parameter to `@CurrentUser`. Using Spring Framework 6's `ProblemDetail` (RFC 9457 `application/problem+json`) keeps argument-resolver auth failures in the same JSON error shape as filter-level `AuthenticationEntryPoint` responses, so API clients don't need two separate error parsers:
 
 ```kotlin
 // exception/GlobalExceptionHandler.kt
@@ -226,7 +230,7 @@ Content-Type: application/problem+json
 }
 ```
 
-Lock the behavior in with a `MockMvc` regression test covering unauthenticated requests (for details on wiring Spring Security test contexts, see my [Spring Security MockMvc testing guide](/en/posts/spring-security-mockmvc-complete-guide/)):
+Lock the behavior in with a `MockMvc` regression test covering unauthenticated requests (for details on wiring Spring Security test contexts, see my [Spring Security MockMvc testing guide](/en/posts/spring-security-mockmvc-complete-guide/)). If you also expose mixed guest/signed-in endpoints with `@CurrentUser user: AuthenticatedUser?`, add a companion test verifying that an unauthenticated request still succeeds with `200 OK` and a `null` principal so future resolver changes don't accidentally break guest access:
 
 ```kotlin
 // controller/NotificationControllerTest.kt
@@ -242,9 +246,13 @@ fun `returns 401 instead of 500 when calling notifications API without a token`(
 
 ## Production caveats and checklist
 
-Kotlin's compile-time null-safety catches real bugs, but at the boundary with Java framework resolvers that return `null`, it can mask an authentication failure as a `500` server error. Keep these four checks in mind:
+Kotlin's compile-time null-safety catches real bugs, but at the boundary with Java framework resolvers that return `null`, it can mask an authentication failure as a `500` server error. Keep these four checks in mind before shipping:
 
-- **Default to deny in production**: Avoid `anyRequest().permitAll()` in production `SecurityFilterChain` configs—whitelist public paths explicitly and default to `anyRequest().authenticated()`.
-- **Avoid resolver ordering collisions**: Use a dedicated annotation like `@CurrentUser` instead of trying to intercept Spring Security's `@AuthenticationPrincipal`.
-- **Respect Kotlin nullability**: Check `isMarkedNullable` inside your resolver so `AuthenticatedUser?` continues working on mixed guest/authenticated endpoints.
-- **Keep a `401` regression test**: Add at least one unauthenticated `MockMvc` test per protected controller to ensure missing tokens return `401`, never `500`.
+- [ ] **Default to deny in production**: Avoid `anyRequest().permitAll()` in production `SecurityFilterChain` configs—whitelist public paths explicitly and default to `anyRequest().authenticated()`.
+- [ ] **Avoid resolver ordering collisions**: Use a dedicated annotation like `@CurrentUser` instead of trying to intercept Spring Security's `@AuthenticationPrincipal`.
+- [ ] **Respect Kotlin nullability**: Check `isMarkedNullable` inside your resolver so `AuthenticatedUser?` continues working on mixed guest/authenticated endpoints.
+- [ ] **Keep a `401` regression test**: Add at least one unauthenticated `MockMvc` test per protected controller to ensure missing tokens return `401`, never `500`.
+
+{% linkpreview "https://docs.spring.io/spring-security/reference/servlet/integrations/mvc.html" %}
+
+{% linkpreview "https://docs.spring.io/spring-security/reference/servlet/architecture.html" %}

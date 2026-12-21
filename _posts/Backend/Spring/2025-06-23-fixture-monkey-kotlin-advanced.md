@@ -30,7 +30,7 @@ Fixture Monkey를 쓰지 말아야 할 경우도 있습니다. 필드가 몇 개
 
 ## 프로젝트 설정
 
-[Jqwik 속성 기반 테스트 글](/posts/jqwik-property-based-testing/)과 마찬가지로 `java-test-fixtures` 플러그인으로 픽스처를 분리하고, Jqwik과 Kotlin 모듈을 함께 추가했습니다. `fixture-monkey-starter-kotlin`에는 Jakarta Validation 플러그인이 이미 포함되어 있습니다.
+[Jqwik 속성 기반 테스트 글](/posts/jqwik-property-based-testing/)과 마찬가지로 `java-test-fixtures` 플러그인으로 픽스처를 분리하고, Jqwik과 Kotlin 모듈을 함께 추가했습니다. `fixture-monkey-starter-kotlin`에는 Jakarta Validation 플러그인이 이미 포함되어 있습니다. 여기서 `testFixturesApi`를 쓴 이유는 테스트 소스셋에서 `giveMeKotlinBuilder`나 `into` 같은 Fixture Monkey 확장 함수를 직접 import할 수 있게 노출하기 위해서입니다. `compilerOptions`의 `javaParameters = true`와 `-Xemit-jvm-type-annotations`는 주 생성자 파라미터 이름과 제네릭 타입 어노테이션을 런타임에 유지해 `KotlinPlugin`이 정확히 해석하도록 돕습니다.
 
 ```kotlin
 // build.gradle.kts
@@ -234,3 +234,6 @@ Fixture Monkey는 "나머지 필드를 유효하게 채우는 일"에, Jqwik은 
 - [ ] `setPostCondition`의 통과 확률이 낮다면 `setExp`로 값을 직접 지정했는가?
 - [ ] 축소가 필요한 핵심 필드는 Jqwik `combine`으로 생성하고 있는가?
 - [ ] Jqwik 해석 버전과 실패 재현용 시드를 확인했는가?
+
+{% linkpreview "https://naver.github.io/fixture-monkey/docs/introduction/overview/" %}
+{% linkpreview "https://jqwik.net/docs/current/user-guide.html" %}

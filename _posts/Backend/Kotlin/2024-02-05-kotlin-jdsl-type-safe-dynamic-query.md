@@ -125,3 +125,6 @@ Kotlin JDSL이 항상 정답은 아닙니다. 조건이 고정된 단순 조회�
 - [ ] 모든 조건이 비어 있을 때 전체 조회가 되지 않도록 방어 로직을 두었는가?
 - [ ] `like` 검색에 사용자 입력 이스케이프를 적용했는가?
 - [ ] 통계·윈도 함수처럼 JPQL 범위를 넘는 쿼리는 네이티브 SQL로 분리했는가?
+
+{% linkpreview "https://kotlin-jdsl.gitbook.io/docs" %}
+{% linkpreview "https://github.com/line/kotlin-jdsl" %}

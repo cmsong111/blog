@@ -212,3 +212,9 @@ sum by (reason) (increase(order_refund_total[1h]))
 - [ ] `MeterFilter`로 태그 값 개수 상한을 강제했는가
 - [ ] PromQL `rate()` 범위가 전송 주기의 4배 이상인가
 - [ ] exemplar가 가리키는 트레이스가 샘플링 정책상 보존되는지 확인했는가
+
+### 참고 자료
+
+{% linkpreview "https://docs.micrometer.io/micrometer/reference/observation.html" %}
+{% linkpreview "https://docs.spring.io/spring-boot/reference/actuator/metrics.html" %}
+{% linkpreview "https://prometheus.io/docs/concepts/metric_types/" %}

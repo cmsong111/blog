@@ -244,7 +244,11 @@ fun `토큰 없이 알림 조회 API를 호출하면 500이 아닌 401을 반환
 
 Kotlin의 강력한 null-safety는 의도치 않은 NPE를 컴파일 타임에 막아 주지만, Java 기반 프레임워크의 리졸버가 `null`을 반환하는 경계 지점에서는 오히려 `401`이 되어야 할 인증 실패를 `500` 장애로 둔갑시키기도 합니다. 실무 적용 전 아래 체크리스트를 함께 점검해 두면 같은 실수를 예방할 수 있습니다.
 
-- **기본 거부(Default-Deny) 원칙 유지**: 프로덕션 `SecurityFilterChain`에서는 `anyRequest().permitAll()` 대신 공개 경로만 화이트리스트로 허용하고 `anyRequest().authenticated()`를 기본값으로 설정합니다.
-- **내장 리졸버 충돌 회피**: 커스텀 인증 바인딩 로직이 필요하다면 `@AuthenticationPrincipal`을 덮어쓰려 하기보다 `@CurrentUser` 같은 전용 어노테이션으로 분리합니다.
-- **Nullable 파라미터 분기 지원**: 비로그인·로그인 공용 API에서 `AuthenticatedUser?`를 쓸 수 있도록 리졸버에서 `isMarkedNullable`을 함께 검사합니다.
-- **비로그인 회귀 테스트 고정**: 인증이 필요한 컨트롤러마다 토큰 없는 요청이 `500`이 아니라 `401`을 반환하는지 `MockMvc` 테스트를 1건 이상 유지합니다.
+- [ ] **기본 거부(Default-Deny) 원칙 유지**: 프로덕션 `SecurityFilterChain`에서는 `anyRequest().permitAll()` 대신 공개 경로만 화이트리스트로 허용하고 `anyRequest().authenticated()`를 기본값으로 설정했는가?
+- [ ] **내장 리졸버 충돌 회피**: 커스텀 인증 바인딩 로직이 필요하다면 `@AuthenticationPrincipal`을 덮어쓰려 하기보다 `@CurrentUser` 같은 전용 어노테이션으로 분리했는가?
+- [ ] **Nullable 파라미터 분기 지원**: 비로그인·로그인 공용 API에서 `AuthenticatedUser?`를 쓸 수 있도록 리졸버에서 `isMarkedNullable`을 함께 검사하는가?
+- [ ] **비로그인 회귀 테스트 고정**: 인증이 필요한 컨트롤러마다 토큰 없는 요청이 `500`이 아니라 `401`을 반환하는지 `MockMvc` 테스트를 1건 이상 유지하는가?
+
+{% linkpreview "https://docs.spring.io/spring-security/reference/servlet/integrations/mvc.html" %}
+
+{% linkpreview "https://docs.spring.io/spring-security/reference/servlet/architecture.html" %}

@@ -132,3 +132,6 @@ Java에서 호출해야 하는 함수라면 `@JvmName("enrollByIds")`로 맹글�
 - [ ] 호출자가 분기해야 하는 비즈니스 실패는 `sealed interface`로, 복구 불가능한 오류는 예외로 구분했는가?
 - [ ] `when`에서 `else` 분기 없이 전수 검사를 활용하고 있는가?
 - [ ] 컨트롤러·DTO·엔티티 경계에서는 원시 타입으로 변환하고, JSON 형태를 테스트로 고정했는가?
+
+{% linkpreview "https://kotlinlang.org/docs/inline-classes.html" %}
+{% linkpreview "https://kotlinlang.org/docs/sealed-classes.html" %}

@@ -247,12 +247,15 @@ UUIDv7 isn't a blanket replacement for every primary key. Watch for two trade-of
 1. **Timestamp visibility**: The top 48 bits directly encode the millisecond creation time. In domains where record creation timestamps themselves are sensitive (anonymous whistleblower reports, sealed-bid auctions), exposing a raw UUIDv7 leaks timing metadata. Keep `UUIDv4` or add a separate opaque public token for those cases.
 2. **Cross-node clock drift**: When multiple servers generate UUIDv7 independently, millisecond-level NTP drift can slightly invert ordering across nodes. If you require strict global ordering for event sourcing, rely on a single-writer broker (such as Kafka partitions) or a consensus sequence instead.
 
+> Watch out for storage type and scope mistakes: mapping a UUID column to `VARCHAR(36)` instead of PostgreSQL's native 16-byte `UUID` type more than doubles PK index size and slows comparisons. Likewise, migrating an existing high-volume `BIGINT` table to UUIDv7 requires rebuilding foreign keys and indexes, so keep `BIGINT` on internal batch tables that are never exposed externally.
+{: .prompt-warning }
+
 ### Quick adoption checklist
 
-- Use `@UuidGenerator(style = UuidGenerator.Style.VERSION_7)` on Hibernate 6.2+ instead of third-party generators.
-- Map the column to PostgreSQL's native `UUID` type (`16` bytes), never `VARCHAR(36)`.
-- Reserve UUIDv7 for externally exposed or distributed entities; keep `BIGINT` for internal high-volume batch tables where 8-byte compactness matters more.
-- Verify RFC 9562 version/variant nibbles in a unit test when introducing a new generator configuration.
+- [ ] Use `@UuidGenerator(style = UuidGenerator.Style.VERSION_7)` on Hibernate 6.2+ instead of third-party generators.
+- [ ] Map the column to PostgreSQL's native `UUID` type (`16` bytes), never `VARCHAR(36)`.
+- [ ] Reserve UUIDv7 for externally exposed or distributed entities; keep `BIGINT` for internal high-volume batch tables where 8-byte compactness matters more.
+- [ ] Verify RFC 9562 version/variant nibbles and monotonic ordering in an integration test when introducing a new generator configuration.
 
 ---
 

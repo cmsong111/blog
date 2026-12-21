@@ -15,7 +15,9 @@ chart: true
 
 ## 배경
 
-과제 코드에서 `map { }.filter { }.first { }` 같은 체이닝을 자주 썼습니다. "원소가 많으면 Sequence, 작으면 Iterable"이라는 말은 많았지만 기준 숫자는 없어서, 크기 100·1만·100만 개의 `List<Int>`에 세 가지 파이프라인을 돌려 비교했습니다.
+과제 코드에서 `map { }.filter { }.first { }` 같은 컬렉션 체이닝을 자주 썼습니다. 주변에서는 "원소가 많으면 `Sequence`, 적으면 `Iterable`이 유리하다"고 했지만, 실제로 몇 개부터 역전되는지나 종단 연산에 따라 격차가 얼마나 달라지는지는 숫자로 확인해 본 적이 없었습니다.
+
+기준선을 직접 확인하기 위해 크기 100·1만·100만 개의 `List<Int>`에 세 가지 파이프라인을 돌려 비교했습니다. 전체 집계(`sum()`), 다시 리스트로 수집(`toList()`), 중간 중단(`first { }`)을 각각 `Iterable`과 `Sequence`로 구성하고, 실행 시간과 함께 `-prof gc`로 연산당 정규화 메모리 할당량까지 측정했습니다.
 
 ## 동작 원리
 
@@ -34,7 +36,9 @@ flowchart TD
 
 그래서 중간 리스트가 없어 **할당이 줄고**, `first`처럼 멈출 수 있는 연산은 **뒤쪽 원소를 처리하지 않습니다**. 반대로 이터레이터 체인과 `Function1.invoke` 호출 비용이 붙습니다.
 
-## 벤치마크 코드
+## 벤치마크 설정과 측정 결과
+
+`me.champeau.jmh` Gradle 플러그인으로 `-prof gc` 프로파일러를 켜서 프로젝트 안에서 바로 벤치마크를 실행했습니다. JMH는 빌드 시 벤치마크 클래스를 상속한 코드를 생성하므로 Kotlin 클래스는 `open`으로 선언해야 합니다.
 
 ```kotlin
 // build.gradle.kts
@@ -106,11 +110,7 @@ open class PipelineBenchmark {
 }
 ```
 
-JMH가 상속하므로 클래스는 `open`이어야 하며 `./gradlew jmh`로 실행합니다.
-
-## 측정 결과
-
-3회 중앙값이며, 할당량은 `-prof gc`의 `gc.alloc.rate.norm`으로 매번 거의 같았습니다.
+`./gradlew jmh`로 모든 파라미터 조합을 3회 실행한 중앙값은 다음과 같습니다. 할당량은 `-prof gc`의 `gc.alloc.rate.norm` 지표로, 실행마다 거의 동일한 값이 나왔습니다.
 
 | 파이프라인 | 크기 | Iterable | Sequence | Iterable ÷ Sequence | 할당 (Iterable → Sequence) |
 | :--- | ---: | ---: | ---: | ---: | :--- |
@@ -223,3 +223,6 @@ JIT가 `applyTwice`를 인라이닝하면 탈출 분석으로 람다 할당까�
 - [ ] `sorted`·`groupBy`가 끼어 있거나 같은 Sequence를 여러 번 순회하지 않는가?
 - [ ] 고차 함수 유틸리티에 `inline`을 붙일 때 람다를 저장·전달하는 파라미터는 `noinline`으로 구분했는가?
 - [ ] JMH 결과가 ns 미만이거나 할당 0B라면 JIT가 코드를 지운 것은 아닌지 먼저 의심했는가?
+
+{% linkpreview "https://kotlinlang.org/docs/sequences.html" %}
+{% linkpreview "https://kotlinlang.org/docs/inline-functions.html" %}

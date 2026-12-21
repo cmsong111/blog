@@ -243,3 +243,6 @@ Each technique has clear boundaries where it hurts more than it helps. If traffi
 - [ ] Does null caching use a short TTL and evict the key when a record is created?
 - [ ] Do batch-loaded or warmed-up keys include TTL jitter?
 - [ ] Can you view cache miss rate and DB query counts alongside key expiration spikes on the same dashboard?
+
+{% linkpreview "https://redis.io/docs/latest/develop/data-types/probabilistic/bloom-filter/" %}
+{% linkpreview "https://docs.spring.io/spring-framework/reference/integration/cache/annotations.html" %}

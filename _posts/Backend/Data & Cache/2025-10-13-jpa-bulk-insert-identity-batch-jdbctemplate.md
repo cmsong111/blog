@@ -14,7 +14,7 @@ chart: true
 
 ## 문제 상황
 
-동아리 출석·활동 이벤트를 새 테이블로 이관하는 코드는 평범한 `saveAll`이었습니다. 설정에는 배치도 켜 두었습니다.
+동아리 출석·활동 이벤트를 새 테이블로 이관하는 배치 작업은 Spring Data JPA의 평범한 `saveAll`로 구현되어 있었습니다. 10만 건을 한꺼번에 넣어야 해서 `application.yml`에 Hibernate JDBC 배치 크기(`jdbc.batch_size: 1000`)를 켜고, 여러 엔티티가 섞일 때도 같은 테이블 INSERT가 묶이도록 `order_inserts: true`까지 추가해 두었습니다.
 
 ```yaml
 # src/main/resources/application.yml
@@ -27,7 +27,7 @@ spring:
         generate_statistics: true
 ```
 
-그런데 10만 건에 중앙값 104,123ms가 걸렸습니다. 세션 통계 로그를 켜 보니 배치는 한 번도 실행되지 않았습니다.
+설정만 보면 1,000건씩 100번의 배치로 빠르게 끝날 것처럼 보였지만, 실제로 10만 건을 돌려 보니 중앙값 104,123ms가 걸렸습니다. 체감 시간만으로 추측하지 않고 `generate_statistics: true`로 Hibernate 세션 통계 로그를 확인해 보니, JDBC 배치는 단 한 번도 실행되지 않고 10만 건이 모두 단건 문장으로 실행되고 있었습니다.
 
 ```text
 51730123 nanoseconds spent preparing 100000 JDBC statements;
@@ -35,11 +35,13 @@ spring:
 0 nanoseconds spent executing 0 JDBC batches;
 ```
 
+설정 파일에 배치 옵션을 넣었다고 해서 Hibernate가 자동으로 배치를 실행해 주지는 않는다는 사실을 로그 숫자로 바로 확인할 수 있었습니다.
+
 ## 원인 분석
 
 엔티티의 ID가 `GenerationType.IDENTITY`였기 때문입니다. IDENTITY는 INSERT를 실행해야 DB가 ID를 정해 줍니다. 그런데 `persist()` 직후 영속성 컨텍스트는 그 엔티티를 ID로 관리해야 하므로, Hibernate는 INSERT를 쓰기 지연 큐에 모으지 못하고 **`persist()` 시점에 바로 한 건씩 실행**합니다. `batch_size` 설정은 아예 적용될 기회가 없습니다. 이 PC의 Docker 환경에서는 왕복 한 번이 약 1ms였고, 그 1ms가 10만 번 쌓인 것이 104초의 정체였습니다.
 
-SEQUENCE 전략은 INSERT 전에 `nextval`로 ID를 받아 두므로 INSERT를 모아 보낼 수 있습니다. 다만 `allocationSize = 1`이면 ID 하나마다 `nextval` 왕복이 생깁니다. `allocationSize = 1000`과 `increment by 1000` 시퀀스를 맞추면 pooled 옵티마이저가 시퀀스 값 하나로 ID 1,000개 구간을 메모리에서 나눠 줍니다.
+SEQUENCE 전략은 INSERT 전에 `nextval`로 ID를 받아 두므로 INSERT를 모아 보낼 수 있습니다. 다만 `allocationSize = 1`이면 ID 하나마다 `nextval` 왕복이 생깁니다. `allocationSize = 1000`과 `increment by 1000` 시퀀스를 맞추면 pooled 옵티마이저가 시퀀스 값 하나로 ID 1,000개 구간을 메모리에서 나눠 줍니다. 여기에 `hibernate.order_inserts: true`를 함께 두면 부모·자식 엔티티를 함께 저장할 때도 테이블별로 INSERT가 정렬되어 배치가 중간에 끊어지지 않습니다.
 
 마지막 단계는 드라이버입니다. JDBC 배치는 "한 번에 전송"일 뿐 서버에서는 여전히 INSERT 문 1,000개가 따로 실행됩니다. pgjdbc의 `reWriteBatchedInserts=true`는 이를 다중 행 `VALUES (...), (...)` 문으로 바꿉니다. `pg_stat_statements`로 보니 1,000건 배치가 128행짜리 7개, 64행·32행·8행짜리 각 1개로 쪼개져 있었습니다. 드라이버가 2의 거듭제곱 크기 문장을 미리 준비해 재사용하는 방식입니다.
 
@@ -136,6 +138,8 @@ class BulkWriter(private val em: EntityManager, private val jdbc: JdbcTemplate) 
 }
 ```
 
+두 구현 사이에는 성능 외의 트레이드오프도 분명합니다. JPA `jpaSaveAll` 경로에서는 청크마다 `em.flush()`와 `em.clear()`를 호출해 영속성 컨텍스트(1차 캐시)와 변경 감지 스냅샷이 10만 건까지 쌓이지 않도록 힙 메모리를 제어해야 합니다. 또한 `allocationSize = 1000`으로 시퀀스를 미리 확보하는 구조는 애플리케이션이 재시작되면 할당받고 쓰지 않은 ID 구간에 공백(gap)이 남습니다. 대리 키(surrogate key)라면 문제가 없지만, 연속된 번호를 전제하는 업무 코드가 있다면 주의해야 합니다. 반면 `JdbcTemplate.batchUpdate`는 영속성 컨텍스트와 `@PrePersist`·Spring Data Auditing 같은 엔티티 생명주기 콜백을 거치지 않으므로, 생성 시각이나 유효성 검증을 코드에서 직접 채워 넣어야 하며 테이블명처럼 동적으로 조합하는 SQL 식별자는 반드시 허용 목록으로 고정해야 합니다.
+
 ## 결과 확인
 
 PostgreSQL에서 10만 건을 넣은 결과입니다. "서버 INSERT 실행 수"는 `pg_stat_statements.calls`, 배치 수는 Hibernate 세션 통계 값입니다.
@@ -199,3 +203,7 @@ IDENTITY에서 pooled SEQUENCE로 바꾸는 것만으로 122배 빨라졌고, �
 - [ ] `allocationSize`와 시퀀스 `increment by`가 일치하는가?
 - [ ] 드라이버 URL에 `reWriteBatchedInserts` 또는 `rewriteBatchedStatements`를 켰는가?
 - [ ] 1,000건 단위 `flush`/`clear`로 영속성 컨텍스트 크기를 제한했는가?
+
+{% linkpreview "https://docs.hibernate.org/orm/6.6/userguide/html_single/Hibernate_User_Guide.html" %}
+{% linkpreview "https://jdbc.postgresql.org/documentation/use/" %}
+{% linkpreview "https://docs.spring.io/spring-framework/reference/data-access/jdbc/advanced.html" %}

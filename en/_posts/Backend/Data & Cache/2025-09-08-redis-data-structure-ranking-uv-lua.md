@@ -20,11 +20,11 @@ I had already used Redis for [deduplicating view counts with Redis SETNX](/en/po
 
 ## How each data structure works
 
-**Sorted Set** starts out as a compact contiguous array called `listpack` when the member count is small. Once it crosses `zset-max-listpack-entries` (default `128`), Redis switches it to a `skiplist` paired with a hash table. Checking `OBJECT ENCODING` confirmed `listpack` at 100 members and `skiplist` from 10,000 members onward. Thanks to the skiplist, score updates (`ZINCRBY`) and rank lookups (`ZREVRANK`) run in `O(log N)`, and fetching the top `K` entries runs in `O(log N + K)`.
+**Sorted Set** starts out as a compact contiguous array called `listpack` when the member count is small. Once it crosses `zset-max-listpack-entries` (default `128`), Redis switches it to a `skiplist` paired with a hash table. Checking `OBJECT ENCODING` confirmed `listpack` at 100 members and `skiplist` from 10,000 members onward. The hash table maps each member to its score in `O(1)`, while the skiplist keeps entries ordered by score—giving `O(log N)` score updates (`ZINCRBY`) and rank lookups (`ZREVRANK`), and `O(log N + K)` top-`K` range queries.
 
 **HyperLogLog (HLL)** never stores the actual elements. It hashes each input into 64 bits, uses the first 14 bits to pick one of 16,384 registers, and tracks only the maximum count of leading zeros in the remaining bits. In its dense representation, memory stays fixed at 16,384 registers × 6 bits = **12KB** regardless of cardinality, with a documented standard error of 0.81%. For small cardinalities, Redis uses a run-length encoded sparse format before promoting the key to dense.
 
-**Lua scripts** run inside Redis's single-threaded command loop as a single atomic unit. No other client command can interleave while a script is executing, which makes read-modify-write sequences safe without client-side locks.
+**Lua scripts** run inside Redis's single-threaded command loop as a single atomic unit. No other client command can interleave while a script is executing, which makes read-modify-write sequences safe without client-side locks. Spring Data Redis's `RedisScript` caches each script's SHA1 digest and invokes `EVALSHA` first, so the client doesn't resend the full Lua source on every call.
 
 ## Benchmark results
 
@@ -168,4 +168,8 @@ Knowing **when not to use these structures** is just as important. Never use Hyp
 - [ ] Is HyperLogLog restricted to approximate display metrics, with exact counts computed from raw logs?
 - [ ] Do weekly and daily ranking keys have an `EXPIRE` TTL so old Sorted Sets don't pile up in memory?
 - [ ] Have you verified tie-breaking order and `double` precision limits if using composite scores?
-- [ ] Does every Lua script touch a small, fixed set of keys and finish quickly?
+- [ ] Does every Lua script touch a small, fixed set of keys and finish quickly? (On Redis Cluster, confirm all `KEYS` share the same hash slot via `{...}` hash tags.)
+
+{% linkpreview "https://redis.io/docs/latest/develop/data-types/sorted-sets/" %}
+{% linkpreview "https://redis.io/docs/latest/develop/data-types/probabilistic/hyperloglogs/" %}
+{% linkpreview "https://redis.io/docs/latest/develop/programmability/eval-intro/" %}

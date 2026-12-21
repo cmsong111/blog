@@ -155,3 +155,6 @@ Kotlin 쪽에서는 `synchronized` 블록 안에서 `delay()` 같은 중단 함�
 - [ ] 블로킹 JDBC·HTTP 호출을 `Dispatchers.Default`가 아닌 VT Dispatcher 또는 `Dispatchers.IO`에서 실행하는가?
 - [ ] `@Transactional`은 블로킹 함수에 두고 Dispatcher 전환을 트랜잭션 경계 밖에서 하는가?
 - [ ] `MDCContext()`로 요청 ID가 로그에 유지되는지, Pinning 이벤트가 없는지 확인했는가?
+
+{% linkpreview "https://docs.spring.io/spring-framework/reference/languages/kotlin/coroutines.html" %}
+{% linkpreview "https://docs.oracle.com/en/java/javase/21/core/virtual-threads.html" %}

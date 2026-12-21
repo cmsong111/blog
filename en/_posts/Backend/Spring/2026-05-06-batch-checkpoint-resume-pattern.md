@@ -35,6 +35,13 @@ To solve all four problems without pulling in a heavyweight batch framework, I c
 ![Admin job dashboard showing the Resume action and saved JSON checkpoint](/assets/images/2026-05-06/admin-jobs-resume-button.png)
 _Figure 1. The admin job dashboard (`/admin/jobs`). After processing 150 records and stopping safely, the saved JSON checkpoint (`page=42`, 68 items remaining) is ready for an immediate Resume._
 
+| Criterion | Custom JSON Checkpoint (`REQUIRES_NEW`) | Spring Batch `JobRepository` (`ExecutionContext`) |
+| :--- | :--- | :--- |
+| Checkpoint granularity | Current page + exact remaining serials (`pending`) | Step-level `ExecutionContext` key-value + chunk offset |
+| Transaction scope | Short per-item commit after HTTP call finishes | Chunk-oriented batch transaction (N items) |
+| Mid-page resume | Resumes at item #36 of page 42 without re-fetching | Requires custom `ItemStreamReader` state tracking |
+| Schema & admin control | Two columns on `job_settings` and `job_runs` | 9 `BATCH_*` tables and `JobParameters` conventions |
+
 ---
 
 ## Modeling the checkpoint cursor as a JSON state machine
@@ -71,17 +78,13 @@ The state machine advances through four predictable transitions:
 4. **Mark completion**: Once `lastPage == true` and the final item in `pending` finishes, set `done = true`.
 
 ```mermaid
-stateDiagram-v2
-    [*] --> Idle: Waiting for trigger
-    Idle --> FetchPage: pending is empty
-    FetchPage --> FetchPage: Fill 100 items & page++
-    FetchPage --> ConsumeItem: Pop pending.first()
-    ConsumeItem --> SaveAndCommit: Item Tx (REQUIRES_NEW) succeeds
-    SaveAndCommit --> ConsumeItem: Drop item & save checkpoint
-    ConsumeItem --> RollbackAndSkip: Parse or DB error
-    RollbackAndSkip --> ConsumeItem: Log error & drop item
-    ConsumeItem --> Complete: lastPage=true & pending empty
-    Complete --> [*]: Done (done=true)
+flowchart TD
+    A["Start / restore cursor"] --> B{"Is pending list\nempty?"}
+    B -->|"Yes"| C["Call list API\nfill 100 serials & page++"]
+    C --> D["Pop pending.first()\ncall detail API"]
+    B -->|"No"| D
+    D --> E["REQUIRES_NEW commit\nsave pending.drop(1) cursor"]
+    E -.->|"lastPage && empty"| F["Mark done = true"]
 ```
 
 ---
@@ -283,30 +286,16 @@ class JobStateStore(
 ```
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    actor Batch as JudgmentCollectionJobs
-    participant Context as JobContext
-    participant Store as JobStateStore (REQUIRES_NEW)
-    participant DB as PostgreSQL
-    Batch->>Context: processResult("prec:214589", nextCursor, action)
-    Context->>Context: check() lease & cancel flag
-    Context->>Store: recordResult(runId, itemKey, nextCursor)
-    activate Store
-    Note over Store,DB: Start isolated Tx-Item
-    alt Parse or domain error
-        Note over Store: Domain entity write skipped
-        Store->>DB: INSERT job_run_errors
-        Store->>DB: UPDATE job_runs & job_settings
-    else Domain save succeeds
-        Store->>DB: INSERT raw_judgments & domain row
-        Store->>DB: UPDATE job_runs & job_settings
-    end
-    Note over Store,DB: Commit Tx-Item
-    deactivate Store
-    Store-->>Context: return (error == null)
-    Context-->>Batch: Continue to next item
+flowchart TD
+    A["JobContext.processResult()"] --> B["context.check()\nverify lease & cancel flag"]
+    B --> C["JobStateStore.recordResult()\nstart REQUIRES_NEW Tx"]
+    C --> D{"action() returned\nerror string?"}
+    D -->|"null (success)"| E["Save domain row + successCount++\ncommit updated checkpoint"]
+    D -.->|"error string"| F["Skip domain write + job_run_errors\nfailureCount++ & commit cursor"]
 ```
+
+> **Operational warning**: `JobStateStore.recordResult()` opens a separate database connection via `Propagation.REQUIRES_NEW`. Never annotate the outer `collect()` loop with `@Transactional`—holding an outer connection while requesting a second one inside the loop can deadlock HikariCP under concurrency. Likewise, keep recoverable parse or validation failures as returned error strings from `action()` rather than uncaught exceptions so the `job_run_errors` row and cursor advance commit atomically.
+{: .prompt-warning }
 
 With this boundary in place, a single broken upstream payload never crashes the job or traps the scheduler in an infinite retry loop. The bad item gets logged to `job_run_errors`, the cursor advances past it, and the remaining items finish normally.
 
@@ -490,7 +479,12 @@ This lightweight pattern is a great fit for sequential external API ingestion wh
 
 Before deploying a JSON checkpoint state machine to production, verify these four points:
 
-- **Keep external I/O outside `@Transactional`**: Never call `client.detail(...)` inside a database transaction. Open the short `REQUIRES_NEW` transaction only after the HTTP response arrives so HikariCP connections don't stall.
-- **Make domain writes idempotent**: A crash right after an external call or a duplicate delivery can still replay an item. Back every domain write with a unique index or `ON CONFLICT DO UPDATE`.
-- **Cap cursor payload size**: Keep the cursor focused on page numbers and IDs, and add defensive truncation for any optional metadata fields.
-- **Lock `job_settings` on state updates**: Pessimistic locking (`lockByName`) ensures a cancelled or lease-expired worker can never overwrite a newer run's checkpoint.
+- [ ] External HTTP calls (`client.detail(...)`) stay outside `@Transactional`, with short `REQUIRES_NEW` commits wrapping only DB writes
+- [ ] Domain writes are idempotent via a unique index or `ON CONFLICT DO UPDATE` in case a crash replays an item
+- [ ] Cursor JSON holds only page numbers and IDs, with defensive truncation before hitting the 10,000-character column cap
+- [ ] `job_settings` uses pessimistic locking (`lockByName`) on state updates so a cancelled or expired worker can't overwrite a newer checkpoint
+
+### References
+
+{% linkpreview "https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/tx-propagation.html" %}
+{% linkpreview "https://docs.spring.io/spring-batch/reference/index.html" %}

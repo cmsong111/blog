@@ -15,13 +15,21 @@ image:
 > Tested with Spring Boot 3.4, Kotlin 2.1, PostgreSQL 17, and Redis 7.
 {: .prompt-info }
 
-## The local DX dilemma
+## 1. The local DX dilemma
 
-While building a legal-judgment ingestion and summary backend (`demo-backend-server`), local development ran into two recurring friction points.
+While building a legal-judgment ingestion and summary backend (`demo-backend-server`), local development ran into two recurring friction points that slowed down onboarding and daily restarts.
 
-First, infrastructure lived outside the app lifecycle. Running the server required PostgreSQL 17 and Redis 7, so every reboot or fresh clone meant remembering `docker compose up -d` before hitting `Connection refused`.
+### 1.1 Separated infrastructure lifecycle
 
-Second, `ddl-auto` forced an ugly trade-off between preserving local data and having sample data ready:
+Running the server requires **PostgreSQL 17** for relational data and **Redis 7** for distributed locks and session caching. Before integrating Docker Compose directly into Spring Boot, every developer had to manage containers manually:
+
+1. Open a separate terminal tab and run `docker compose up -d` before starting the JVM.
+2. After a laptop reboot or branch switch, hit `Connection refused` on startup and only then realize the containers were stopped.
+3. Debug local port collisions (`5432`, `6379`) or mismatched credentials between `.env` files and `application-dev.yaml`.
+
+### 1.2 The `ddl-auto` vs. seed data trap
+
+Even worse, Hibernate's `ddl-auto` forced a painful trade-off between preserving locally collected records and having sample data ready on a fresh clone:
 
 | Strategy | Upside | Breaking point |
 | :--- | :--- | :--- |
@@ -36,27 +44,25 @@ _Figure 1. `./gradlew bootRun` detecting `docker-compose.yaml`, starting Postgre
 
 ---
 
-## Startup lifecycle overview
+## 2. Startup lifecycle overview
 
-The `spring-boot-docker-compose` module delays bean initialization until container healthchecks pass, Hibernate applies schema updates, and a single PL/pgSQL `DO` block decides whether to seed or exit early.
+The `spring-boot-docker-compose` module delays bean initialization until container healthchecks pass, injects dynamic connection properties, lets Hibernate apply schema updates, and hands idempotency checks to a single PostgreSQL PL/pgSQL `DO` block.
 
 ```mermaid
 flowchart TD
-    Start["./gradlew bootRun (dev profile)"] --> Compose["DockerComposeLifecycleManager<br/>runs docker compose up -d"]
-    Compose --> Health{"Healthchecks pass?<br/>(pg_isready, redis-cli ping)"}
-    Health -->|"Healthy"| JPA["Inject ConnectionDetails<br/>and run Hibernate ddl-auto: update"]
+    Compose["./gradlew bootRun<br/>Docker Compose up + Healthcheck"] -->|"Healthy"| JPA["Inject ConnectionDetails and<br/>run Hibernate ddl-auto: update"]
     JPA --> Seed{"PL/pgSQL DO block:<br/>Anchor seed user exists?"}
     Seed -->|"Yes (restart)"| Skip["RETURN early (3 ms)"]
-    Seed -->|"No (fresh volume)"| Insert["Insert sample users, judges, posts"]
-    Skip --> Admin["DevAdminInitializer + Tomcat ready"]
-    Insert --> Admin
+    Seed -->|"No (fresh volume)"| Insert["Insert sample users, judges, comments"]
+    Skip --> Ready["DevAdminInitializer + Tomcat ready"]
+    Insert --> Ready
 ```
 
 ---
 
-## Step 1: Wire up `spring-boot-docker-compose`
+## 3. Step 1: Wire up `spring-boot-docker-compose`
 
-Add `spring-boot-docker-compose` under `developmentOnly` in `build.gradle.kts` so it never ships inside your production JAR:
+Since Spring Boot 3.1, the `spring-boot-docker-compose` module ties container lifecycle management directly to local application startup. Add it under `developmentOnly` in `build.gradle.kts` so Gradle excludes it from the production JAR:
 
 ```kotlin
 // build.gradle.kts
@@ -111,7 +117,7 @@ volumes:
   redis-data:
 ```
 
-Once both services report healthy, Spring Boot's `PostgresDockerComposeConnectionDetailsFactory` and `RedisDockerComposeConnectionDetailsFactory` inspect the container port mappings and credentials and register `ConnectionDetails` automatically—overriding any default `localhost` placeholders in `application.yaml`.
+Once both services report healthy, Spring Boot's `PostgresDockerComposeConnectionDetailsFactory` and `RedisDockerComposeConnectionDetailsFactory` read the mapped host ports and environment credentials directly from Docker and register `ConnectionDetails` beans automatically. That means default `localhost` placeholders in `application.yaml` are overridden without duplicating secrets or hardcoding ephemeral ports across machines.
 
 ![Docker Desktop showing PostgreSQL 17 and Redis 7 containers running](/assets/images/2026-05-19/docker-desktop-postgres-redis-running.png)
 _Figure 2. PostgreSQL 17 and Redis 7 containers started automatically by Spring Boot in Docker Desktop._
@@ -121,7 +127,7 @@ _Figure 2. PostgreSQL 17 and Redis 7 containers started automatically by Spring 
 
 ---
 
-## Step 2: Idempotent seeding under `ddl-auto: update`
+## 4. Step 2: Idempotent seeding under `ddl-auto: update`
 
 Configure `application-dev.yaml` to defer SQL initialization until Hibernate finishes updating tables, point to a dev-only seed file, and override the default statement separator:
 
@@ -200,13 +206,15 @@ END
 $seed$;
 ```
 
-Never hardcode numeric `id = 1, 2, 3` values into `IDENTITY` or `BIGSERIAL` tables. Hardcoded IDs bypass the backing sequence, causing the next Hibernate `save()` to generate `id = 1` and crash with a primary-key conflict. Joining on a natural key like `case_number` keeps sequences aligned.
+Never hardcode numeric `id = 1, 2, 3` values into `IDENTITY` or `BIGSERIAL` tables. Hardcoded IDs bypass the backing PostgreSQL sequence, so the internal counter stays at `1`. As soon as Hibernate calls `save()` for a new entity, PostgreSQL assigns `id = 1` and fails with a primary-key violation. By fixing deterministic UUIDv7 keys on `users` and resolving auto-increment foreign keys (`articles`, `judgments`) through natural-key joins on `case_number`, every sequence stays synchronized with actual row counts.
 
 ---
 
-## Step 3: Separating admin account setup (`DevAdminInitializer`)
+## 5. Step 3: Separating admin account setup (`DevAdminInitializer`)
 
-Plain SQL works for static fixtures, but admin accounts need the app's configured `PasswordEncoder` (BCrypt) and domain role rules. An `ApplicationRunner` scoped to `@Profile("dev")` handles that cleanly and stays idempotent via `existsByEmail`:
+Plain SQL works well for static fixtures, but admin accounts require the application's configured `PasswordEncoder` (BCrypt) and domain role rules. Hardcoding BCrypt hashes in SQL files risks salt or strength mismatches whenever security config changes, and storing plaintext passwords in version control is a non-starter.
+
+An `ApplicationRunner` scoped strictly to `@Profile("dev")` solves both issues cleanly. It injects `PasswordEncoder` at startup and stays idempotent on every restart via `existsByEmail(email)`:
 
 ```kotlin
 // src/main/kotlin/com/example/server/config/DevAdminInitializer.kt
@@ -254,33 +262,56 @@ class DevAdminInitializer(
 
 ---
 
-## Verification and caveats
+## 6. Verification and clean local reset
 
-On a fresh volume (`docker compose down -v`), `./gradlew bootRun` starts both containers, creates the schema, runs `seed-dev.sql`, and registers the dev admin account. On every subsequent restart, the `IF EXISTS ... RETURN` guard finishes in **3 ms** with zero duplicate-key errors, while preserving all locally collected records.
+After wiring all three layers, I verified both cold-start provisioning and warm restarts against the local Docker Compose stack:
+
+1. **First boot (after `docker compose down -v`)**: Spring Boot starts PostgreSQL 17 and Redis 7, waits until both healthchecks pass, runs Hibernate `ddl-auto: update` to create the tables, executes `seed-dev.sql` to populate 10 sample users, judges, rulings, and comments, and lets `DevAdminInitializer` create `admin@example.com`.
+2. **Subsequent restarts**: Both containers are already `healthy`, so Spring Boot connects immediately. `seed-dev.sql` runs, hits `IF EXISTS (...) THEN RETURN;`, and exits in **3 ms** with zero duplicate-key errors. The full application boots in roughly two seconds while preserving every locally collected record.
 
 ![PL/pgSQL DO block execution log and psql row count verification](/assets/images/2026-05-19/idempotent-seed-sql-execution-log.png)
 _Figure 3. Restart log showing the idempotent `DO` block exiting in 3 ms alongside `psql` row counts confirming no duplicate rows._
 
-To reset the local database completely after major schema changes:
+Whenever you make breaking schema changes or want a clean slate locally, wipe the Docker volumes and let the next boot rebuild everything:
 
 ```bash
 docker compose down -v
 ./gradlew bootRun --args='--spring.profiles.active=dev'
 ```
 
-> **When not to use `ddl-auto: update` + `seed-dev.sql`**  
-> Keep this pattern strictly inside your `dev` profile. In staging and production, `ddl-auto: update` can't safely handle column renames, non-null backfills, or rollbacks—use Flyway or Liquibase migrations instead. Also note that `DO $seed$` blocks are PostgreSQL-specific and won't run against an H2 test database.
+---
+
+## 7. Trade-offs, operational pitfalls, and checklist
+
+Automating container startup and idempotent seeding removes daily setup friction across the whole team:
+
+| Dimension | Before | After |
+| :--- | :--- | :--- |
+| **Container startup** | Manual `docker compose up` in a separate terminal | Automatic startup + healthcheck wait on `./gradlew bootRun` |
+| **Connection config** | Manual ports, JDBC URL, and Redis credentials | Dynamic `ConnectionDetails` injection from Docker |
+| **Local data retention** | Wiped on restart under `ddl-auto: create` | Preserved across restarts under `ddl-auto: update` |
+| **Seed data loading** | Duplicate-key crashes or empty DB on fresh clone | Single-run idempotent PL/pgSQL `DO` block |
+| **Full local reset** | Multi-step manual cleanup scripts | Single command (`docker compose down -v`) |
+
+### When not to use this pattern
+
+Pairing `ddl-auto: update` with a PL/pgSQL `DO` seed block is designed strictly for local `dev` profiles before or alongside formal migrations. **Do not use it in staging or production**: `ddl-auto: update` cannot safely express column renames, non-null backfills, or rollbacks—use Flyway or Liquibase for versioned schema migrations instead. Also keep in mind that `DO $seed$` is PostgreSQL-specific and will fail if your slice tests run against an H2 in-memory database.
+
+> **Operational pitfall: leaking dev seed config into shared profiles or production JARs**  
+> Naming the seed file `data.sql` or placing `spring.sql.init.mode: always` in the shared `application.yaml` causes Spring Boot to execute dev fixtures during integration tests or production deploys. Keep `data-locations` scoped exclusively to `application-dev.yaml`, and keep `spring-boot-docker-compose` under `developmentOnly` so container hooks never ship inside production artifacts.
 {: .prompt-warning }
 
-## Checklist
+### Production checklist
 
-- [ ] Scope `spring-boot-docker-compose` to `developmentOnly`.
-- [ ] Add `healthcheck` blocks for every service in `docker-compose.yaml`.
-- [ ] Set both `defer-datasource-initialization: true` and a custom `spring.sql.init.separator` for PL/pgSQL `DO` blocks.
-- [ ] Resolve `IDENTITY` foreign keys via natural-key joins instead of hardcoded numeric IDs.
+- [ ] **Scope the dependency properly**: Declare `spring-boot-docker-compose` under `developmentOnly` so it never ships in the production JAR.
+- [ ] **Define healthchecks for every service**: Add `healthcheck` blocks in `docker-compose.yaml` for PostgreSQL and Redis so HikariCP never connects mid-boot.
+- [ ] **Defer init and override the separator**: Set both `defer-datasource-initialization: true` and a custom `spring.sql.init.separator` in `application-dev.yaml` for PL/pgSQL `DO` blocks.
+- [ ] **Protect `IDENTITY` sequences**: Resolve auto-increment foreign keys via natural-key joins instead of hardcoded numeric IDs.
 
-## References
+### References
 
-- [Spring Boot Reference: Docker Compose Support](https://docs.spring.io/spring-boot/reference/features/dev-services.html#features.dev-services.docker-compose)
-- [PostgreSQL Documentation: `DO` Statement](https://www.postgresql.org/docs/current/sql-do.html)
-- [PostgreSQL Documentation: Structure of PL/pgSQL](https://www.postgresql.org/docs/current/plpgsql-structure.html)
+{% linkpreview "https://docs.spring.io/spring-boot/reference/features/dev-services.html#features.dev-services.docker-compose" %}
+
+{% linkpreview "https://www.postgresql.org/docs/current/sql-do.html" %}
+
+{% linkpreview "https://www.postgresql.org/docs/current/plpgsql-structure.html" %}

@@ -190,12 +190,12 @@ docker logs order-api --tail 1 | jq '{msg: .message, traceId, spanId, orderId}'
 }
 ```
 
-When logs travel through the OTLP path into Loki, `trace_id` and `span_id` are stored as structured metadata rather than high-cardinality stream labels. In Grafana Explore, a query like `{service_name="order-api"} | trace_id="4bf92f3577b34da6a3ce929d0e0e4736"` filters down to every log line emitted during that exact request.
+When logs travel through the OTLP path into Loki, `trace_id` and `span_id` are stored as structured metadata rather than indexed stream labels. Promoting high-cardinality per-request IDs to stream labels blows up Loki's index chunks and memory usage; keeping them in structured metadata lets Loki narrow the search using low-cardinality labels like `service_name` first, then filter down to the exact trace efficiently. In Grafana Explore, a query like `{service_name="order-api"} | trace_id="4bf92f3577b34da6a3ce929d0e0e4736"` pulls every log line emitted during that exact request.
 
 > The starter's default sampling probability is `0.1` (10%). Unsampled requests still get a `traceId` written to MDC, even though the trace is never exported to Tempo. When you see a `traceId` in your logs but Tempo returns nothing, sampling is almost always the reason. Keep probability at `1.0` while verifying your setup locally or in a homelab.
 {: .prompt-warning }
 
-> Work dispatched to `@Async` methods or a custom `ExecutorService` runs on a different thread where MDC is empty. If `traceId` vanishes across an async boundary, the bug isn't in your Logback or JSON config—it's missing context propagation between threads.
+> Work dispatched to `@Async` methods or a custom `ExecutorService` runs on a different thread where MDC is empty. If `traceId` vanishes across an async boundary, the bug isn't in your Logback or JSON config—it's missing context propagation between threads. I cover propagating tracing context across services, `@Async`, and virtual threads in [distributed tracing and context propagation in Spring Boot 4](/en/posts/opentelemetry-distributed-tracing-spring-boot/).
 {: .prompt-warning }
 
 ## Checklist
@@ -207,3 +207,6 @@ Turning on structured logging takes one YAML line, but reliable trace-to-log cor
 - [ ] Per-request business keys use SLF4J's `addKeyValue` instead of manual MDC writes
 - [ ] Local development stays on a human-readable console pattern with correlation IDs
 - [ ] Your team knows the sampling rate and why a logged `traceId` may not exist in Tempo when unsampled
+
+{% linkpreview "https://docs.spring.io/spring-boot/reference/features/logging.html" %}
+{% linkpreview "https://docs.micrometer.io/tracing/reference/index.html" %}

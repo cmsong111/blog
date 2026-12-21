@@ -30,6 +30,15 @@ image:
 ![관리자 작업 현황 대시보드 화면](/assets/images/2026-05-05/admin-jobs-dashboard-overview.png)
 _그림 1. 완성된 관리자 작업 현황 대시보드 화면 (`/admin/jobs`). 등록된 배치 목록, 실시간 진행률, 수동 제어(이어 실행/처음부터)를 지원합니다._
 
+| 기준 | ShedLock + DB 리스 (직접 구현) | Quartz 클러스터 | Spring Batch | Kubernetes CronJob |
+| :--- | :--- | :--- | :--- | :--- |
+| 메타데이터 스키마 | 테이블 3개 (`job_settings`, `job_runs`, `job_run_errors`) | 전용 테이블 11개 (`QRTZ_*`) | 전용 테이블 9개 (`BATCH_*`) | 별도 DB 스키마 없음 (K8s 리소스) |
+| 다중 인스턴스 중복 방지 | Redis 선점 + DB 리스 이중 펜싱 | DB 행 락 기반 클러스터링 | 별도 분산 락 조합 필요 | `concurrencyPolicy: Forbid` |
+| 긴 외부 API I/O 처리 | 항목별 `REQUIRES_NEW`로 커넥션 분리 | 작업 내부에서 직접 관리 | 청크 트랜잭션과 분리 설계 필요 | Pod 단위 격리 (기동 지연 존재) |
+| 실시간 관리자 제어·진행률 | 앱 내 `/admin/jobs`에서 즉시 변경·중단 | 별도 관리 UI 구축 필요 | Admin 도구·메타 조회 별도 구성 | `kubectl`/외부 대시보드 의존 |
+
+**언제 쓰지 말아야 하는가.** 수백만 건의 내부 DB 레코드를 파티셔닝해 병렬 청크 처리하거나, 여러 스텝이 조건 분기로 얽힌 복잡한 DAG 워크플로우가 필요하다면 Spring Batch나 전용 워크플로우 엔진을 선택하는 편이 낫습니다. 이 경량 실행기는 작업 수가 수 개~수십 개 수준이고, 외부 API·LLM 호출처럼 I/O 지연이 길며, 사내 운영 화면에서 스케줄과 중단·재개를 즉시 제어해야 할 때 적합합니다.
+
 ---
 
 ## 핵심 아키텍처: Redis ShedLock + DB Lease의 이중 안전장치
@@ -41,34 +50,12 @@ Redis 분산 락(ShedLock) 하나만 사용할 경우, 락 유효 시간(TTL)을
 따라서 저희는 **Redis ShedLock(초기 선점)**과 **DB Lease Heartbeat(심장박동 연장 및 펜싱)**의 이중 안전장치를 구축했습니다.
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    actor Scheduler as JobScheduler (Cron 발화)
-    participant Node1 as Instance Node-1
-    participant Node2 as Instance Node-2
-    participant Redis as Redis (ShedLock)
-    participant DB as PostgreSQL (JobStateStore)
-    par 동시 발화
-        Scheduler->>Node1: start("judgment-collection-job")
-        Scheduler->>Node2: start("judgment-collection-job")
-    end
-    Node1->>Redis: locks.lock("job:judgment-collection-job", lease=10m)
-    Note over Node1,Redis: 락 획득 성공 (SimpleLock 반환)
-    Node2->>Redis: locks.lock("job:judgment-collection-job", lease=10m)
-    Note over Node2,Redis: 락 획득 실패 (Optional.empty)
-    Node2-->>Scheduler: ALREADY_RUNNING 예외 반환 후 안전 종료
-    Node1->>DB: begin() -> JobRun #1042 생성 (leaseUntil = now + 10m)
-    Node1->>Node1: jobExecutor 풀에 비동기 위임
-    loop 각 항목 처리 (1 ~ N건)
-        Node1->>Node1: context.check() (중단 플래그 & 리스 만료 검증)
-        opt 리스 잔여시간 5분 미만 도달 시
-            Node1->>Redis: lock.extend(10m, Duration.ZERO)
-            Node1->>DB: states.renew(runId, now + 10m)
-        end
-        Node1->>DB: states.record(SUCCEEDED, checkpoint) [REQUIRES_NEW]
-    end
-    Node1->>DB: finish(SUCCEEDED)
-    Node1->>Redis: lock.unlock() (락 해제)
+flowchart TD
+    A["다중 인스턴스\n동시 start() 호출"] --> B{"Redis ShedLock\n선점 성공?"}
+    B -.->|"실패"| C["ALREADY_RUNNING\n즉시 종료"]
+    B -->|"성공 (lease 10m)"| D["DB JobRun 생성\njobExecutor 비동기 실행"]
+    D --> E["항목 루프: context.check()\n잔여 5분 미만 시 락·리스 연장"]
+    E --> F["항목별 REQUIRES_NEW 커밋\n완료 후 finish 및 unlock"]
 ```
 
 ### 이중 보호 원리
@@ -79,6 +66,9 @@ sequenceDiagram
 
 > Redis 락이 모종의 이유로 소실되더라도, DB 테이블에 활성 리스(`lease_until > now`)가 남아있다면 다른 인스턴스는 절대 새로운 실행을 시작할 수 없습니다.
 {: .prompt-info }
+
+> **운영 주의사항**: 개별 항목의 외부 API·LLM 호출 타임아웃은 반드시 `leaseDuration / 2`(예: 5분)보다 훨씬 짧게 잡아야 합니다. 단일 호출이 리스 갱신 시점(`context.check()`)보다 오래 블로킹되면 리스가 만료되어 다른 노드가 좀비 작업을 회수하고 새 실행을 시작할 수 있습니다. 또한 `RedisLockProvider`에 `safeUpdate(true)`를 켜 두어 다른 인스턴스가 새로 획득한 락을 구버전 워커가 실수로 해제하지 못하도록 막아야 합니다.
+{: .prompt-warning }
 
 ---
 
@@ -429,11 +419,14 @@ _그림 3. 다중 인스턴스 동시 발화 테스트 콘솔 로그. Node-1이 
 
 ## 정리
 
-Spring Batch를 걷어내고 **Redis ShedLock + DB Lease 기반의 경량 실행기**를 도입함으로써 다음과 같은 실질적인 성과를 얻을 수 있었습니다:
+Spring Batch를 걷어내고 **Redis ShedLock + DB Lease 기반의 경량 실행기**를 도입한 뒤, 운영 환경에 적용하기 전 반드시 점검해야 할 항목을 정리합니다.
 
-1. **간결한 아키텍처**: 9개 이상의 Spring Batch 메타데이터 테이블 대신, 단 3개의 엔티티(`JobSetting`, `JobRun`, `JobRunError`)만으로 배치의 전체 라이프사이클을 완벽히 제어할 수 있었습니다.
-2. **다중 인스턴스 무결성**: Redis 분산 락(빠른 선점)과 PostgreSQL 리스(심장박동 연장 및 좀비 프로세스 펜싱)를 조합하여, 인스턴스가 몇 개로 스케일 아웃되든 단 1개의 노드만 안전하게 작업을 수행합니다.
-3. **운영 편의성 극대화**: 웹 관리자 대시보드에서 무중단 cron 변경, 실시간 진행률(%) 확인, 실패 항목 개별 조회, 안전한 중단(CANCELLED) 및 이어 실행(RESUME)을 손쉽게 조작할 수 있게 되었습니다.
-4. **커넥션 풀 보호**: 청크 트랜잭션 대신 아이템 단위 `REQUIRES_NEW` 트랜잭션을 적용하여, 네트워크 지연이 심한 외부 API 호출 중에도 DB 커넥션을 붙잡고 있지 않도록 격리했습니다.
+- [ ] 9개 이상의 프레임워크 테이블 대신 최소 엔티티(`JobSetting`, `JobRun`, `JobRunError`)로 스케줄·진행률·오류 이력을 분리했는가
+- [ ] Redis `safeUpdate(true)`와 DB `lease_until` 심장박동 갱신을 결합해 좀비 작업 회수와 펜싱을 보장했는가
+- [ ] 전용 `ThreadPoolTaskExecutor`에 `queueCapacity = 0`을 두어 웹 요청 스레드 고갈과 지연 실행을 차단했는가
+- [ ] 항목별 외부 호출 타임아웃을 `leaseDuration / 2`보다 짧게 두고, DB 기록은 `REQUIRES_NEW`로 외부 I/O와 분리했는가
 
-엔터프라이즈급의 복잡한 멀티 스텝 체이닝이나 대규모 파티셔닝이 필수적인 도메인이 아니라면, 이처럼 분산 락과 짧은 트랜잭션을 기반으로 한 경량 Job Runner 구조를 적극 추천합니다.
+### 참고 자료
+
+{% linkpreview "https://github.com/lukas-krecan/ShedLock" %}
+{% linkpreview "https://docs.spring.io/spring-framework/reference/integration/scheduling.html" %}

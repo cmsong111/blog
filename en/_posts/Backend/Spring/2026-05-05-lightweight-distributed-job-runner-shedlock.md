@@ -30,8 +30,14 @@ The alternative was straightforward: **claim the distributed lock fast in Redis 
 ![Admin jobs dashboard showing registered batch jobs, live progress, and resume/restart controls](/assets/images/2026-05-05/admin-jobs-dashboard-overview.png)
 _Figure 1. Admin jobs dashboard (`/admin/jobs`) displaying registered jobs, live progress, and manual Resume/Restart triggers._
 
-> **When not to use a custom runner**: Stick with Spring Batch if you need complex multi-step DAG workflows, partitioned parallel chunk processing over millions of database rows, or standard Spring Batch ecosystem connectors. A lightweight runner shines specifically when jobs are I/O-heavy, moderate in count, and need tight admin UI integration.
-{: .prompt-info }
+| Criterion | ShedLock + DB Lease (Custom) | Quartz Cluster | Spring Batch | Kubernetes CronJob |
+| :--- | :--- | :--- | :--- | :--- |
+| Metadata schema | 3 tables (`job_settings`, `job_runs`, `job_run_errors`) | 11 tables (`QRTZ_*`) | 9 tables (`BATCH_*`) | None in app DB (K8s objects) |
+| Multi-instance mutual exclusion | Redis claim + DB lease fencing | DB row-lock clustering | Requires external lock layer | `concurrencyPolicy: Forbid` |
+| Long external API I/O | Per-item `REQUIRES_NEW` outside HTTP calls | Managed manually in job code | Needs care to keep I/O out of chunk Tx | Pod-level isolation (cold-start lag) |
+| Live admin UI & cancellation | Built into `/admin/jobs` | Requires separate admin UI | Separate tooling or custom queries | Relies on `kubectl` or cluster UI |
+
+**When not to use it.** Stick with Spring Batch or a dedicated workflow engine if you need complex multi-step DAG workflows, partitioned parallel chunk processing over millions of database rows, or standard Spring Batch ecosystem readers and writers. A lightweight custom runner pays off specifically when job counts are modest, per-item external API or LLM latency is high, and operators need live cron edits, progress visibility, and graceful cancellation from the application's own admin UI.
 
 ---
 
@@ -44,34 +50,12 @@ Relying on a Redis lock TTL alone forces a bad trade-off. A long TTL blocks subs
 To eliminate both failure modes, I paired **Redis ShedLock (fast initial claim)** with a **PostgreSQL lease heartbeat (renewal and fencing)**.
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    actor Scheduler as JobScheduler (Cron Poll)
-    participant Node1 as Instance Node-1
-    participant Node2 as Instance Node-2
-    participant Redis as Redis (ShedLock)
-    participant DB as PostgreSQL (JobStateStore)
-    par Concurrent trigger
-        Scheduler->>Node1: start("judgment-collection-job")
-        Scheduler->>Node2: start("judgment-collection-job")
-    end
-    Node1->>Redis: locks.lock("job:judgment-collection-job", lease=10m)
-    Note over Node1,Redis: Lock acquired (SimpleLock)
-    Node2->>Redis: locks.lock("job:judgment-collection-job", lease=10m)
-    Note over Node2,Redis: Lock denied (Optional.empty)
-    Node2-->>Scheduler: Throw ALREADY_RUNNING & exit cleanly
-    Node1->>DB: begin() -> Create JobRun #1042 (leaseUntil = now + 10m)
-    Node1->>Node1: Dispatch async work to jobExecutor
-    loop Process items (1..N)
-        Node1->>Node1: context.check() (cancel flag & lease expiry)
-        opt Remaining lease < 5 min
-            Node1->>Redis: lock.extend(10m, Duration.ZERO)
-            Node1->>DB: states.renew(runId, now + 10m)
-        end
-        Node1->>DB: states.record(SUCCEEDED, checkpoint) [REQUIRES_NEW]
-    end
-    Node1->>DB: finish(SUCCEEDED)
-    Node1->>Redis: lock.unlock()
+flowchart TD
+    A["Multiple instances\nconcurrent start()"] --> B{"Redis ShedLock\nacquired?"}
+    B -.->|"Denied"| C["ALREADY_RUNNING\nexit cleanly"]
+    B -->|"Acquired (lease 10m)"| D["Insert DB JobRun\ndispatch to jobExecutor"]
+    D --> E["Item loop: context.check()\nextend lock & lease under 5m"]
+    E --> F["Per-item REQUIRES_NEW commit\nfinish() and unlock()"]
 ```
 
 ### How the two layers protect each other
@@ -80,6 +64,9 @@ sequenceDiagram
 2. **Database lease record**: The winning node writes a `job_runs` row with `lease_until = now + 10m`.
 3. **Heartbeat renewal**: Before every item, the loop calls `context.check()`. Once remaining lease time drops below half (5 minutes), it extends both the Redis lock and `job_runs.lease_until` by another 10 minutes.
 4. **Crash recovery and fencing**: If the worker pod dies, a 10-second polling scheduler calls `recoverExpired()` to mark stale runs as `FAILED`. Even if a paused JVM thread wakes up later after a long GC pause, `states.check()` rejects its writes because `lease_until` has expired—preventing zombie writes. (For more on keeping distributed locks aligned with DB transaction boundaries, see [my note on Redis distributed locks and transaction boundaries](/en/posts/redis-distributed-lock-transaction-boundary/).)
+
+> **Operational warning**: Keep per-item external HTTP and LLM timeouts well below `leaseDuration / 2` (5 minutes in this setup). If a single blocking call stalls longer than the renewal window, `context.check()` cannot fire in time, the lease expires, and another pod will reclaim the job while the old worker is still blocked. Also keep `safeUpdate(true)` enabled on `RedisLockProvider` so a stale worker can't accidentally unlock or extend a key already claimed by a newer instance.
+{: .prompt-warning }
 
 ---
 
@@ -148,6 +135,8 @@ class JobConfig {
     }
 }
 ```
+
+`safeUpdate(true)` tells ShedLock to verify lock ownership with a Redis Lua script before extending or releasing a key, preventing a slow worker from deleting a lock that has already moved to another pod. The `environment("demo-app:$environment")` prefix also keeps lock keys isolated when multiple environments share a Redis cluster.
 
 > Setting `queueCapacity = 0` prevents jobs from sitting silently in an in-memory queue and firing at an unexpected time later. When both worker threads are busy, Spring throws `TaskRejectedException`, which `JobRunner` converts into a clear `CAPACITY_EXCEEDED` error.
 {: .prompt-tip }
@@ -424,7 +413,14 @@ _Figure 3. Multi-instance concurrency test output: Node-1 acquires the ShedLock 
 
 ## Summary checklist
 
-- **Keep metadata minimal**: Three entities (`JobSetting`, `JobRun`, `JobRunError`) cover scheduling, progress, checkpoints, and per-item errors without 9+ framework tables.
-- **Pair Redis locks with DB leases**: Use ShedLock for fast contention rejection and PostgreSQL `lease_until` heartbeats to recover crashed pods and fence zombie workers.
-- **Isolate worker threads with `queueCapacity = 0`**: Prevent batch jobs from starving Tomcat threads or piling up silently in memory.
-- **Commit per item with `REQUIRES_NEW`**: Keep external API and LLM latency outside DB transactions and preserve progress cleanly on graceful cancellation.
+Before deploying a lightweight Redis ShedLock + PostgreSQL lease runner to production, verify these four items:
+
+- [ ] Metadata stays minimal across three entities (`JobSetting`, `JobRun`, `JobRunError`) for schedules, live progress, checkpoints, and per-item errors
+- [ ] `RedisLockProvider` runs with `safeUpdate(true)` and pairs with PostgreSQL `lease_until` heartbeats to fence zombie workers after pod crashes
+- [ ] Dedicated `ThreadPoolTaskExecutor` uses `queueCapacity = 0` so batch work never starves Tomcat threads or queues silently in memory
+- [ ] Per-item external API timeouts stay well below `leaseDuration / 2`, and DB writes commit in short `REQUIRES_NEW` transactions outside network I/O
+
+### References
+
+{% linkpreview "https://github.com/lukas-krecan/ShedLock" %}
+{% linkpreview "https://docs.spring.io/spring-framework/reference/integration/scheduling.html" %}

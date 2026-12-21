@@ -25,7 +25,9 @@ Example-based tests only verify the inputs you think to write down. Property-bas
 | Main strength | Clear executable specification; easy to read | Catches missed edge cases and input combinations |
 | On failure | Reports the hardcoded input as-is | Shrinks the failing input to a minimal counterexample |
 
-Property-based testing isn't a fit everywhere. Running a test 1,000 times against an external HTTP API or a real database will make your suite slow and flaky. It's also the wrong tool for UI copy or thin pass-through methods where you can't state a clean mathematical or logical invariant. I restrict `@Property` tests to pure calculation and decision functions with no external I/O.
+### When not to use property-based testing
+
+Property-based testing isn't a fit everywhere. Running a test 1,000 times against an external HTTP API, a real database, or disk I/O makes your suite slow and flaky. If the code under test depends on hidden non-determinism—like calling `Instant.now()` or generating random UUIDs internally—replaying a failing `seed` won't reproduce the exact failure reliably either. It's also the wrong tool for UI copy, thin CRUD pass-through methods, or logic where writing the property just duplicates the production formula line for line. I restrict `@Property` tests to pure calculation, decision, and parsing functions with no external I/O.
 
 ## Project setup
 
@@ -208,7 +210,7 @@ The second property failed immediately against the old code. Using `<=` treated 
 
 ## How generation, shrinking, and reproduction work
 
-By default, every `@Property` method runs 1,000 tries. On each try, Jqwik resolves an `Arbitrary` for every parameter and intentionally mixes edge cases—such as `0`, `1`, and range minimums or maximums—into the stream of random values.
+By default, every `@Property` method runs 1,000 tries (`tries = 1000`). On each try, Jqwik resolves an `Arbitrary` for every parameter and, under its default `EdgeCasesMode.MIXIN` strategy, intentionally mixes edge cases—such as `0`, `1`, and range minimums or maximums—into the stream of random values. If you want edge cases checked upfront before random sampling, you can switch to `EdgeCasesMode.FIRST`, or disable edge-case injection with `EdgeCasesMode.NONE` when inspecting pure random distributions.
 
 ```mermaid
 flowchart TD
@@ -221,7 +223,7 @@ flowchart TD
 
 Shrinking works because Jqwik records how each value was constructed, then walks those steps backward to test simpler values while verifying that the property still fails. Because `TimeSlot` was built with `combine`, Jqwik shrinks both `start` and `length` independently and produces a minimal composite object. The default `ShrinkingMode.BOUNDED` caps shrinking at 10 seconds and reports the smallest counterexample found within that budget.
 
-Every failure report prints the random `seed` used for that run. Under the default `AfterFailureMode.SAMPLE_FIRST`, your very next test run replays the last failing sample first, so you get instant feedback after fixing the bug. To reproduce a failure on another machine, pass the reported value into `@Property(seed = "...")`.
+Every failure report prints the random `seed` used for that run. Under the default `AfterFailureMode.SAMPLE_FIRST`, your very next test run replays the last failing sample first, so you get instant feedback right after fixing the bug. To reproduce a failure on another developer's machine or in CI, pass the reported value into `@Property(seed = "...")`. Whenever you introduce a new generator, it's also worth inspecting its output distribution with `Statistics.collect`: a generator that accidentally spends 95% of its tries on trivial cases (like empty lists or evenly divisible totals) gives you green runs without actually stressing the interesting paths.
 
 > Overusing `filter` on an `Arbitrary` causes Jqwik to throw `TooManyFilterMissesException` when it can't generate enough valid samples. Also watch out for a Kotlin import collision: importing `net.jqwik.api.constraints.IntRange` clashes with `kotlin.ranges.IntRange`, so I prefer expressing integer ranges in `@Provide` methods with `Int.any(1..30)` instead.
 {: .prompt-warning }
@@ -235,3 +237,7 @@ Property-based testing didn't replace our example-based tests—it covered the i
 - [ ] Verify generated input distribution with `Statistics.collect`.
 - [ ] Align JUnit Jupiter and Jqwik on the same JUnit Platform version.
 - [ ] Capture the reported `seed` and shrunk counterexample as a permanent `@Example` regression test.
+
+{% linkpreview "https://jqwik.net/docs/current/user-guide.html" %}
+
+{% linkpreview "https://github.com/jqwik-team/jqwik" %}

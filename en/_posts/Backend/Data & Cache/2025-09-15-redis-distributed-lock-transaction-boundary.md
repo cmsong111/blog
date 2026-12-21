@@ -140,7 +140,7 @@ class StockFacade(
 }
 ```
 
-Don't put `@Transactional` on `StockFacade`. If you do, the outer transaction expands around the `try/finally` block, and you're right back to unlocking before commit.
+Don't put `@Transactional` on `StockFacade`. If you do, the outer transaction expands around the `try/finally` block, and you're right back to unlocking before commit. Keeping `StockFacade` and `StockService` as separate Spring beans also ensures `stockService.decrease()` passes through Spring's AOP proxy instead of bypassing it via self-invocation. One Redisson detail to note: omitting `leaseTime` in `tryLock(10, TimeUnit.SECONDS)` enables Redisson's watchdog (default `lockWatchdogTimeout` of 30 seconds) to renew the lock while the thread is still running, whereas passing an explicit `leaseTime` disables automatic renewal.
 
 ## Throughput comparison and selection guide
 
@@ -190,3 +190,7 @@ The spin lock posted the lowest p50 but the worst p99. Threads that just release
 - [ ] Have you defined a lock wait timeout and clear failure behavior (such as retry guidance or HTTP 429/409)?
 - [ ] When using DB locks, have you confirmed waiting threads won't exhaust the HikariCP pool?
 - [ ] Do you have a database constraint or conditional `UPDATE` as a final safeguard if the lock fails?
+
+{% linkpreview "https://redis.io/docs/latest/develop/clients/patterns/distributed-locks/" %}
+{% linkpreview "https://redisson.org/docs/data-and-services/locks-and-synchronizers/" %}
+{% linkpreview "https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/annotations.html" %}

@@ -124,26 +124,28 @@ class LawApiRequestGate(
 ```
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    participant Node1 as Instance Node-1
-    participant Node2 as Instance Node-2
-    participant Redis as Redis Gate
-    participant API as Public Open API
-    Node1->>Redis: execute(SLOT, key, 1000ms)
-    Redis-->>Node1: delay = 0ms (slot acquired)
-    Node1->>API: GET /DRF/lawSearch.do
-    Note over Node2: 200ms later
-    Node2->>Redis: execute(SLOT, key, 1000ms)
-    Redis-->>Node2: delay = 800ms (busy)
-    Node2->>Node2: Thread.sleep(800ms)
-    API-->>Node1: 200 OK
-    Node2->>Redis: execute(SLOT, key, 1000ms)
-    Redis-->>Node2: delay = 0ms (slot acquired)
-    Node2->>API: GET /DRF/lawService.do
+flowchart TD
+    REQ["Caller enters await()"] --> LUA["Redis Lua (check PTTL)"]
+    LUA -->|"ttl == 0"| CALL["SET PX and call API"]
+    LUA -->|"ttl > 0"| WAIT["Thread.sleep(ttl)"]
+    WAIT -->|"waited <= 30s"| LUA
+    WAIT -->|"waited > 30s"| FAIL["Throw LawPrecedentException"]
 ```
 
 Every call goes through `await()` first. If Redis returns `delay > 0`, the thread sleeps for that exact remainder and retries, capped at 30 seconds (`30_000`ms) so workers never hang indefinitely.
+
+### Comparing distributed rate-limiting strategies
+
+Before settling on a single-slot Redis TTL gate, I compared it against the three common distributed rate-limiting algorithms:
+
+| Strategy | Mechanism | Burst behavior | `429` cooldown propagation | Best fit |
+| :--- | :--- | :--- | :--- | :--- |
+| **Fixed window counter (`INCR` + `EXPIRE`)** | Increments per-second or per-minute counter | Up to 2x burst across window boundaries | Requires a separate cooldown key | Coarse per-minute or hourly quotas |
+| **Sliding window log (`ZSET`)** | Stores request timestamps in a sorted set | Zero boundary burst (exact) | Requires a separate cooldown key | Strict N-RPS limits when extra Redis memory is acceptable |
+| **Token bucket (Bucket4j + Redis)** | Refills tokens steadily, consumes per request | Allows short bursts up to bucket capacity | Requires custom bucket state override | High-throughput user-facing APIs (tens to hundreds of RPS) |
+| **Redis single-slot gate (`PTTL` + `SET PX`)** | One key TTL enforces minimum gap between starts | Zero burst (strictly serialized spacing) | Extends the same key TTL in 1 RTT | Strict 1–5 RPS public or batch APIs |
+
+Strict public APIs often reject two requests fired across a 1-second boundary with `429`, so fixed-window boundary bursts and token-bucket bursts work against you. A single-slot TTL key guarantees strict start-to-start spacing and doubles as the cluster-wide cooldown key.
 
 > When Redis throws a `DataAccessException`, `LawApiRequestGate` fails closed by throwing a domain exception instead of falling back to unthrottled requests. Failing open against a strict public API risks getting your IP or key banned during a brief Redis hiccup.
 {: .prompt-warning }
@@ -390,11 +392,15 @@ In production batch runs with this gate active, concurrent workers serialize cle
 
 ## Trade-offs and checklist
 
-A fixed-slot Redis gate works well for low-throughput, strict-interval APIs (1–5 RPS). **Don't use a busy-wait `Thread.sleep()` loop** on request-handling web threads for high-traffic user-facing endpoints—blocking servlet threads under load will exhaust your Tomcat pool. For high-RPS APIs, use a token-bucket algorithm or push external calls onto an async queue.
+A fixed-slot Redis gate works well for low-throughput, strict-interval APIs (1–5 RPS). **Don't use a busy-wait `Thread.sleep()` loop** on request-handling web threads for high-traffic user-facing endpoints—blocking servlet threads under load will exhaust your Tomcat pool. For high-RPS APIs, use a token-bucket algorithm with fail-fast rejection or push external calls onto an async queue.
 
 Before shipping a distributed rate limiter for a public API, check these four items:
 
-- **Make slot acquisition atomic**: Use a single Redis Lua script (`PTTL` + `SET PX`) rather than separate `GET` and `SET` calls.
-- **Propagate `429` cooldowns globally**: Extend the shared Redis TTL with `defer()` so every instance backs off together, and never shorten a longer TTL.
-- **Cap wait times and payload sizes**: Abort early when `Retry-After` exceeds your worker budget (e.g., 30s) and bound response reads with `readNBytes`.
-- **Test secret masking**: Assert `hasMessageNotContaining("OC=")` and `hasNoCause()` in CI so future refactors can't accidentally re-introduce credential leaks.
+- [ ] **Make slot acquisition atomic**: Use a single Redis Lua script (`PTTL` + `SET PX`) rather than separate `GET` and `SET` calls.
+- [ ] **Propagate `429` cooldowns globally**: Extend the shared Redis TTL with `defer()` so every instance backs off together, and never shorten a longer TTL.
+- [ ] **Cap wait times and payload sizes**: Abort early when `Retry-After` exceeds your worker budget (e.g., 30s) and bound response reads with `readNBytes`.
+- [ ] **Test secret masking**: Assert `hasMessageNotContaining("OC=")` and `hasNoCause()` in CI so future refactors can't accidentally re-introduce credential leaks.
+
+{% linkpreview "https://redis.io/docs/latest/develop/programmability/eval-intro/" %}
+
+{% linkpreview "https://docs.spring.io/spring-framework/reference/integration/rest-clients.html" %}

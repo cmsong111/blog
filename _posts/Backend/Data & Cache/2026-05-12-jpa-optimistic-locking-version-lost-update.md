@@ -70,19 +70,12 @@ sequenceDiagram
 
 ```mermaid
 flowchart TD
-    FormReq["운영자 저장 요청 (form.version 포함)"] --> S1{"1단계: 서비스 사전 검증<br>(엔티티 최신 version == form.version ?)"}
-    
-    S1 -- "불일치 (누군가 먼저 수정 완료함)" --> FastFail["BusinessException(STALE_UPDATE) 즉시 발생<br>(불필요한 UPDATE 쿼리 원천 차단)"]
-    
-    S1 -- "일치" --> DBCommit{"2단계: DB 트랜잭션 커밋<br>(JPA @Version 엔진 검증)<br>UPDATE ... WHERE version = ?"}
-    
-    DBCommit -- "행 갱신 성공 (UPDATE 1)" --> Success["정상 저장 및 목록 리다이렉트"]
-    DBCommit -- "동시 경합 실패 (UPDATE 0)" --> StaleEx["OptimisticLockingFailureException 발생"]
-    
-    FastFail --> CatchHandler["AdminEditController 공통 예외 핸들러"]
-    StaleEx --> CatchHandler
-    
-    CatchHandler --> FormRender["작성 중이던 폼 재렌더링<br>• 작성 내용(제목, 본문) 그대로 유지<br>• 최신 수정자 정보 및 경고 배너 표시<br>• 내용 복사 및 최신화 유도"]
+    Req["저장 요청 (form.version)"] --> S1{"1단계: version 사전 비교"}
+    S1 -->|"불일치 (구버전 폼)"| Catch["예외 포착\n(STALE_UPDATE / OptimisticLock)"]
+    S1 -->|"일치"| S2{"2단계: DB UPDATE\nWHERE version = ?"}
+    S2 -->|"UPDATE 1"| Ok["정상 저장 및 목록 리다이렉트"]
+    S2 -->|"UPDATE 0 (동시 경합)"| Catch
+    Catch --> Retry["작성 내용 유지 폼 재렌더링\n충돌 경고 배너 표시"]
 ```
 
 1. **1단계 서비스 레벨 사전 검증 (Fail-Fast)**: 
@@ -489,10 +482,20 @@ _그림 3. Spring Boot 실행 로그. Hibernate의 StaleObjectStateException이 
 
 | 제어 방식 | 장점 | 단점 | 실무 권장 시나리오 |
 | :--- | :--- | :--- | :--- |
-| **비관적 락 (Pessimistic Lock)** | 충돌 시 즉시 롤백 및 동시성 완전 보장 | DB 커넥션 점유 및 트랜잭션 대기 병목 | 결제 차감, 재고 소진, 실시간 티켓팅 |
-| **낙관적 락 (Optimistic Lock)** | 커넥션 낭비 없음, 높은 읽기 성능 유지 | 충돌 발생 시 수동 재시도 및 롤백 처리 필요 | **백오피스 관리자 화면**, 게시판, 블로그 포스트 |
+| **비관적 락 (Pessimistic Lock)** | 충돌 시 즉시 직렬화 및 동시성 보장 | DB 커넥션 점유 및 트랜잭션 대기 병목 | 결제 차감, 재고 소진, 실시간 티켓팅 |
+| **낙관적 락 (Optimistic Lock)** | 커넥션 낭비 없음, 높은 읽기 성능 유지 | 충돌 발생 시 수동 재시도 및 복구 처리 필요 | **백오피스 관리자 화면**, 게시판, CMS 편집 |
 
-JPA `@Version`과 폼 히든 필드를 결합하면 데이터베이스 커넥션 낭비 없이 갱신 손실(Lost Update)을 완벽히 차단할 수 있습니다. 여기에 더해 충돌 시 작성 중이던 폼 데이터를 날려버리지 않는 세심한 컨트롤러 예외 처리를 곁들인다면, 운영자의 생산성과 데이터 안전성을 모두 챙길 수 있습니다.
+**언제 낙관적 락 대신 비관적 락을 써야 하는가**: 선착순 재고 차감이나 잔액 정산처럼 초당 수백 건의 요청이 **동일한 단일 행에 집중적으로 경합**하는 환경에서는 낙관적 락을 쓰면 롤백과 재시도가 폭주해 오히려 DB 부하가 커집니다. 이런 핫스팟 행에는 비관적 락(`SELECT ... FOR UPDATE`), 원자적 조건부 UPDATE(`SET stock = stock - 1 WHERE stock >= 1`), 또는 분산 락을 선택해야 합니다.
+
+> 주의: JPQL `@Modifying` 벌크 `UPDATE` 쿼리는 영속성 컨텍스트를 우회하므로 `@Version`을 자동으로 검사하거나 증가시키지 않습니다. 또한 자식 컬렉션만 수정되는 경우에도 부모 행의 버전이 올라가지 않으므로, 벌크 쿼리에는 `SET version = version + 1`을 명시하고 자식 변경 시에는 `LockModeType.OPTIMISTIC_FORCE_INCREMENT`를 빠뜨리지 말아야 합니다.
+{: .prompt-warning }
+
+### 실무 적용 체크리스트
+
+- [ ] 공통 `BaseEntity`의 `@Version` 필드를 가변 `var`로 선언하고 기존 행 기본값을 `0`으로 맞췄는가?
+- [ ] 수정 폼의 히든 필드(REST API라면 `ETag` / `If-Match` 헤더)로 `version`을 전달해 서비스 진입 시 사전 검증하는가?
+- [ ] 자식 컬렉션이나 조인 테이블만 바뀌는 수정 메서드에 `LockModeType.OPTIMISTIC_FORCE_INCREMENT`를 적용했는가?
+- [ ] 컨트롤러에서 도메인 `STALE_UPDATE`와 `OptimisticLockingFailureException`을 모두 잡아, 작성 중이던 입력값을 유지한 채 충돌 배너를 보여주는가?
 
 ---
 

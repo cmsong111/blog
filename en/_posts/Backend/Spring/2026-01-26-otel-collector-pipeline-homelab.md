@@ -14,9 +14,9 @@ mermaid: true
 
 ## Background
 
-In our production setup at work, applications never talk directly to observability backends—every signal goes through an OpenTelemetry Collector first. At first glance, that looks like an extra hop to maintain. In practice, it pays for itself the first time you swap a storage backend or adjust a sampling policy without touching or redeploying a single service.
+In our production setup at work, applications never talk directly to observability backends—every signal goes through an OpenTelemetry Collector first. At first glance, that looks like an extra hop to maintain. In practice, it pays for itself the first time you swap a storage backend, introduce a new sampling rule, or normalize resource attributes without touching or redeploying a single service.
 
-I wanted that same architecture in my homelab. I was already [collecting homelab system metrics with Prometheus and Node Exporter](/en/posts/prometheus-node-exporter-homelab-system-metrics/) and visualizing them in Grafana. The goal here was to add a trace store (Tempo) and a log store (Loki), then unify all telemetry ingestion behind a single authenticated Collector endpoint.
+I wanted that same architecture in my homelab. I was already [collecting homelab system metrics with Prometheus and Node Exporter](/en/posts/prometheus-node-exporter-homelab-system-metrics/) and visualizing them in Grafana. Instead of configuring every Spring Boot app with separate Tempo, Loki, and Prometheus credentials, the goal here was to add Tempo for traces and Loki for logs, then unify all telemetry ingestion behind a single authenticated Collector endpoint at `otel.namju.kim`. Each application only needs to speak standard OTLP/HTTP and pass one bearer token; protocol translation, remote write formatting, and retention policies stay on the homelab side.
 
 ```mermaid
 flowchart TD
@@ -122,6 +122,12 @@ service:
 
 Separating `otlp/public` and `otlp/internal` lets services running on the same Docker host stream over gRPC without TLS overhead while external workloads go through HTTPS and bearer-token validation.
 
+Three processor settings in this file do the heavy lifting:
+
+- **`memory_limiter`**: With `limit_percentage: 80` and `spike_limit_percentage: 20`, the Collector reads the container's cgroup memory limit, starts refusing new batches at 60% soft threshold, and runs garbage collection aggressively before Docker's OOM killer steps in.
+- **`tail_sampling`**: After buffering spans for `decision_wait: 10s`, the processor evaluates all three policies with OR semantics. Any trace containing an `ERROR` status span or exceeding `1000` ms total latency is kept unconditionally, while normal traffic falls back to the 20% `probabilistic` baseline.
+- **`batch`**: Grouping up to `1024` spans or flushing every `5s` keeps downstream gRPC and HTTP write requests steady instead of sending one network call per span.
+
 ## Step 2: Tempo, Loki, and Compose setup
 
 For Tempo, a minimal local-disk backend is enough for a homelab. Starting in Tempo 2.7, the OTLP receiver binds to `localhost` by default, so you must explicitly bind `0.0.0.0:4317` or the Collector container won't be able to reach it.
@@ -201,7 +207,9 @@ networks:
     external: true
 ```
 
-Next, enable the remote write receiver on the existing Prometheus container and provision Tempo and Loki in Grafana with bidirectional trace-to-log linking. That way, inspecting a slow span in Tempo lets you jump straight to the matching logs in Loki—and vice versa.
+Next, enable the remote write receiver on the existing Prometheus container and provision Tempo and Loki in Grafana with bidirectional trace-to-log linking. Notice that only `otel-collector` attaches to both `npm-network` and `monitoring-net`; `tempo` and `loki` remain isolated on the internal `monitoring-net` with no direct exposure to the reverse proxy. Setting `block_retention: 168h` in `tempo.yaml` caps local trace storage at seven days so the homelab disk doesn't fill up silently.
+
+In Grafana, `tracesToLogsV2` lets you click a slow span in Tempo and jump straight to the matching logs in Loki filtered by `trace_id`, while Loki's `derivedFields` regex (`$${__value.raw}`) links log entries back to the corresponding Tempo trace.
 
 ```yaml
 # Add to prometheus.command in the existing monitoring stack
@@ -242,7 +250,7 @@ Because the Collector joins the `npm-network` I created in my [Cloudflare DDNS a
 - **SSL**: `*.namju.kim` wildcard certificate, Force SSL, HTTP/2 enabled
 - **Access List**: None (authentication is handled by the Collector)
 
-Bring the stack up and test both unauthenticated and authenticated requests to verify the bearer token check:
+Bring the stack up and test both unauthenticated and authenticated requests to verify the bearer token check. Sending an empty `{"resourceSpans":[]}` payload exercises TLS termination at Nginx Proxy Manager, container forwarding to port `4318`, `bearertokenauth` validation, and OTLP JSON decoding without writing dummy spans into Tempo. You can also query the `health_check` extension on internal port `13133` when debugging container startup.
 
 ```bash
 cd ~/homelab-otel && docker compose up -d
@@ -275,3 +283,9 @@ With the Collector acting as a single front door, application configs shrink to 
 - [ ] Processors run in order: `memory_limiter → tail_sampling → batch`
 - [ ] Prometheus has `--web.enable-remote-write-receiver` enabled and `resource_to_telemetry_conversion` disabled
 - [ ] Grafana's Tempo and Loki data sources link back and forth cleanly by `trace_id`
+
+### References
+
+{% linkpreview "https://opentelemetry.io/docs/collector/configuration/" %}
+{% linkpreview "https://grafana.com/docs/tempo/latest/configuration/" %}
+{% linkpreview "https://grafana.com/docs/loki/latest/send-data/otel/" %}

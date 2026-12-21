@@ -25,7 +25,11 @@ Testcontainers solves that gap by starting real Docker containers during tests a
 | `@ServiceConnection` | Auto-registers `ConnectionDetails` beans | Zero property boilerplate; type-safe | Containers not yet on Spring Boot's supported list |
 | Spring Boot Docker Compose | Driven by `compose.yaml` | Shares config with local development | Tests that need isolated, ephemeral containers |
 
-Container-backed tests aren't right for every case either. If your CI runner doesn't have Docker access, or if you're only verifying pure domain calculations, spinning up containers adds seconds of overhead for zero benefit. Keep unit tests and test slices as your fast inner loop, and reserve Testcontainers for integration tests that genuinely exercise real database or cache behavior.
+### When not to use Testcontainers or @ServiceConnection
+
+Container-backed integration tests aren't right for every suite. If your CI runners don't have access to a Docker daemon—or if Docker-in-Docker adds heavy maintenance overhead—spinning up containers on every commit becomes a bottleneck rather than a safety net. Similarly, running pure domain calculations or simple validation rules inside a container-backed test wastes several seconds of startup time for zero extra confidence. Keep plain unit tests and Spring test slices as your fast inner loop, and reserve Testcontainers for integration tests that genuinely exercise real database dialects, constraints, transaction isolation, or Redis command semantics.
+
+`@ServiceConnection` also has clear boundaries. It only works for containers that match one of Spring Boot's built-in `ContainerConnectionDetailsFactory` implementations (such as PostgreSQL, MySQL, MariaDB, MongoDB, Redis, Kafka, or RabbitMQ). If you're running a custom internal service, a third-party emulator, or a client library that doesn't yet consume a `ConnectionDetails` bean, `@ServiceConnection` won't wire it—you'll still need `@DynamicPropertySource` to inject the container's mapped host and port explicitly.
 
 ## Project setup
 
@@ -125,6 +129,8 @@ class ReservationIntegrationTest(
 
 Notice the difference between the two annotations. Spring Boot can infer PostgreSQL directly from the `PostgreSQLContainer` class type. Redis doesn't have a dedicated Testcontainers module here, so when using `GenericContainer`, you must pass `name = "redis"` so Spring Boot knows which `ConnectionDetails` factory to pick.
 
+Because singleton containers stay alive across every test class in the JVM, you have to manage **state isolation** deliberately. A `@Transactional` test on the main thread rolls back automatically, but tests running against `webEnvironment = RANDOM_PORT` commit their transactions on a separate servlet thread—and Redis never rolls back keys at all. To prevent order-dependent flakiness, clean up committed rows (for example, via a table truncation helper in `@AfterEach`) and clear Redis keys between tests that share the same singleton instance.
+
 ## How @ServiceConnection works vs. @DynamicPropertySource
 
 `@ServiceConnection` doesn't work by overwriting environment properties. Instead, Spring Boot 3.1 introduced `ConnectionDetails` abstractions—such as `JdbcConnectionDetails` and `RedisConnectionDetails`—and updated auto-configurations to prefer those beans over `spring.datasource.*` or `spring.data.redis.*` properties whenever present.
@@ -208,3 +214,7 @@ Moving integration tests to real PostgreSQL and Redis containers cost only a few
 - [ ] Specify `@ServiceConnection(name = ...)` whenever using `GenericContainer`.
 - [ ] Have all integration test classes inherit from a single base class to share one `ApplicationContext`.
 - [ ] Restrict `withReuse(true)` to local development (`bootTestRun`), never CI or automated test suites.
+
+{% linkpreview "https://docs.spring.io/spring-boot/reference/testing/testcontainers.html" %}
+
+{% linkpreview "https://java.testcontainers.org/" %}

@@ -14,9 +14,9 @@ mermaid: true
 
 ## Background
 
-When my team started building a study-room reservation service for a university project, I put `@SpringBootTest` on every test class out of habit. Once the suite crossed 60 tests, a full local run took over a minute, and the console logs showed Hibernate bootstrapping over and over again for almost every class.
+When my team started building a study-room reservation service for a university project, I put `@SpringBootTest` on every test class out of habit. With only a handful of tests, the startup cost felt negligible. Once the suite crossed 60 tests, however, a full local `./gradlew test` run took over a minute, and the console logs showed the Spring banner printing repeatedly—bootstrapping Hibernate's `SessionFactory`, running DDL generation, and initializing HikariCP connection pools from scratch for almost every class. Once local runs get that slow, people stop running the full suite before committing and wait on CI instead.
 
-Two separate issues caused the slowdown. First, controller tests were booting the entire JPA layer and database setup just to verify HTTP routing and JSON output. Second, every test class declared its own combination of `@MockBean` fields, which prevented Spring from reusing contexts it had already created. I fixed the first issue by moving layer-specific tests onto Spring Boot test slices, and I fixed the second by aligning the cache keys that Spring's TestContext framework uses.
+Two separate issues caused the slowdown. First, controller tests were booting the entire JPA layer and database setup just to verify HTTP routing, validation errors, and JSON output. Second, every test class declared its own combination of `@MockBean` fields or slice attributes, which prevented Spring from reusing contexts it had already created. I fixed the first issue by moving layer-specific tests onto Spring Boot test slices, and I fixed the second by aligning the cache keys that Spring's TestContext framework uses.
 
 ## Choosing the right test slice
 
@@ -30,7 +30,11 @@ Spring Boot ships with slice annotations that load only the auto-configurations 
 | `@JsonTest` | `ObjectMapper`, `@JsonComponent`, Jackson modules | DTO field names, date formats, null handling | Verifies serialization only, without the web layer |
 | Plain unit test | No Spring context at all | Domain calculations and pure business rules | Fastest option; always reach for this first |
 
-Test slices aren't a silver bullet. If you're putting five `@MockBean` annotations on a `@WebMvcTest` just to test service logic, you're fighting the framework—write a plain unit test with direct constructor injection instead. Likewise, `@DataJpaTest` swaps out your real database for an embedded one like H2 by default. A query that uses PostgreSQL-specific syntax or `jsonb` operators can pass or behave differently on H2 and still fail in production, so don't treat a passing `@DataJpaTest` as proof that native database queries work against your production engine.
+### When to use integration tests instead of slice tests
+
+Test slices aren't a silver bullet. If you're putting five `@MockBean` annotations on a `@WebMvcTest` just to verify service logic, you're fighting the framework—write a plain unit test with direct constructor injection instead. On the other hand, some defects only appear across layer boundaries, and those still require a full `@SpringBootTest` integration test.
+
+Reach for an integration test instead of a slice in four concrete situations. First, when verifying `@Transactional` boundaries, propagation rules like `REQUIRES_NEW`, and rollback behavior across services and repositories. Second, when testing the full HTTP pipeline with Spring Security's filter chain, a real `AuthenticationManager`, and custom `OncePerRequestFilter` beans wired together. Third, when running native SQL that depends on production engine features: `@DataJpaTest` swaps out your real database for an embedded one like H2 by default, so a query using PostgreSQL `jsonb` operators or specific lock modes can pass on H2 and still fail in production. Fourth, when catching auto-configuration conflicts or broken property bindings across modules—only booting the full context catches those early. Don't treat a green slice test as proof that cross-layer wiring or native queries work in production.
 
 ## Project setup and slice test examples
 
@@ -250,3 +254,7 @@ Test slices narrow what Spring has to boot, and cache key discipline makes sure 
 - [ ] Replace `@DirtiesContext` with transaction rollbacks or explicit test data cleanup wherever possible.
 - [ ] Monitor `missCount` periodically by enabling `org.springframework.test.context.cache: debug`.
 - [ ] Avoid relying on H2-backed `@DataJpaTest` alone to validate database-specific SQL syntax or types.
+
+{% linkpreview "https://docs.spring.io/spring-boot/reference/testing/spring-boot-applications.html" %}
+
+{% linkpreview "https://docs.spring.io/spring-framework/reference/testing/testcontext-framework/ctx-management/caching.html" %}

@@ -14,7 +14,7 @@ mermaid: true
 
 ## The problem
 
-I started with the classic `AbstractRoutingDataSource` snippet that checks `TransactionSynchronizationManager.isCurrentTransactionReadOnly()` and routes to either `"replica"` or `"primary"`:
+In read-heavy services, adding a PostgreSQL streaming replica and routing `@Transactional(readOnly = true)` methods to it is a standard way to take CPU and I/O pressure off Primary. I started with the classic `AbstractRoutingDataSource` snippet that checks `TransactionSynchronizationManager.isCurrentTransactionReadOnly()` and returns either `"replica"` or `"primary"`:
 
 ```kotlin
 // src/main/kotlin/lab/DataSourceConfig.kt
@@ -26,20 +26,20 @@ class ReplicationRoutingDataSource : AbstractRoutingDataSource() {
 }
 ```
 
-To verify which PostgreSQL node actually handled each transaction, I ran `select pg_is_in_recovery(), inet_server_addr()` inside both a read-only and a read-write transaction. A streaming replica always reports `pg_is_in_recovery() = true`. Here is what came back:
+The deceptive part of this bug is that **nothing fails**. Primary happily answers read queries, every unit and integration test stays green, and the application looks healthy until you check replica pool metrics or query the database node identity directly. To verify which PostgreSQL node actually handled each transaction, I ran `select pg_is_in_recovery(), inet_server_addr()` inside both a read-only and a read-write transaction. A hot-standby streaming replica always reports `pg_is_in_recovery() = true` and responds from its own container address (`172.19.0.3`). Here is what came back:
 
 ```text
 readOnly tx  -> Where(txReadOnly=true,  inRecovery=false, serverAddr=172.19.0.2/32)
 readWrite tx -> Where(txReadOnly=false, inRecovery=false, serverAddr=172.19.0.2/32)
 ```
 
-Inside the method body, Spring confirmed `txReadOnly=true`, yet the database connection still pointed straight at Primary (`172.19.0.2`).
+Inside the service method body, Spring confirmed `txReadOnly=true`, yet the database connection still reported `inRecovery=false` and pointed straight at Primary (`172.19.0.2`). Every read-only transaction was silently leaking to Primary.
 
 ## Why routing leaks to Primary
 
-The bug comes down to execution order inside Spring's transaction startup. When `JpaTransactionManager.doBegin()` starts a transaction, it calls `HibernateJpaDialect.beginTransaction()`, which immediately fetches a JDBC connection from the `DataSource` so it can call `connection.setReadOnly(true)`. That `getConnection()` call triggers `determineCurrentLookupKey()`.
+The bug comes down to execution order inside `AbstractPlatformTransactionManager.startTransaction()`. Spring invokes `doBegin()` first and only calls `prepareSynchronization()` afterward. When `JpaTransactionManager.doBegin()` starts a transaction, it delegates to `HibernateJpaDialect.beginTransaction()`, which immediately fetches a JDBC connection from the `DataSource` so it can call `connection.setReadOnly(true)` and disable auto-commit. That eager `getConnection()` call triggers `determineCurrentLookupKey()` before the transaction metadata is bound to thread-local storage.
 
-The catch is that Spring doesn't populate `TransactionSynchronizationManager`'s `readOnly` flag until `prepareSynchronization()` runs—**after** `doBegin()` returns. At the moment `AbstractRoutingDataSource` asks whether the transaction is read-only, the thread-local flag is still `false`, so every transaction falls back to `"primary"`.
+The catch is that Spring doesn't populate `TransactionSynchronizationManager`'s `readOnly` flag until `prepareSynchronization()` runs—**after** `doBegin()` returns. At the moment `AbstractRoutingDataSource` asks whether the transaction is read-only, the thread-local flag is still `false`, so every transaction falls back to `"primary"`. Even worse, once Hibernate binds that Primary connection to the `EntityManager` for the lifetime of the transaction, subsequent queries inside the same transaction stay pinned to Primary.
 
 ```mermaid
 sequenceDiagram
@@ -55,7 +55,7 @@ sequenceDiagram
 
 Wrapping the routing data source in `LazyConnectionDataSourceProxy` fixes the order. Instead of grabbing a real connection during `doBegin()`, the proxy returns a lightweight handle that merely records `setReadOnly` and `setAutoCommit` calls. It waits until the first SQL statement actually executes to acquire the physical connection and replay those settings. By then, `prepareSynchronization()` has already finished, so `isCurrentTransactionReadOnly()` returns `true` and routing picks the replica.
 
-Since Spring Framework 6.1.2, `LazyConnectionDataSourceProxy` also provides `setReadOnlyDataSource(...)`, letting you route read-only transactions without writing a custom `AbstractRoutingDataSource` subclass at all.
+Since Spring Framework 6.1.2, `LazyConnectionDataSourceProxy` also provides `setReadOnlyDataSource(...)`, letting you route read-only transactions without writing a custom `AbstractRoutingDataSource` subclass at all. If you only have one Primary and one Replica (or a single read endpoint behind a load balancer), `setReadOnlyDataSource` removes boilerplate completely. Keep `AbstractRoutingDataSource` when you need custom lookup keys—such as round-robin across multiple replicas, tenant-based routing, or an explicit annotation to force Primary inside a read-only flow.
 
 ## Fixing connection acquisition order
 
@@ -123,7 +123,7 @@ class DataSourceConfig {
 }
 ```
 
-Running the same service method against all three configurations confirmed the fix:
+Running the same service method against all three configurations confirmed the fix. One configuration detail worth checking alongside `LazyConnectionDataSourceProxy` is `spring.jpa.open-in-view: false`. When Open Session in View is enabled, a view or serializer executing a lazy query outside a `@Transactional` boundary acquires a connection with `isCurrentTransactionReadOnly() == false`, sending those reads back to Primary even after your routing proxy is fixed.
 
 | Configuration | `readOnly` transaction target | `readWrite` transaction target |
 | :--- | :--- | :--- |
@@ -173,3 +173,9 @@ To check the memory and latency impact of skipping dirty checking, I loaded 100,
 - [ ] Audit read-after-write flows and pin them to Primary.
 - [ ] Monitor `pg_stat_replication.replay_lag` and define an acceptable lag threshold for alerts.
 - [ ] Make "outermost transaction decides routing" part of your team's code review checklist.
+
+## References
+
+{% linkpreview "https://docs.spring.io/spring-framework/docs/current/javadoc-api/org/springframework/jdbc/datasource/LazyConnectionDataSourceProxy.html" %}
+
+{% linkpreview "https://www.postgresql.org/docs/current/warm-standby.html" %}

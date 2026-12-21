@@ -183,3 +183,6 @@ class Post(
 - [ ] 엔티티를 `data class` 대신 일반 `class`로 선언했는가?
 - [ ] `equals()`·`hashCode()`를 ID와 `Hibernate.getClass()` 기준으로 구현하고, `toString()`에서 연관관계를 제외했는가?
 - [ ] ID는 `Long? = null`, 변경 가능한 상태는 `protected set`으로 캡슐화했는가?
+
+{% linkpreview "https://kotlinlang.org/docs/all-open-plugin.html" %}
+{% linkpreview "https://kotlinlang.org/docs/no-arg-plugin.html" %}

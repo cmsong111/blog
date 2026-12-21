@@ -120,7 +120,7 @@ class TracingConfig {
 
 ### Agent 방식 설정
 
-Agent는 이미지에 jar를 넣고 환경 변수로 설정합니다. 2.x부터 기본 프로토콜이 `http/protobuf`이고, 기본 endpoint에 `/v1/traces` 같은 신호별 경로를 자동으로 붙입니다. 인증 헤더는 `.env`에서 주입하고 compose 파일에는 변수만 둡니다.
+Agent는 이미지에 jar를 넣고 환경 변수로 설정합니다. 2.x부터 기본 프로토콜이 `http/protobuf`이고, 기본 endpoint에 `/v1/traces` 같은 신호별 경로를 자동으로 붙입니다. 인증 헤더는 `.env`에서 주입하고 compose 파일에는 변수만 둡니다. 이때 `OTEL_EXPORTER_OTLP_HEADERS`는 OpenTelemetry 사양상 공백을 `%20`으로 URL 인코딩해야 헤더 파싱 오류를 피할 수 있습니다(Spring Boot YAML의 `headers` 맵은 일반 문자열을 그대로 받습니다).
 
 ```yaml
 # payment-api/docker-compose.yml
@@ -166,3 +166,6 @@ curl -s http://tempo:3200/api/traces/4bf92f3577b34da6a3ce929d0e0e4736 | jq '.bat
 - [ ] `@Async`·가상 스레드 executor에 `ContextPropagatingTaskDecorator`가 적용되는가
 - [ ] 루트 서비스의 샘플링 비율이 의도한 값이며 하위 서비스는 parent-based인가
 - [ ] endpoint 경로 규칙(속성은 전체 경로, Agent는 기본 경로)을 구분했는가
+
+{% linkpreview "https://docs.spring.io/spring-boot/reference/actuator/tracing.html" %}
+{% linkpreview "https://opentelemetry.io/docs/languages/java/intro/" %}

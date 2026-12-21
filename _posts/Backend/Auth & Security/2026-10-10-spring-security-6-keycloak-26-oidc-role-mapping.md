@@ -435,10 +435,10 @@ Location: http://localhost:18280/realms/demo-realm/protocol/openid-connect/auth?
 > Spring Security `6.4.5`는 `ApplicationContext`에 `JwtAuthenticationConverter` 빈이 하나 등록되어 있으면, 다른 체인에서 `oauth2.jwt(Customizer.withDefaults())`를 호출해도 해당 빈을 자동으로 연결합니다. 체인별로 다른 컨버터를 써야 하거나 기본 동작을 유지할 체인이 있다면 전역 `@Bean`으로 노출하지 말고 체인 내부에서 직접 인스턴스를 주입하는 편이 안전합니다.
 {: .prompt-warning }
 
-1. **`aud` 검증 누락 금지**: `spring.security.oauth2.resourceserver.jwt.audiences`를 빼두면 같은 Realm의 다른 클라이언트용으로 발급된 Access Token도 이 API를 통과할 수 있습니다. Keycloak의 `oidc-audience-mapper`와 함께 반드시 짝지어 검증합니다.
-2. **`resource_access` null 방어**: Client Role이 없는 사용자는 Keycloak이 `resource_access: null`을 내려주거나 클레임 자체를 생략합니다. 컨버터와 매퍼 모두 `null`과 타입 검사를 포함해야 합니다.
-3. **웹 세션용 ID Token / UserInfo 매퍼 확인**: `KeycloakOidcAuthoritiesMapper`는 Access Token이 아니라 `OidcUserAuthority`의 ID Token과 UserInfo 클레임을 읽습니다. 웹 체인에서 Role이 비어 있다면 Keycloak Client Scope의 `roles` 매퍼에서 `Add to ID token` 또는 `Add to userinfo` 옵션이 켜져 있는지 확인해야 합니다.
-4. **운영 인증 흐름 준수**: 로컬 테스트용 ROPC(`directAccessGrantsEnabled`)는 운영 클라이언트에서 반드시 끄고, Authorization Code + PKCE(`S256`)만 허용하도록 제한합니다.
+- [ ] **`aud` 검증 누락 금지**: `spring.security.oauth2.resourceserver.jwt.audiences`를 빼두면 같은 Realm의 다른 클라이언트용으로 발급된 Access Token도 이 API를 통과할 수 있습니다. Keycloak의 `oidc-audience-mapper`와 함께 반드시 짝지어 검증합니다.
+- [ ] **`resource_access` null 방어**: Client Role이 없는 사용자는 Keycloak이 `resource_access: null`을 내려주거나 클레임 자체를 생략합니다. 컨버터와 매퍼 모두 `null`과 타입 검사를 포함해야 합니다.
+- [ ] **웹 세션용 ID Token / UserInfo 매퍼 확인**: `KeycloakOidcAuthoritiesMapper`는 Access Token이 아니라 `OidcUserAuthority`의 ID Token과 UserInfo 클레임을 읽습니다. 웹 체인에서 Role이 비어 있다면 Keycloak Client Scope의 `roles` 매퍼에서 `Add to ID token` 또는 `Add to userinfo` 옵션이 켜져 있는지 확인해야 합니다.
+- [ ] **운영 인증 흐름 준수**: 로컬 테스트용 ROPC(`directAccessGrantsEnabled`)는 운영 클라이언트에서 반드시 끄고, Authorization Code + PKCE(`S256`)만 허용하도록 제한합니다.
 
 ### 참고 자료
 
@@ -446,4 +446,4 @@ Location: http://localhost:18280/realms/demo-realm/protocol/openid-connect/auth?
 
 {% linkpreview "https://docs.spring.io/spring-security/reference/servlet/oauth2/login/advanced.html" %}
 
-{% linkpreview "https://www.keycloak.org/docs/latest/securing_apps/" %}
+{% linkpreview "https://www.keycloak.org/securing-apps/oidc-layers" %}

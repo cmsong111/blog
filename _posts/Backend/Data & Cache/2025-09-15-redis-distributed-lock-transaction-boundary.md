@@ -140,7 +140,7 @@ class StockFacade(
 }
 ```
 
-`StockFacade`에는 `@Transactional`을 붙이지 않는 것이 핵심입니다. 여기에 붙이면 다시 락 해제가 커밋보다 앞서게 됩니다.
+`StockFacade`에는 `@Transactional`을 붙이지 않는 것이 핵심입니다. 여기에 붙이면 다시 락 해제가 커밋보다 앞서게 됩니다. 또한 `StockFacade`와 `StockService`를 별도 스프링 빈으로 분리해야 `stockService.decrease()` 호출이 스프링 AOP 프록시를 거쳐 트랜잭션이 정상 시작됩니다. Redisson `tryLock(waitTime, unit)`처럼 `leaseTime`을 생략하면 워치독(`lockWatchdogTimeout`, 기본 30초)이 작업 중 락 만료를 자동 연장하지만, `leaseTime`을 직접 지정하면 워치독이 비활성화되므로 처리 시간이 길어질 수 있는 작업에서는 이 차이를 염두에 두어야 합니다.
 
 ## 락 구현별 처리량과 선택 기준
 
@@ -190,3 +190,7 @@ class StockFacade(
 - [ ] 락 대기 타임아웃과 실패 시 응답(재시도 안내 등)을 정했는가?
 - [ ] DB 락 사용 시 대기 스레드 수가 커넥션 풀 크기를 압도하지 않는가?
 - [ ] 락이 깨져도 데이터가 망가지지 않도록 DB 조건부 UPDATE나 제약 조건을 함께 두었는가?
+
+{% linkpreview "https://redis.io/docs/latest/develop/clients/patterns/distributed-locks/" %}
+{% linkpreview "https://redisson.org/docs/data-and-services/locks-and-synchronizers/" %}
+{% linkpreview "https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/annotations.html" %}

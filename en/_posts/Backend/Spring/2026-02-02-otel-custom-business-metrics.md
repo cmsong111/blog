@@ -14,9 +14,9 @@ mermaid: true
 
 ## Background
 
-Looking back at real production incidents I've dealt with, the earliest alert wasn't always an HTTP 5xx spike. More often, a business metric—"completed payments dropped below normal"—caught the problem first. When an external payment gateway returns HTTP 200 with a failure code inside the JSON body, standard infrastructure and HTTP dashboards stay completely green.
+Looking back at real production incidents I've dealt with, the earliest alert wasn't always an HTTP 5xx spike. More often, a business metric—"completed payments dropped below normal"—caught the problem first. When an external payment gateway returns HTTP 200 with a failure code inside the JSON body, standard infrastructure and HTTP dashboards stay completely green even though customers can't finish checking out.
 
-To test a clean pattern end to end, I added custom order-domain metrics to `order-api` in my homelab. The app exports metrics over OTLP to `otel.namju.kim`, and the Collector writes them to Prometheus via remote write, reusing the exact pipeline from my [homelab OpenTelemetry Collector setup](/en/posts/otel-collector-pipeline-homelab/).
+Standard golden signals (request rate, HTTP status codes, and JVM memory) tell you whether the server process is alive, not whether domain workflows are succeeding. To test a clean instrumentation pattern end to end, I added custom order-domain metrics to `order-api` in my homelab. The app exports metrics over OTLP to `otel.namju.kim`, and the Collector writes them to Prometheus via remote write, reusing the exact pipeline from my [homelab OpenTelemetry Collector setup](/en/posts/otel-collector-pipeline-homelab/).
 
 ```mermaid
 flowchart TD
@@ -106,7 +106,12 @@ class OrderMetrics(
 }
 ```
 
-Even when you constrain tag values with Kotlin enums, another contributor can still introduce a free-form string tag later. Adding a `MeterFilter` bean enforces a hard ceiling at the registry level, and Spring Boot registers it automatically.
+Even when you constrain tag values with Kotlin enums, another contributor can still introduce a free-form string tag later. Two implementation details in `OrderMetrics` deserve explicit attention:
+
+- **Strong reference for `Gauge`**: Micrometer's `Gauge` holds a weak reference to its state object so it doesn't leak memory. Keeping `pendingOrders` (`AtomicInteger`) as a class field guarantees the garbage collector won't clear it and turn the metric into `NaN`.
+- **Explicit SLO buckets for `DistributionSummary`**: Calling `.serviceLevelObjectives(10_000.0, ...)` defines fixed KRW amount buckets that align with business tiers, avoiding unbounded default histograms.
+
+Adding a `MeterFilter` bean enforces a hard ceiling at the registry level, and Spring Boot registers it automatically. Once `payment.method` exceeds 10 distinct values on any `order.*` meter, `MeterFilter.deny()` drops additional series before they ever reach the Collector.
 
 ```kotlin
 // src/main/kotlin/kim/namju/order/metrics/MetricsGuardConfig.kt
@@ -144,6 +149,8 @@ management:
 ## Linking metrics to traces with exemplars
 
 Exemplars attach a sample `trace_id` to a histogram bucket so you can click an outlier dot on a latency graph and open the exact trace that caused it. When I checked Micrometer 1.16's OTLP registry documentation, exemplar export wasn't supported directly from the app's `Timer`. Instead, I configured the Collector's `spanmetrics` connector to derive latency histograms with exemplars directly from the `order.checkout` spans emitted by `Observation`.
+
+Notice that the `traces/spanmetrics` pipeline branches straight from the receivers with only `memory_limiter`—it intentionally bypasses `tail_sampling`. If `spanmetrics` ran after tail sampling, the derived latency histogram would be skewed toward errors and slow requests instead of reflecting 100% of checkout traffic. Listing `payment.method` under `dimensions` promotes that low-cardinality span attribute into a Prometheus label while leaving `order.id` strictly inside Tempo traces.
 
 ```yaml
 # Addition to collector/config.yaml
@@ -186,6 +193,8 @@ Prometheus keeps exemplar storage behind a feature flag, so add `--enable-featur
 
 I use three PromQL queries for the order dashboard and alert rules. Remember that `prometheusremotewrite` converts dots (`.`) to underscores and appends unit and type suffixes by default (`add_metric_suffixes`), so confirm the exact metric names in Prometheus's metric explorer before saving alerts.
 
+In the first query, Micrometer sets `error="none"` on successful observations and populates the exception class name on failures, making `error!="none"` a clean numerator for the failure ratio. In the second query, aggregating buckets with `sum by (le)` before calling `histogram_quantile(0.95, ...)` combines counts across service instances properly while keeping exemplar dots clickable when the panel's **Exemplars** toggle is enabled.
+
 ```promql
 # Checkout failure rate by payment method (alert: > 5% for 5 minutes)
 sum by (payment_method) (rate(order_checkout_milliseconds_count{error!="none"}[5m]))
@@ -216,3 +225,9 @@ Designing business metrics turned out to be less about deciding what to measure 
 - [ ] A `MeterFilter` caps the maximum number of tag values on custom metric prefixes
 - [ ] PromQL `rate()` windows are at least 4× the OTLP export `step`
 - [ ] Tail-sampling retention rules preserve the slow and error traces that your exemplars point to
+
+### References
+
+{% linkpreview "https://docs.micrometer.io/micrometer/reference/observation.html" %}
+{% linkpreview "https://docs.spring.io/spring-boot/reference/actuator/metrics.html" %}
+{% linkpreview "https://prometheus.io/docs/concepts/metric_types/" %}

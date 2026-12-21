@@ -38,7 +38,7 @@ That works fine during initial prototyping, but in a production ingestion pipeli
 flowchart TD
     A1["External API Call"] --> B1["Immediate Parse & DTO Mapping"]
     B1 --> C1["Save Domain Entity"]
-    B1 -. "Parser bug or new field" .-> D1["Full API re-fetch required (quota exhaustion & rate limits)"]
+    B1 -.->|"Parser bug or new field"| D1["Full API re-fetch (quota exhaustion)"]
 ```
 
 To break that coupling, I split **ingestion** and **transformation** into two independent stages backed by an immutable raw table.
@@ -51,19 +51,12 @@ The redesigned pipeline separates collecting bytes from interpreting them:
 
 ```mermaid
 flowchart TD
-    subgraph Phase1["Stage 1: Collection & Immutable Storage"]
-        API["External Open API"] --> Client["LawPrecedentClient"]
-        Client -->|"Raw JSON"| Import["JudgmentImportService.collect()"]
-        Import -->|"UPSERT raw payload"| RawDB[("raw_judgments\n(immutable rawJson)")]
-        RawDB -->|"Initial parse"| Parser["JudgmentParser\n(version: law-prec-v4)"]
-        Parser -->|"Success"| MainDB[("judgments\n(domain table)")]
-        Parser -.->|"Failure"| Pending["Record raw.parseError\n(keep raw payload)"]
-    end
-    subgraph Phase2["Stage 2: Zero-Quota Local Reparse"]
-        Batch["judgment-reparse Batch"] -->|"0 external calls"| RawDB
-        RawDB -->|"Re-parse with latest version"| Parser
-        Parser -->|"Idempotent update"| MainDB
-    end
+    API["External Open API"] --> Collect["JudgmentImportService.collect()"]
+    Collect -->|"UPSERT raw JSON"| RawDB[("raw_judgments\n(immutable rawJson)")]
+    RawDB -->|"Parse & cross-check"| Parser["JudgmentParser\n(law-prec-v4)"]
+    Parser -->|"Idempotent update"| MainDB[("judgments\n(domain table)")]
+    Parser -.->|"Failure"| Pending["Record parseError\n(keep raw payload)"]
+    Batch["judgment-reparse Batch"] -->|"0 external calls"| RawDB
 ```
 
 Three rules govern this pipeline:
@@ -637,13 +630,23 @@ class JudgmentImportTest : IntegrationTestSupport() {
 
 ---
 
-## Trade-offs and checklist
+## Trade-offs, operational pitfalls, and checklist
 
-Storing raw payloads adds database storage overhead—in PostgreSQL, TOAST automatically compresses large `TEXT` columns, which keeps disk usage reasonable for tens or hundreds of thousands of JSON documents. **Don't store raw payloads in your primary OLTP table** if you're ingesting multi-terabyte streaming telemetry or strict PII that requires short retention windows; in those cases, archive raw files to S3/GCS with lifecycle policies and store only the object key in PostgreSQL.
+Storing raw payloads adds database storage overhead—in PostgreSQL, TOAST (The Oversized-Attribute Storage Technique) automatically compresses large `TEXT` columns, which keeps disk usage reasonable for tens or hundreds of thousands of JSON documents. **Don't store raw payloads in your primary OLTP table** if you're ingesting multi-terabyte streaming telemetry or strict PII that requires short retention windows; in those cases, archive raw files to S3 or GCS with lifecycle policies and store only the object key in PostgreSQL.
+
+> **Operational pitfall: unexpected rollbacks and unindexed reparse scans**  
+> If an uncaught `RuntimeException` escapes `collect()` outside `JudgmentParseException`, Spring rolls back the entire transaction—including the `raw_judgments` insert—so the failing payload disappears. Keep the raw-save boundary explicit, and once `raw_judgments` grows into the hundreds of thousands of rows, add a partial index covering `(parser_version, id)` so `reparseCandidates` doesn't degrade into a full table scan.
+{: .prompt-warning }
 
 Before adopting this pattern, run through this checklist:
 
-- **Save raw JSON before parsing**: Commit the raw record even when parsing fails so every bad payload stays inspectable.
-- **Version your parser explicitly**: Bump a constant like `law-prec-v4` on every rule change so the reparse batch finds stale rows automatically.
-- **Protect human edits**: Never let an automated reparse overwrite manually curated or soft-deleted domain rows.
-- **Keep `collect()` and `reparse()` on one code path**: Sharing `parseAndApply()` guarantees that local reparses produce the exact same domain state as fresh API imports.
+- [ ] **Save raw JSON before parsing**: Commit the raw record and `parseError` even when parsing fails so every bad payload stays inspectable.
+- [ ] **Version your parser explicitly**: Bump a constant like `law-prec-v4` on every rule change so the reparse batch finds stale rows automatically.
+- [ ] **Protect human edits**: Never let an automated reparse overwrite manually curated (`MANUAL`) or soft-deleted domain rows.
+- [ ] **Keep `collect()` and `reparse()` on one code path**: Sharing `parseAndApply()` guarantees that local reparses produce the exact same domain state as fresh API imports.
+
+### References
+
+{% linkpreview "https://www.postgresql.org/docs/current/storage-toast.html" %}
+
+{% linkpreview "https://docs.spring.io/spring-data/jpa/reference/jpa/transactions.html" %}

@@ -44,7 +44,7 @@ sequenceDiagram
 
 In Spring Boot's native setup, header injection happens through `ObservationRestClientCustomizer`, which Spring automatically attaches to the auto-configured `RestClient.Builder` bean. When a client built from that builder sends an HTTP request, Micrometer starts a client Observation, and `PropagatingSenderTracingObservationHandler` uses OpenTelemetry's `TextMapPropagator` to write `traceparent`. That means if you bypass the builder and call `RestClient.create()` directly, no `traceparent` header is sent and the downstream service starts a brand-new trace. The Java Agent avoids this trap because it instruments the underlying HTTP client libraries via bytecode.
 
-Sampling decisions travel in the last bit of `trace-flags`. With the native starter, the root service makes a single head-sampling decision using `management.tracing.sampling.probability` (default `0.1`), and downstream services follow a parent-based sampler. Even if you set `payment-api` to sample 100% of traces, it won't resurrect a trace that `order-api` already marked as unsampled (`00`).
+Sampling decisions travel in the last bit of `trace-flags`. With the native starter, the root service makes a single head-sampling decision using `management.tracing.sampling.probability` (default `0.1`), and downstream services follow a parent-based sampler. Even if you set `payment-api` to sample 100% of traces, it won't resurrect a trace that `order-api` already marked as unsampled (`00`). Setting `management.tracing.propagation.produce: [W3C]` explicitly ensures outbound calls emit the standard W3C `traceparent` header consistently rather than falling back to legacy B3 headers when talking to mixed-stack services.
 
 ## Native starter vs. Java Agent
 
@@ -120,7 +120,7 @@ class TracingConfig {
 
 ### Java Agent setup
 
-For `payment-api`, I mounted the agent JAR into the container and configured it entirely through environment variables. Since Agent 2.x, the default protocol is `http/protobuf`, and the Agent automatically appends per-signal paths such as `/v1/traces` to `OTEL_EXPORTER_OTLP_ENDPOINT`. Keep the auth token in `.env` so no credentials sit in `docker-compose.yml`.
+For `payment-api`, I mounted the agent JAR into the container and configured it entirely through environment variables. Since Agent 2.x, the default protocol is `http/protobuf`, and the Agent automatically appends per-signal paths such as `/v1/traces` to `OTEL_EXPORTER_OTLP_ENDPOINT`. Keep the auth token in `.env` so no credentials sit in `docker-compose.yml`. Notice that `OTEL_EXPORTER_OTLP_HEADERS` expects URL-encoded values (such as `Bearer%20<token>`) per the OpenTelemetry environment variable specification, whereas Spring Boot's YAML `headers` map accepts plain unencoded strings directly. Mixing up that encoding difference causes silent authentication rejections at the Collector.
 
 ```yaml
 # payment-api/docker-compose.yml
@@ -149,7 +149,7 @@ docker logs payment-api 2>&1 | grep -m1 "4bf92f3577b34da6a3ce929d0e0e4736"
 curl -s http://tempo:3200/api/traces/4bf92f3577b34da6a3ce929d0e0e4736 | jq '.batches | length'
 ```
 
-When `.batches | length` returns `2` (one batch per service), both `order-api` and `payment-api` spans are linked under the same trace.
+When `.batches | length` returns `2` (one batch per service), both `order-api` and `payment-api` spans are linked under the same trace. Mounting the agent JAR read-only (`:ro`) and wiring it through `JAVA_TOOL_OPTIONS` rather than baking `-javaagent` into the `Dockerfile` entrypoint also makes it easy to toggle instrumentation on or off per environment—or upgrade the agent version—without rebuilding the application image.
 
 ## Production pitfalls and checklist
 
@@ -168,3 +168,6 @@ Before enabling distributed tracing in production, verify these five checks:
 - [ ] `@Async` and virtual-thread executors use `ContextPropagatingTaskDecorator` (and coroutines include `asContextElement()`)
 - [ ] Root services set the intended sampling rate while downstream services use parent-based sampling
 - [ ] Endpoint URLs follow each tool's path convention (full path for Spring Boot properties, base URL for the Java Agent)
+
+{% linkpreview "https://docs.spring.io/spring-boot/reference/actuator/tracing.html" %}
+{% linkpreview "https://opentelemetry.io/docs/languages/java/intro/" %}

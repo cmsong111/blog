@@ -14,14 +14,16 @@ mermaid: true
 
 ## 문제 상황
 
-가장 단순한 방법부터 확인했습니다. 구버전 앱이 `nick` 컬럼으로 쓰는 중에 아래 마이그레이션을 적용했습니다.
+가장 단순한 방법부터 확인했습니다. 롤링 배포 환경에서는 새 버전 인스턴스가 기동할 때 Flyway가 먼저 마이그레이션을 실행하지만, 로드 밸런서는 새 인스턴스의 헬스 체크가 통과하고 기존 인스턴스가 드레인(drain)될 때까지 구버전 인스턴스로 트래픽을 계속 보냅니다. 즉, 스키마 변경 직후 짧은 시간이라도 **구버전 앱(v1)과 변경된 DB 스키마가 동시에 맞물리는 구간**이 반드시 생깁니다.
+
+이 상황을 로컬에서 재현하기 위해 구버전 앱 스레드가 `nick` 컬럼을 읽고 쓰는 중에 아래의 단순 이름 변경 마이그레이션을 적용했습니다.
 
 ```sql
 -- db/naive/V2__rename_nick_to_nickname.sql
 alter table member rename column nick to nickname;
 ```
 
-마이그레이션 자체는 70ms 만에 끝났습니다. 문제는 그다음 3초였습니다. 구버전 클라이언트의 작업 742건 중 724건이 실패했습니다.
+마이그레이션 자체는 메타데이터만 수정하므로 70ms 만에 끝났습니다. 문제는 그 직후 3초 동안이었습니다. 스키마 변경이 커밋되자마자 구버전 클라이언트가 보낸 742건의 작업 중 724건이 즉시 실패했고, 변경 직전에 진입한 18건만 가까스로 통과했습니다.
 
 ```text
 phase=before-rename            ops=  1116 errors=    0
@@ -29,7 +31,7 @@ phase=after-rename(v1 running) ops=    18 errors=  724
 firstError=[V1_OLD_COLUMN] ERROR: column "nick" of relation "member" does not exist
 ```
 
-롤링 배포에서는 신버전이 다 뜰 때까지 구버전이 트래픽을 받습니다. 스키마를 먼저 바꾸면 구버전이 깨지고, 앱을 먼저 바꾸면 신버전이 깨집니다. 어느 순서로 해도 한쪽은 실패하므로 **양쪽 버전이 모두 동작하는 중간 스키마**가 필요합니다.
+순서를 반대로 바꿔 신버전 앱(v2)을 먼저 배포하고 나중에 `RENAME COLUMN`을 실행해도 결과는 같습니다. 신버전 인스턴스가 뜨자마자 아직 존재하지 않는 `nickname` 컬럼을 조회하면서 `column "nickname" of relation "member" does not exist` 오류를 쏟아내기 때문입니다. 스키마를 먼저 바꾸면 구버전이 깨지고, 앱을 먼저 바꾸면 신버전이 깨집니다. 어느 순서로 진행해도 배포 창(window) 동안 오류가 발생하므로, **구버전과 신버전이 동시에 정상 동작할 수 있는 중간 스키마**를 반드시 거쳐야 합니다.
 
 ## 원인 분석
 
@@ -172,3 +174,11 @@ class NicknameBackfill(private val jdbc: JdbcTemplate) {
 - [ ] 백필 조건이 이중 쓰기 중 어긋난 행까지 잡도록 `is distinct from`으로 되어 있는가?
 - [ ] 대형 테이블 인덱스는 `CONCURRENTLY` 단독 파일과 `transactional-lock: false`로 적용하는가?
 - [ ] Contract 전에 구 컬럼을 읽거나 쓰는 인스턴스가 하나도 없는지 확인했는가?
+
+## 참고 자료
+
+{% linkpreview "https://www.postgresql.org/docs/current/sql-altertable.html" %}
+
+{% linkpreview "https://www.postgresql.org/docs/current/sql-createindex.html" %}
+
+{% linkpreview "https://documentation.red-gate.com/fd/postgresql-277579114.html" %}

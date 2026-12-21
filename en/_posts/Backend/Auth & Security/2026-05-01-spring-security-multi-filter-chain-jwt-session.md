@@ -33,32 +33,38 @@ Spring Security solves this cleanly with **multiple `SecurityFilterChain` beans*
 
 ## Designing the filter chains with @Order and securityMatcher
 
-When an HTTP request arrives, `FilterChainProxy` walks through every registered `SecurityFilterChain` bean in `@Order` order (lower numbers first). The first chain whose `securityMatcher` matches the request URL runs, and none of the remaining chains execute.
+When an HTTP request arrives, `FilterChainProxy.getFilters(HttpServletRequest)` walks through every registered `SecurityFilterChain` bean in `@Order` order (lower numbers first). The first chain whose `securityMatcher` matches the request URL runs its own dedicated filter list, and none of the remaining chains execute.
 
 ```mermaid
 flowchart TD
-    Req["Incoming HTTP request"] --> Proxy["FilterChainProxy"]
-
-    Proxy --> C0{"@Order(0)<br/>/swagger-ui/**, /v3/api-docs/**"}
-    C0 -->|"Match"| ChainSwagger["Swagger chain<br/>(permitAll, CSRF disabled)"]
-
-    C0 -->|"No match"| C1{"@Order(1)<br/>/api/v1/auth/social/**"}
-    C1 -->|"Match"| ChainSocial["Social OAuth2 chain<br/>(cookie-based OAuth2 state)"]
-
-    C1 -->|"No match"| C2{"@Order(2)<br/>/api/**"}
-    C2 -->|"Match"| ChainApi["API chain (stateless JWT)<br/>NullSecurityContextRepository + JSON 401/403"]
-
-    C2 -->|"No match"| C3{"@Order(3)<br/>/admin/**"}
-    C3 -->|"Match"| ChainAdmin["Admin web chain (formLogin)<br/>IF_REQUIRED + changeSessionId + CSRF"]
-
-    C3 -->|"No match"| CFallback["@Order(LOWEST_PRECEDENCE)<br/>Fallback chain (denyAll except static/error/actuator)"]
+    PROXY["FilterChainProxy (@Order sequence)"] --> C0["@Order(0) /swagger-ui/** (permitAll)"]
+    PROXY --> C1["@Order(1) /api/v1/auth/social/** (OAuth2)"]
+    PROXY --> C2["@Order(2) /api/** (Stateless JWT + JSON 401)"]
+    PROXY --> C3["@Order(3) /admin/** (Session FormLogin + CSRF)"]
+    PROXY --> CF["@Order(LOWEST) Fallback (denyAll)"]
 ```
 
 Always put **narrower, more specific matchers first**. If `/api/**` had a lower `@Order` number than `/api/v1/auth/social/**`, the general API chain would intercept social login callbacks before the OAuth2 chain ever saw them.
 
+### Comparing multiple SecurityFilterChain beans against alternatives
+
+Before committing to multiple filter chains, weigh it against branching inside one chain or splitting the admin UI into a separate deployable:
+
+| Dimension | Single chain with custom branching | Multiple `SecurityFilterChain` beans | Separate Spring Boot service |
+| :--- | :--- | :--- | :--- |
+| **Session & CSRF isolation** | Fragile; custom `RequestMatcher` exclusions are easy to misconfigure | Clean; each chain builds its own filter list | Complete process and network isolation |
+| **Error handling** | Requires `DelegatingAuthenticationEntryPoint` and manual header/path checks | Independent `AuthenticationEntryPoint` and `AccessDeniedHandler` per chain | One uniform policy per application |
+| **Operational overhead** | Low (single artifact) | Low (single artifact, separate `@Configuration` classes) | High (separate CI/CD, shared domain/auth contracts) |
+| **Best fit** | Apps with only one or two exception paths | Monoliths serving both JWT APIs and session-based admin pages | Admin consoles with independent release cycles or VPN-only network boundaries |
+
+> **Production pitfall: missing `securityMatcher` and split error entry points**
+>
+> Omitting `securityMatcher(...)` on any higher-priority chain causes it to match `/**` by default and silently swallow every lower-order chain beneath it. Similarly, on the JWT API chain, wire `apiSecurityHandlers` into **both** `oauth2ResourceServer` and `exceptionHandling`—token signature or expiry failures are caught by `BearerTokenAuthenticationFilter`, whereas missing-token authorization failures flow through `ExceptionTranslationFilter`.
+{: .prompt-warning }
+
 ### Shared beans, Swagger chain, and defensive fallback chain
 
-Start by defining the shared `PasswordEncoder` and `AuthenticationManager`, along with the top-priority Swagger chain and the lowest-priority fallback chain.
+Start by defining the shared `PasswordEncoder` and `AuthenticationManager`, along with the top-priority Swagger chain and the lowest-priority fallback chain. Notice how `H2ConsoleProperties` is injected through `ObjectProvider`: the H2 console matcher is only registered when H2 console auto-configuration is active locally, so production deployments never accidentally expose `/h2-console`.
 
 ```kotlin
 // src/main/kotlin/com/example/server/security/SecurityConfig.kt
@@ -131,7 +137,7 @@ class SecurityConfig {
 
 The REST API chain has two strict goals: **zero session usage** and **JSON-only error responses**.
 
-Setting `SessionCreationPolicy.STATELESS` alone still leaves room for Spring Security to read an existing `SecurityContext` if a browser happens to send an admin session cookie on an `/api/**` request. Wiring `NullSecurityContextRepository()` explicitly prevents the chain from reading or storing any session-backed security context.
+Setting `SessionCreationPolicy.STATELESS` alone still leaves room for Spring Security to read an existing `SecurityContext` if an admin browser happens to send its `SESSION` cookie on an `/api/**` call (for instance, when testing APIs from Swagger UI in the same browser session). Wiring `NullSecurityContextRepository()` explicitly prevents the chain from reading or storing any session-backed context, and `requestCache { it.disable() }` stops Spring Security from saving rejected API URLs into a session cache for post-login replay.
 
 ```kotlin
 // src/main/kotlin/com/example/server/security/api/ApiSecurityConfig.kt
@@ -322,7 +328,7 @@ class AdminWebSecurityConfig {
 }
 ```
 
-After a successful admin login, the browser receives `Set-Cookie: SESSION=...; HttpOnly; SameSite=Lax` and redirects to `/admin/dashboard`.
+After a successful admin login, the browser receives `Set-Cookie: SESSION=...; HttpOnly; SameSite=Lax` and redirects to `/admin/dashboard`. Pairing `invalidSessionUrl("/admin/login?expired")` with explicit cookie deletion (`deleteCookies(SessionConfig.SESSION_COOKIE_NAME)`) on logout also prevents a common UX snag: if a browser keeps an expired session cookie after logout, `SessionManagementFilter` treats the next visit to `/admin/login` as an invalid session and can trigger a redirect loop unless `/admin/login` is permitted and the cookie is cleared.
 
 ![Admin login issuing an HttpOnly SameSite=Lax session cookie](/assets/images/2026-05-01/admin-login-session-cookie.png)
 _Figure 2. Admin login response setting the HttpOnly session cookie and redirecting to the dashboard._
@@ -382,7 +388,7 @@ _Figure 3. Swagger UI calling an authenticated API endpoint with a JWT Bearer to
 
 ### 2. Admin chain: login redirect and session ID rotation
 
-Unauthenticated requests to `/admin/dashboard` must redirect to `/admin/login`, and submitting valid credentials must rotate the session ID and store the authenticated principal.
+Unauthenticated requests to `/admin/dashboard` must redirect to `/admin/login`, and submitting valid credentials must rotate the session ID and store the authenticated principal. Testing both chains in the same test suite catches ordering regressions immediately—for example, if someone later adds a broad matcher that accidentally hijacks `/admin/**` or turns `/api/**` errors back into `302` redirects.
 
 ```kotlin
 // src/test/kotlin/com/example/server/security/AdminWebSecurityTest.kt
@@ -436,11 +442,15 @@ class AdminWebSecurityTest : IntegrationTestSupport() {
 
 ## Trade-offs and checklist
 
-Multiple filter chains keep a monolith simple, but they aren't always the right boundary. If your admin console grows its own deployment cadence, heavy reporting queries, or strict network isolation requirements (VPN-only access), splitting it into a separate Spring Boot service is safer than adding more security chains to the same process.
+Multiple filter chains keep a monolith simple, but they aren't always the right boundary. **Don't keep adding filter chains to one process** if your admin console develops its own deployment cadence, runs heavy reporting queries that compete with API database connections, or requires strict network-level isolation (such as VPN-only ingress). At that point, splitting the admin UI into a separate Spring Boot service is safer than maintaining a complex matrix of security matchers in one codebase.
 
 When you do keep both in one app, verify these four items before shipping:
 
-- [ ] **Order narrow matchers first**: Arrange `@Order` from most specific to broadest (`Swagger` → `OAuth Callback` → `/api/**` → `/admin/**` → `Fallback`) so broader chains never shadow narrower ones.
-- [ ] **Seal the API chain against sessions**: Pair `SessionCreationPolicy.STATELESS` with `NullSecurityContextRepository()` so admin browser cookies can't bleed into `/api/**`.
-- [ ] **Separate error handlers per chain**: Return structured JSON + `WWW-Authenticate: Bearer` on `/api/**` and HTML login redirects on `/admin/**`.
+- [ ] **Order narrow matchers first**: Arrange `@Order` from most specific to broadest (`Swagger` → `OAuth Callback` → `/api/**` → `/admin/**` → `Fallback`) and declare `securityMatcher` on every non-fallback chain so broader chains never shadow narrower ones.
+- [ ] **Seal the API chain against sessions**: Pair `SessionCreationPolicy.STATELESS` with `NullSecurityContextRepository()` and `requestCache.disable()` so admin browser cookies can't bleed into `/api/**`.
+- [ ] **Separate error handlers per chain**: Register `ApiSecurityHandlers` on both `oauth2ResourceServer` and `exceptionHandling` for JSON + `WWW-Authenticate: Bearer` on `/api/**`, and keep HTML login redirects isolated to `/admin/**`.
 - [ ] **Default to `denyAll()` in the fallback chain**: Keep an `@Order(Ordered.LOWEST_PRECEDENCE)` chain that permits only known public assets and denies every unmatched route by default.
+
+{% linkpreview "https://docs.spring.io/spring-security/reference/servlet/architecture.html" %}
+
+{% linkpreview "https://docs.spring.io/spring-security/reference/servlet/oauth2/resource-server/jwt.html" %}

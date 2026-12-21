@@ -13,17 +13,19 @@ alt_url: /posts/swagger-git-properties-commit-info/
 
 ## Why put commit metadata in Swagger UI
 
-After pushing an API change to a development or staging server, frontend and QA teammates often need to verify whether a specific commit is live and which branch is currently running. Checking GitHub Actions logs or container image tags works, but it forces everyone to leave the API documentation they already have open.
+After pushing an API change to a development or staging server, frontend and QA teammates often need to verify whether a specific commit is live and which branch is currently running. When someone files a bug report against a shared staging environment, the first five minutes often go to checking whether the server is running the latest merge or an older build. Checking GitHub Actions logs, container image tags, or SSH logs works, but it forces everyone to leave the API documentation they already have open—and not every collaborator has CI or cluster read access.
 
 Putting deployment metadata right in Swagger UI's top `Info` section removes that back-and-forth. Here is how the common options compare:
 
 | Approach | Pros | Cons |
 | :--- | :--- | :--- |
-| CI logs or container tags | Zero application code required | Slow for frontend and QA teammates to check |
+| CI logs or container tags | Zero application code required | Slow for frontend and QA teammates to check; requires CI or registry access |
 | `/actuator/info` | Fits monitoring and automated checks | Separate endpoint from the API docs |
-| Swagger UI `Info` block | Commit link and timestamp visible on the API page | Requires production gating and a test fixture |
+| Swagger UI `Info` block | Commit link, branch, and timestamp visible on the API page | Requires production gating, a test fixture, and full CI checkout |
 
-This approach works best for internal development and staging environments where teammates already live in Swagger UI. You should **not** expose commit messages, author emails, or repository URLs on public production endpoints—we'll lock that down in the production profile below.
+### When not to use this approach
+
+This pattern belongs strictly on internal development and staging servers where teammates already rely on Swagger UI. Don't surface commit messages, branch names, developer emails, or repository URLs on public-facing API docs or internet-accessible production endpoints—that leaks internal tooling and repository structure. It's also a poor fit for builds that run from exported source tarballs without a `.git` directory, or regulated environments where build metadata must stay inside private observability dashboards rather than application responses.
 
 ## Configuring gradle-git-properties and how it works
 
@@ -50,9 +52,11 @@ dependencies {
 
 With just that plugin applied, Spring Boot wires up a `GitProperties` bean automatically through three steps:
 
-1. **Build-time resource generation**: The plugin hooks its `generateGitProperties` task into `processResources`. It reads `.git` metadata and writes `build/resources/main/git.properties`.
-2. **Conditional auto-configuration**: Spring Boot's `ProjectInfoAutoConfiguration` checks `@ConditionalOnResource(resources = "${spring.info.git.location:classpath:git.properties}")`. When the file is on the classpath, it registers a `GitProperties` bean.
-3. **Automatic prefix stripping**: `GitProperties` strips the leading `git.` prefix from keys, so you can read values with calls like `gitProperties.get("commit.message.full")` or typed helpers such as `gitProperties.branch` and `gitProperties.shortCommitId`.
+1. **Build-time resource generation**: The plugin hooks its `generateGitProperties` task into Gradle's `processResources` phase. At build time, it reads branch, commit hash, commit message, timestamp, and remote URL metadata from `.git` and writes `build/resources/main/git.properties`.
+2. **Conditional auto-configuration**: Spring Boot's `ProjectInfoAutoConfiguration` evaluates `@ConditionalOnResource(resources = "${spring.info.git.location:classpath:git.properties}")`. It registers a `GitProperties` bean only when that file exists on the classpath—if the file is missing, no bean is created at all.
+3. **Automatic prefix stripping**: `GitProperties` strips the leading `git.` prefix from keys when loading the file, so you can read values with typed helpers like `gitProperties.branch`, `gitProperties.shortCommitId`, and `gitProperties.commitTime`, or look up any extra property with `gitProperties.get("commit.message.full")`.
+
+If you want finer control over what ends up inside the JAR, the plugin exposes a `gitProperties { ... }` DSL block in `build.gradle.kts`. For instance, setting `keys` lets you drop sensitive fields like `git.commit.user.email` or `git.build.host` at build time so they never reach the classpath. You can also set `failOnNoGitDirectory = false` if you need local archive builds without a `.git` folder to succeed without error.
 
 ## Wiring GitProperties into SwaggerConfig
 
@@ -146,7 +150,9 @@ class SwaggerConfig(
 }
 ```
 
-Because `gitProperties.commitTime` returns an `Instant`, convert it with `ZonedDateTime.ofInstant(...)` before formatting. Most Docker base images default to `UTC`, so either set the container's `TZ` environment variable (for example, `TZ=Asia/Seoul` or `TZ=America/New_York`) or pass an explicit `ZoneId` if your team expects local timestamps. Replacing `.git` in `remote.origin.url` with `/commit/${gitProperties.shortCommitId}` turns the commit hash into a one-click GitHub diff link.
+Because `gitProperties.commitTime` returns an `Instant`, convert it with `ZonedDateTime.ofInstant(...)` before formatting. Most Docker base images default to `UTC`, which means `ZonedDateTime.now().zone` will also resolve to `UTC`. Either set the container's `TZ` environment variable (for example, `TZ=Asia/Seoul` or `TZ=America/New_York`) or pass an explicit `ZoneId` if your team expects local timestamps.
+
+Replacing `.git` in `remote.origin.url` with `/commit/${gitProperties.shortCommitId}` turns the commit hash into a one-click GitHub diff link. Watch out for SSH remotes, though: if a developer machine or CI runner clones over SSH (`git@github.com:org/repo.git`) instead of HTTPS, `.replace(".git", ...)` alone won't produce a valid browser link. Normalize `git@github.com:` to `https://github.com/` before replacing the suffix, and add null-safe fallbacks (`?: ""`) around `gitProperties.get(...)` if you restrict the generated `keys` list—missing keys return `null` at runtime.
 
 ## Caveats in tests, CI/CD, and production
 
@@ -191,7 +197,11 @@ steps:
       fetch-depth: 0
 ```
 
-### 3. Disabling Swagger exposure in production
+### 3. Missing `.git` directory in Docker multi-stage builds
+
+Many Docker setups exclude `.git` in `.dockerignore` to keep the build context small. If your multi-stage Dockerfile runs `./gradlew bootJar` inside the container, `generateGitProperties` won't find `.git` and the build will fail. Either build the bootable JAR on the CI runner first and copy only the artifact into the runtime image, or keep `.git` available in the build stage while ensuring it is never copied into the final runtime layer.
+
+### 4. Disabling Swagger exposure in production
 
 Commit messages, branch names, developer emails, and repository URLs are internal metadata. Disable Swagger by default in your production profile (`application-prod.yml`) and toggle it only via an explicit environment variable if needed:
 
@@ -211,10 +221,10 @@ springdoc:
 
 Wiring `gradle-git-properties` and `GitProperties` into `SwaggerConfig` gives everyone on the team immediate visibility into what's deployed on dev and staging servers. Before rolling this out, verify these four items:
 
-- Add `src/test/resources/git.properties` so IDE and CI test runs don't fail with `NoSuchBeanDefinitionException`.
-- Set `fetch-depth: 0` in GitHub Actions if you rely on tags or commit counts.
-- Configure an explicit timezone (`TZ` env var or `ZoneId`) if your containers run in `UTC`.
-- Disable both `springdoc.swagger-ui.enabled` and `springdoc.api-docs.enabled` in `application-prod.yml`.
+- [ ] Add `src/test/resources/git.properties` so IDE and CI test runs don't fail with `NoSuchBeanDefinitionException`.
+- [ ] Set `fetch-depth: 0` in GitHub Actions if you rely on tags or total commit counts.
+- [ ] Configure an explicit timezone (`TZ` env var or `ZoneId`) and handle HTTPS vs. SSH `remote.origin.url` formats.
+- [ ] Disable both `springdoc.swagger-ui.enabled` and `springdoc.api-docs.enabled` in `application-prod.yml`.
 
 {% linkpreview "https://github.com/n0mer/gradle-git-properties" %}
 

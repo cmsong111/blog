@@ -187,28 +187,30 @@ class User(
 
 ## Explicit account-linking workflow with one-time tickets
 
-Social OAuth2 flows fall into two distinct modes: **Sign In** (unauthenticated) and **Link** (an already-authenticated user connecting an extra provider).
+Social OAuth2 flows fall into two distinct modes: **Sign In** (unauthenticated) and **Link** (an already-authenticated user connecting an extra provider). Before writing any callback handler, decide whether to merge accounts automatically by email or require an explicit linking token.
+
+| Criteria | Auto-merge by email | Explicit one-time `link_ticket` (chosen) |
+| :--- | :--- | :--- |
+| **Account takeover risk** | High (unverified IdP emails can hijack existing accounts) | Low (only an authenticated user can mint a short-lived ticket) |
+| **Providers without verified email** | Fails when email is optional, hidden, or a private relay | Works regardless of email because it binds `userId` to `(provider, provider_id)` |
+| **User flow** | Single sign-in click with no extra step | Explicit "Link" click from profile settings plus one IdP consent |
+| **State complexity** | Low (lookup by email in callback) | Moderate (60-second Redis ticket + signed cookie state attribute) |
+| **Best fit** | Internal apps backed by one trusted IdP with enforced email verification | Consumer apps supporting multiple external IdPs (Kakao, Google, Naver) |
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    actor User as User (Browser)
-    participant Client as Frontend (SPA)
-    participant Server as Backend Server
-    participant IdP as Social Provider (Kakao/Google)
-    Note over User,Server: 1. Initiate account linking
-    Client->>Server: POST /api/v1/users/me/social-accounts/{provider}/link
-    Server-->>Client: Return OAuth2 authorize URL with 1-time link_ticket
-    Client->>IdP: Redirect to IdP (store state cookie + link_ticket attribute)
-    User->>IdP: Sign in and grant consent
-    IdP-->>Server: GET /api/v1/auth/social/{provider}/callback?code=...
-    Server->>IdP: Exchange authorization code & fetch user profile
-    Server->>Server: Consume link_ticket & call User.linkSocialAccount()
-    Server-->>Client: 302 Redirect: {frontend}/oauth/callback?linked={provider}
-    Client->>User: Refresh linked provider badges on profile page
+flowchart TD
+    Start["Authenticated link request (POST /social-accounts/{provider}/link)"] --> Ticket["Mint 1-time link_ticket (Redis, 60s)"]
+    Ticket --> IdP["IdP login and consent (state cookie + link_ticket)"]
+    IdP --> Callback["Callback code exchange and profile fetch"]
+    Callback --> Link["Consume link_ticket and run User.linkSocialAccount()"]
+    Link --> Done["302 Redirect (?linked={provider}) and refresh UI"]
 ```
 
-When an authenticated user starts linking a provider, the backend mints a 60-second, single-use `link_ticket` mapped to their `userId` in Redis. `LinkTicketAuthorizationRequestResolver` captures that parameter and stores it inside the `OAuth2AuthorizationRequest` attributes. When the IdP redirects back, the callback handler consumes the ticket once, recovers the verified `userId`, and links the social profile—no session state required.
+When an authenticated user starts linking a provider, the backend mints a 60-second, single-use `link_ticket` mapped to their `userId` in Redis. `LinkTicketAuthorizationRequestResolver` wraps Spring Security's `DefaultOAuth2AuthorizationRequestResolver`, reads the `link_ticket` query parameter on the authorization request, and stores it inside the `OAuth2AuthorizationRequest` attributes before serialization. Because those attributes are persisted inside the HMAC-signed state cookie, the client can't forge or swap the target `userId` while bouncing through the IdP. When the IdP redirects back, `ApiSocialLoginHandler` reads the removed authorization request, consumes the ticket once from Redis, recovers the verified `userId`, and links the social profile—with zero server-side `HttpSession` state.
+
+### When not to build this yourself
+
+If your product only supports a single OAuth2 provider, or if you already delegate authentication to a managed identity broker like Keycloak, Auth0, or Amazon Cognito that handles federated account linking out of the box, building custom `link_ticket` storage and a cookie-based `OAuth2AuthorizationRequestRepository` adds unnecessary moving parts. This architecture pays off when your Spring Boot backend talks directly to multiple social IdPs while serving both a stateless SPA and a stateful admin console from one codebase.
 
 ---
 
@@ -324,9 +326,11 @@ class AdminWebSecurityConfig {
 
 ### Cookie-based OAuth2 state and one-time code exchange
 
-Because the API chain uses `SessionCreationPolicy.STATELESS`, Spring Security's default `HttpSessionOAuth2AuthorizationRequestRepository` won't work. Instead, `CookieOAuth2AuthorizationRequestRepository` serializes the authorization request (`state`, `code_verifier`, and optional `link_ticket`) into a short-lived, HMAC-signed `HttpOnly` cookie (`SameSite=Lax`), preserving statelessness while still blocking login CSRF.
+Because the API chain uses `SessionCreationPolicy.STATELESS` and `NullSecurityContextRepository`, Spring Security's default `HttpSessionOAuth2AuthorizationRequestRepository` won't work—there is no session to hold the `state` parameter across the IdP redirect. Instead, `CookieOAuth2AuthorizationRequestRepository` serializes the authorization request (`state`, `code_verifier`, and optional `link_ticket`) into a short-lived, HMAC-signed `HttpOnly` cookie with `SameSite=Lax`. Signing the cookie prevents tampering, `HttpOnly` keeps it out of JavaScript, and `SameSite=Lax` allows the top-level GET callback from Kakao or Google while still blocking cross-site login CSRF.
 
-On callback success, `ApiSocialLoginHandler` never puts JWTs in the redirect query string—tokens in URLs leak through browser history, proxy logs, and `Referer` headers. It redirects with a short-lived one-time code (`code`), which the SPA exchanges via `POST /api/v1/auth/social/token` for the actual JWT pair.
+On callback success, `ApiSocialLoginHandler` never puts JWTs in the redirect query string—tokens in URLs leak through browser history, proxy access logs, and `Referer` headers. Instead, it redirects to the SPA callback route with a short-lived single-use code (`code`), which the frontend immediately exchanges via `POST /api/v1/auth/social/token` for the actual access and refresh token pair.
+
+On the admin side, `AdminSocialLoginHandler` enforces the opposite contract. It passes `allowSignUp = false` so an unlinked external social account can never create an admin user. Notice also the `catch (BusinessException)` block: it explicitly saves an empty `SecurityContext` back to `HttpSessionSecurityContextRepository` before redirecting to `/admin/login?error=...`. Without that cleanup, Spring Security's default `OAuth2LoginAuthenticationFilter` leaves the temporary `OAuth2AuthenticationToken` in the session even though domain authorization failed.
 
 ```kotlin
 // src/main/kotlin/com/example/server/auth/social/ApiSocialLoginHandler.kt
@@ -454,7 +458,13 @@ _Figure 3. Side-by-side comparison of stateless SPA OAuth2 and session-based adm
 
 ## Summary checklist
 
-- **Model social accounts as 1:N**: Separate `SocialAccount` from `User` with composite unique constraints on `(provider, provider_id)` and `(user_id, provider)`.
-- **Require explicit linking**: Use a short-lived `link_ticket` instead of merging accounts by email address, and block unlinking the last login method when `password == null`.
-- **Isolate filter chains**: Keep stateless JWT OAuth2 (cookie state + one-time code exchange + `allowSignUp = true`) completely separate from session-backed admin OAuth2 (`allowSignUp = false`).
-- **Clear social rows on soft delete**: Hard-delete `SocialAccount` children on withdrawal so users can re-register later without hitting unique-key errors.
+- [ ] **Model social accounts as 1:N**: Separate `SocialAccount` from `User` and enforce composite unique constraints on `(provider, provider_id)` and `(user_id, provider)` at the database level.
+- [ ] **Require explicit linking**: Use a short-lived one-time `link_ticket` instead of merging accounts by email address, and block unlinking the last login method when `password == null`.
+- [ ] **Isolate filter chains**: Keep stateless JWT OAuth2 (signed cookie state + one-time code exchange + `allowSignUp = true`) completely separate from session-backed admin OAuth2 (`allowSignUp = false` + CSRF + session fixation protection).
+- [ ] **Clear social rows on soft delete**: Hard-delete `SocialAccount` children via `orphanRemoval = true` and mangle `users.email` on withdrawal so returning users don't hit unique-key errors.
+
+### References
+
+{% linkpreview "https://docs.spring.io/spring-security/reference/servlet/oauth2/login/core.html" %}
+
+{% linkpreview "https://docs.spring.io/spring-security/reference/servlet/oauth2/login/advanced.html" %}

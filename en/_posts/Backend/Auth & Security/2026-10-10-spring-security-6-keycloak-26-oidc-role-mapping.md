@@ -16,7 +16,7 @@ mermaid: true
 
 Even with a valid, signed Keycloak Access Token that includes `ADMIN` and `order:write`, Spring Security rejects `@PreAuthorize("hasRole('ADMIN')")` with `403 Forbidden` out of the box.
 
-When you configure only `oauth2ResourceServer(oauth2 -> oauth2.jwt(Customizer.withDefaults()))`, Spring Security `6.4.5` delegates authority extraction to `JwtGrantedAuthoritiesConverter`. That default converter inspects only the `scope` or `scp` claim and prefixes each entry with `SCOPE_`. It ignores Keycloak's `realm_access` and `resource_access` claims completely.
+When you configure only `oauth2ResourceServer(oauth2 -> oauth2.jwt(Customizer.withDefaults()))`, `BearerTokenAuthenticationFilter` delegates the token to `JwtAuthenticationProvider`. First, `JwtDecoder` verifies the cryptographic signature, `exp`, `iss`, and `aud` claims—which all pass, so authentication succeeds and `/api/me` returns `200 OK`. Next, `JwtAuthenticationConverter` hands the decoded `Jwt` to the default `JwtGrantedAuthoritiesConverter`. That default converter inspects only the `scope` or `scp` claim and prefixes each entry with `SCOPE_`. It ignores Keycloak's nested `realm_access` and `resource_access` claims completely, which causes `@PreAuthorize` to reject the request with `403 Forbidden` and `WWW-Authenticate: Bearer error="insufficient_scope"`.
 
 Here is an excerpt from the Access Token Keycloak `26.8.2` issued for `alice` (Realm Roles `ADMIN`, `USER`; `spring-api` Client Roles `order:write`, `order:read`):
 
@@ -63,7 +63,7 @@ Separating prefixes by claim type keeps authorization rules predictable as servi
 | `realm_access.roles` | `ROLE_<role>` | `hasRole('ADMIN')` | Coarse-grained roles shared across the Keycloak Realm |
 | `resource_access.<clientId>.roles` | `<clientRole>` | `hasAuthority('order:write')` | Fine-grained permissions scoped to one API (`spring-api`) |
 
-Prefixing Realm roles with `ROLE_` matches `hasRole()`, while keeping client roles unprefixed (`order:write`) lets `hasAuthority()` target API-specific permissions without naming collisions.
+Prefixing Realm roles with `ROLE_` aligns directly with Spring Security's `hasRole('ADMIN')`, which automatically prepends `ROLE_` at evaluation time. Keeping client roles unprefixed (`order:write`) lets `hasAuthority('order:write')` match exact API-specific permissions without colliding with Realm roles. Meanwhile, delegating to the default converter first preserves OAuth 2.0 `SCOPE_*` entries so any endpoint checking delegated client scopes continues to work unchanged.
 
 ### When not to pack permissions into JWT claims
 
@@ -101,9 +101,9 @@ spring:
             user-name-attribute: preferred_username
 ```
 
-Setting `spring.security.oauth2.resourceserver.jwt.audiences` pairs directly with Keycloak `26.8.2`'s `oidc-audience-mapper` (`included.client.audience: spring-api`). Spring Boot `3.4.5` validates `aud` automatically without a custom `JwtDecoder` bean. For the broader boundary between Access Tokens, ID Tokens, and audience checks, see [OAuth 2.0 vs. OIDC token roles](/en/posts/oauth2-vs-oidc-access-id-refresh-token/).
+Setting `spring.security.oauth2.resourceserver.jwt.issuer-uri` triggers OIDC Discovery (`/.well-known/openid-configuration`) at startup to resolve Keycloak's JWKS URI and register `JwtIssuerValidator`. Pairing that with `spring.security.oauth2.resourceserver.jwt.audiences` works directly with Keycloak `26.8.2`'s `oidc-audience-mapper` (`included.client.audience: spring-api`): Spring Boot `3.4.5` auto-configures an `aud` validator on `JwtDecoder` without requiring a custom decoder bean. For the broader boundary between Access Tokens, ID Tokens, and audience checks, see [OAuth 2.0 vs. OIDC token roles](/en/posts/oauth2-vs-oidc-access-id-refresh-token/).
 
-Next, implement `KeycloakJwtAuthoritiesConverter` to preserve default `SCOPE_*` entries while extracting `realm_access.roles` and `resource_access.<clientId>.roles`.
+Next, implement `KeycloakJwtAuthoritiesConverter` to preserve default `SCOPE_*` entries while extracting `realm_access.roles` and `resource_access.<clientId>.roles`. Using a `LinkedHashSet` deduplicates overlapping claims while keeping authority order deterministic for logging and tests, and making `extractRealmRoles` and `extractClientRoles` package-private static helpers lets the web OIDC mapper reuse the exact same parsing logic.
 
 ```java
 // src/main/java/com/example/keycloakdemo/security/KeycloakJwtAuthoritiesConverter.java
@@ -209,7 +209,7 @@ flowchart TD
     WebChain --> WebRes["Unauthenticated 302 -> Keycloak Auth URL"]
 ```
 
-Because `oauth2Login()` produces an `OidcUserAuthority` instead of calling `JwtAuthenticationConverter`, web sessions need a separate `GrantedAuthoritiesMapper` to expose the same `ROLE_*` and client authorities.
+Because `oauth2Login()` runs through `OidcAuthorizationCodeAuthenticationProvider` and builds an `OidcUserAuthority` instead of calling `JwtAuthenticationConverter`, web sessions need a separate `GrantedAuthoritiesMapper` to expose the same `ROLE_*` and client authorities. Notice that `KeycloakOidcAuthoritiesMapper` inspects both `getIdToken().getClaims()` and `getUserInfo().getClaims()`, so role mapping still works whether Keycloak's client scope mapper injects roles into the ID Token, the UserInfo endpoint, or both. Also make sure `webSecurityFilterChain`'s `securityMatcher` includes `/login/**` and `/oauth2/**` alongside `/web/**`—Spring Security's `OAuth2AuthorizationRequestRedirectFilter` and `OAuth2LoginAuthenticationFilter` intercept those paths during the Authorization Code handshake.
 
 ```java
 // src/main/java/com/example/keycloakdemo/security/KeycloakOidcAuthoritiesMapper.java
@@ -435,10 +435,10 @@ Four edge cases regularly show up when moving this setup to production.
 > In Spring Security `6.4.5`, registering a `JwtAuthenticationConverter` bean in the `ApplicationContext` causes even `oauth2.jwt(Customizer.withDefaults())` on another filter chain to pick it up automatically. If different chains need different converters (or the default one), instantiate the converter directly inside each chain instead of exposing a single global `@Bean`.
 {: .prompt-warning }
 
-1. **Always validate `aud`**: Leaving `spring.security.oauth2.resourceserver.jwt.audiences` unset lets tokens issued for another client in the same Keycloak Realm pass verification. Pair it with Keycloak's `oidc-audience-mapper`.
-2. **Guard against `resource_access: null`**: Users with no client roles receive `resource_access: null` or an omitted claim. Keep null and type checks in both your JWT converter and OIDC mapper.
-3. **Check ID Token / UserInfo mappers for web sessions**: `KeycloakOidcAuthoritiesMapper` reads ID Token and UserInfo claims rather than the Access Token. If web roles come up empty, verify that `Add to ID token` or `Add to userinfo` is enabled on Keycloak's `roles` Client Scope mappers.
-4. **Disable ROPC in production**: Turn off `directAccessGrantsEnabled` on production clients and enforce Authorization Code + PKCE (`S256`).
+- [ ] **Always validate `aud`**: Leaving `spring.security.oauth2.resourceserver.jwt.audiences` unset lets tokens issued for another client in the same Keycloak Realm pass verification. Pair it with Keycloak's `oidc-audience-mapper`.
+- [ ] **Guard against `resource_access: null`**: Users with no client roles receive `resource_access: null` or an omitted claim. Keep null and type checks in both your JWT converter and OIDC mapper.
+- [ ] **Check ID Token / UserInfo mappers for web sessions**: `KeycloakOidcAuthoritiesMapper` reads ID Token and UserInfo claims rather than the Access Token. If web roles come up empty, verify that `Add to ID token` or `Add to userinfo` is enabled on Keycloak's `roles` Client Scope mappers.
+- [ ] **Disable ROPC in production**: Turn off `directAccessGrantsEnabled` on production clients and enforce Authorization Code + PKCE (`S256`).
 
 ### References
 
@@ -446,4 +446,4 @@ Four edge cases regularly show up when moving this setup to production.
 
 {% linkpreview "https://docs.spring.io/spring-security/reference/servlet/oauth2/login/advanced.html" %}
 
-{% linkpreview "https://www.keycloak.org/docs/latest/securing_apps/" %}
+{% linkpreview "https://www.keycloak.org/securing-apps/oidc-layers" %}

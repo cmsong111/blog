@@ -189,29 +189,31 @@ class User(
 
 ## 3. 소셜 인가 코드 교환 및 계정 연결(Link) 워크플로우
 
-소셜 플로우는 크게 **로그인(Sign In)**과 이미 로그인된 상태에서 수행하는 **계정 연결(Link)**로 나뉩니다.
+소셜 플로우는 크게 **로그인(Sign In)**과 이미 로그인된 상태에서 수행하는 **계정 연결(Link)**로 나뉩니다. 기존 계정에 새 소셜 제공자를 묶을 때는 이메일이 같다는 이유만으로 자동 병합할지, 명시적 연결 토큰을 거칠지 먼저 결정해야 합니다.
+
+| 비교 항목 | 자동 이메일 병합 (Auto-merge by Email) | 명시적 1회용 `link_ticket` 연결 (채택) |
+| :--- | :--- | :--- |
+| **계정 탈취 위험** | 높음 (미검증 이메일 IdP 악용 시 기존 계정 탈취 가능) | 낮음 (로그인된 본인 세션에서만 1회용 티켓 발급) |
+| **이메일 미제공·비공개 IdP 대응** | 불가 (이메일 선택 동의·릴레이 이메일 시 병합 실패) | 가능 (이메일과 무관하게 `userId`와 `(provider, provider_id)` 직접 연결) |
+| **사용자 UX** | 별도 연동 절차 없이 즉시 로그인 | 프로필 화면에서 연동 버튼 클릭 후 1회 인증 |
+| **상태 관리 복잡도** | 낮음 (콜백 시 이메일 조회로 병합) | 중간 (Redis 60초 1회용 티켓 + 쿠키 기반 state 속성 전달) |
+| **적합한 상황** | 이메일 검증이 강제된 단일 신뢰 IdP 내부 서비스 | 카카오·구글·네이버 등 다중 외부 IdP를 지원하는 일반 서비스 |
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    actor User as 사용자 (브라우저)
-    participant Client as 프론트엔드 (SPA)
-    participant Server as 백엔드 서버
-    participant IdP as 소셜 제공자 (Kakao/Google)
-    Note over User,Server: 1. 계정 연결(Link) 시작
-    Client->>Server: POST /api/v1/users/me/social-accounts/{provider}/link
-    Server-->>Client: 1회용 link_ticket이 포함된 OAuth2 인가 URL 반환
-    Client->>IdP: 인가 페이지 이동 (state 쿠키 + link_ticket 속성 저장)
-    User->>IdP: 계정 로그인 및 정보 제공 동의
-    IdP-->>Server: GET /api/v1/auth/social/{provider}/callback?code=...
-    Server->>IdP: Access Token 교환 & 사용자 프로필 조회
-    Server->>Server: link_ticket 소비 및 User.linkSocialAccount() 수행
-    Server-->>Client: 302 Redirect: {frontend}/oauth/callback?linked={provider}
-    Client->>User: 프로필 화면 연동 완료 배지 갱신
+flowchart TD
+    Start["인증된 사용자의 연동 요청 (POST /social-accounts/{provider}/link)"] --> Ticket["1회용 link_ticket 발급 (Redis, 60초)"]
+    Ticket --> IdP["IdP 로그인·동의 (state 쿠키 + link_ticket 보관)"]
+    IdP --> Callback["콜백 수신 및 토큰 교환·프로필 조회"]
+    Callback --> Link["link_ticket 소비 후 User.linkSocialAccount() 수행"]
+    Link --> Done["302 Redirect (?linked={provider}) 및 프로필 갱신"]
 ```
 
 계정 연결 요청 시 백엔드는 유효시간 60초의 1회용 `link_ticket`을 발급합니다.
 `LinkTicketAuthorizationRequestResolver`가 이를 가로채어 `OAuth2AuthorizationRequest`의 내부 속성에 안전하게 보관합니다. 콜백 성공 시 해당 티켓을 검증/소비하여 현재 로그인된 사용자의 식별자를 안전하게 복원하고 연동합니다.
+
+### 이 구조를 직접 구현하지 말아야 하는 경우
+
+서비스가 단일 소셜 제공자만 지원하거나 Keycloak, Auth0, Amazon Cognito 같은 중앙 IdP 브로커가 이미 계정 연동과 페더레이션을 대신 처리하고 있다면, 별도의 `link_ticket` 저장소와 쿠키 기반 `OAuth2AuthorizationRequestRepository`를 애플리케이션에 직접 구현할 필요는 없습니다. 자체 Spring Boot 백엔드가 여러 소셜 IdP와 직접 통신하면서 SPA용 무상태 API와 세션 기반 백오피스를 함께 운영해야 할 때 이 패턴이 가장 효과적입니다.
 
 ---
 
@@ -457,10 +459,17 @@ _그림 3. 일반 사용자 무상태 API 흐름과 사내 관리자 세션 기�
 
 ---
 
-## 7. 정리
+## 7. 정리 및 적용 체크리스트
 
-하나의 사용자 계정에 여러 소셜 제공자를 연동하고 관리자/일반 사용자 진입점을 분리하면서 얻은 핵심 교훈은 다음과 같습니다:
+하나의 사용자 계정에 여러 소셜 제공자를 안전하게 연동하고 일반 사용자·관리자 진입점을 분리할 때 아래 네 가지를 반드시 점검합니다.
 
-1. **도메인 확장성**: `User`와 `SocialAccount`를 1:N으로 분리하고 복합 유니크 제약(`provider`, `provider_id`)을 구성함으로써 추후 새로운 소셜 제공자가 추가되더라도 스키마 변경 없이 손쉽게 대응할 수 있습니다.
-2. **보안적 무결성**: 자동 계정 병합을 금지하고 명시적인 1회용 `link_ticket` 워크플로우를 강제하여 계정 탈취 위험을 원천 차단했습니다.
-3. **아키텍처 관심사 격리**: 단일 스프링 부트 애플리케이션 내에서도 `SecurityFilterChain` 분리를 통해 SPA용 무상태 JWT 인증 체계와 백오피스용 세션 인증 체계를 안전하게 공존시킬 수 있었습니다.
+- [ ] **1:N 분리 및 복합 유니크 제약 적용**: `SocialAccount`를 별도 테이블로 두고 `(provider, provider_id)`와 `(user_id, provider)` 복합 유니크 제약을 DB 레벨에서 강제합니다.
+- [ ] **이메일 자동 병합 금지 및 명시적 연결 강제**: 60초 1회용 `link_ticket`으로 본인 확인된 연동만 허용하고, `password == null`인 소셜 전용 계정의 마지막 수단 해제를 도메인 모델에서 차단합니다.
+- [ ] **API와 관리자 `SecurityFilterChain` 완전 격리**: 무상태 API 체인(쿠키 state + 1회용 코드 교환 + `allowSignUp = true`)과 세션 기반 관리자 체인(`allowSignUp = false`, CSRF·세션 고정 보호)을 독립된 `@Order` 체인으로 분리합니다.
+- [ ] **회원 탈퇴 시 소셜 레코드 정리**: 소프트 삭제 시 `socialAccounts.clear()`(`orphanRemoval = true`)로 소셜 행을 물리 삭제하고 `users.email` 유니크 제약을 해제해 재가입 충돌을 방지합니다.
+
+### 참고 자료
+
+{% linkpreview "https://docs.spring.io/spring-security/reference/servlet/oauth2/login/core.html" %}
+
+{% linkpreview "https://docs.spring.io/spring-security/reference/servlet/oauth2/login/advanced.html" %}

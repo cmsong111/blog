@@ -142,6 +142,8 @@ class NoticeApiClient(builder: RestClient.Builder) {
 
 Never instantiate clients with `RestClient.create()` in production services. That static factory bypasses Spring Boot auto-configuration completely, dropping every timeout and pool setting you configured above.
 
+Notice the two eviction hooks in `HttpClientConfig` as well: `evictExpiredConnections()` and `evictIdleConnections(TimeValue.ofSeconds(30))`. Upstream load balancers, reverse proxies, and NAT gateways frequently close idle TCP sockets without notifying the client. Background eviction clears stale sockets before a request tries to reuse them, cutting down sporadic connection-reset errors. When choosing `maxConnTotal` (50) and `maxConnPerRoute` (20), size them against both your servlet worker thread pool and the number of distinct upstream hosts so a single noisy host cannot consume the entire pool.
+
 ## Reproducing and diagnosing slow upstream calls locally
 
 You don't need to wait for a production outage to verify your timeouts. `go-httpbin` exposes a `/delay/{seconds}` endpoint that makes reproducing slow responses trivial.
@@ -182,3 +184,7 @@ Timeouts won't prevent an external API from failing. What they do is shrink the 
 - [ ] Is `maxConnPerRoute` sized between your peak concurrency and what the upstream server can safely handle?
 - [ ] Do all HTTP clients inject Spring Boot's auto-configured `RestClient.Builder` instead of calling `RestClient.create()`?
 - [ ] Have you tested concurrent requests against a delayed mock server to confirm failures happen within your expected time bounds?
+
+{% linkpreview "https://docs.spring.io/spring-boot/reference/io/rest-client.html" %}
+{% linkpreview "https://docs.spring.io/spring-framework/reference/integration/rest-clients.html" %}
+{% linkpreview "https://hc.apache.org/httpcomponents-client-5.4.x/index.html" %}

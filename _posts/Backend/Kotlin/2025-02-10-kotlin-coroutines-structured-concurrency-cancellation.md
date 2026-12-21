@@ -208,3 +208,6 @@ spring:
 - [ ] 결과가 모두 필요한 병렬 작업은 `coroutineScope`, 독립 작업은 `supervisorScope`와 자식별 예외 처리로 나눴는가?
 - [ ] `withTimeout` 예외가 최상위 `launch`에서 조용히 사라지지 않는지, 블로킹 호출은 `runInterruptible`로 감쌌는지 확인했는가?
 - [ ] `GlobalScope` 대신 빈이 소유한 스코프를 `@PreDestroy`에서 취소하는가?
+
+{% linkpreview "https://kotlinlang.org/docs/cancellation-and-timeouts.html" %}
+{% linkpreview "https://kotlinlang.org/docs/exception-handling.html" %}

@@ -14,7 +14,7 @@ chart: true
 
 ## The problem
 
-Our migration job for club attendance and activity events looked ordinary: it called Spring Data JPA's `saveAll` with Hibernate batching enabled in `application.yml`.
+Our migration job for club attendance and activity events looked ordinary: it called Spring Data JPA's `saveAll` inside a transaction to insert 100,000 rows. To avoid row-by-row inserts, I enabled `hibernate.jdbc.batch_size: 1000` and `hibernate.order_inserts: true` (so Hibernate groups inserts by entity type instead of flushing batches early) in `application.yml`.
 
 ```yaml
 # src/main/resources/application.yml
@@ -27,7 +27,7 @@ spring:
         generate_statistics: true
 ```
 
-Even with those settings in place, inserting 100,000 rows took a median of 104,123ms. Turning on Hibernate session statistics showed zero JDBC batches had executed:
+On paper, 100,000 rows should have gone out as 100 batches of 1,000. In practice, the job took a median of 104,123ms. Rather than guessing from wall-clock time, I turned on `generate_statistics: true` and checked the Hibernate session summary—it showed zero JDBC batches had executed and all 100,000 inserts ran one statement at a time:
 
 ```text
 51730123 nanoseconds spent preparing 100000 JDBC statements;
@@ -35,11 +35,13 @@ Even with those settings in place, inserting 100,000 rows took a median of 104,1
 0 nanoseconds spent executing 0 JDBC batches;
 ```
 
+Enabling `jdbc.batch_size` in configuration didn't guarantee Hibernate would actually batch anything.
+
 ## Root cause
 
 The entity used `GenerationType.IDENTITY`. With `IDENTITY`, the database assigns the primary key only after the `INSERT` runs. Because Hibernate's persistence context must track every managed entity by its ID immediately after `persist()`, it can't queue the insert for transactional write-behind—it executes **one `INSERT` immediately on every `persist()` call**. `hibernate.jdbc.batch_size` never gets a chance to apply. On my local Docker setup, each database round trip took about 1ms; 100,000 sequential round trips added up directly to 104 seconds.
 
-The `SEQUENCE` strategy solves this because Hibernate fetches IDs via `nextval` before running `INSERT`, letting it buffer inserts into batches. However, leaving `allocationSize = 1` still triggers one `nextval` round trip per row. Matching `allocationSize = 1000` on the entity with `increment by 1000` on the database sequence lets Hibernate's pooled optimizer claim 1,000 IDs in memory per sequence call.
+The `SEQUENCE` strategy solves this because Hibernate fetches IDs via `nextval` before running `INSERT`, letting it buffer inserts into batches. However, leaving `allocationSize = 1` still triggers one `nextval` round trip per row. Matching `allocationSize = 1000` on the entity with `increment by 1000` on the database sequence lets Hibernate's pooled optimizer claim 1,000 IDs in memory per sequence call. Pairing this with `hibernate.order_inserts: true` also groups statements by table when saving parent-child graphs, preventing interleaved inserts from breaking a batch mid-flush.
 
 The final bottleneck sits in the JDBC driver. Standard JDBC batching sends statements together over the network, yet the database server still executes 1,000 individual `INSERT` statements. Enabling pgjdbc's `reWriteBatchedInserts=true` collapses those into multi-row `VALUES (...), (...)` statements. Inspecting `pg_stat_statements` showed each 1,000-row batch split into seven 128-row statements plus one 64-row, one 32-row, and one 8-row statement—pgjdbc prepares power-of-two batch sizes so it can reuse prepared statements across chunks.
 
@@ -136,6 +138,8 @@ class BulkWriter(private val em: EntityManager, private val jdbc: JdbcTemplate) 
 }
 ```
 
+Beyond raw throughput, both implementations carry clear trade-offs. In `jpaSaveAll`, calling `em.flush()` and `em.clear()` after every 1,000-row chunk is mandatory; without `clear()`, Hibernate's first-level cache retains all 100,000 managed entities and their dirty-checking snapshots on the JVM heap until transaction commit, inflating memory and GC pause time. Pre-allocating sequence blocks with `allocationSize = 1000` also leaves gaps in primary key numbers whenever an application restarts before exhausting its current block—harmless for surrogate keys, but worth knowing if downstream code assumes contiguous IDs. On the other hand, `JdbcTemplate.batchUpdate` bypasses the persistence context along with `@PrePersist` callbacks, Spring Data auditing listeners, and L2 caches, so you must populate audit columns and run validation explicitly—and always restrict any dynamic table name to a fixed allowlist rather than interpolating untrusted input.
+
 ## Benchmark results
 
 Here are the 100,000-row results on PostgreSQL. "Server `INSERT` calls" comes from `pg_stat_statements.calls`, and batch counts come from Hibernate session statistics.
@@ -199,3 +203,7 @@ Switching from `IDENTITY` to a pooled `SEQUENCE` sped up PostgreSQL inserts by 1
 - [ ] Do `allocationSize` and the database sequence `increment by` match?
 - [ ] Is `reWriteBatchedInserts=true` (PostgreSQL) or `rewriteBatchedStatements=true` (MySQL) enabled in the JDBC URL?
 - [ ] Are you flushing and clearing the `EntityManager` every ~1,000 rows to keep heap usage bounded?
+
+{% linkpreview "https://docs.hibernate.org/orm/6.6/userguide/html_single/Hibernate_User_Guide.html" %}
+{% linkpreview "https://jdbc.postgresql.org/documentation/use/" %}
+{% linkpreview "https://docs.spring.io/spring-framework/reference/data-access/jdbc/advanced.html" %}

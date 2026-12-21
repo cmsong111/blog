@@ -193,6 +193,8 @@ class PubSubConfig {
 }
 ```
 
+코드에서 `update()` 전체에 `@Transactional`을 붙이지 않고 `TransactionTemplate`으로 DB 갱신만 감싼 데는 이유가 있습니다. DB 트랜잭션이 실제로 커밋된 직후에만 L2 갱신과 `PUBLISH`가 실행되도록 경계를 코드 수준에서 고정하기 위해서입니다. 커밋이 실패해 롤백되면 L2와 Pub/Sub이 아예 호출되지 않습니다. 운영 환경에서는 Caffeine 빌더에 `recordStats()`를 함께 켜 두어 L1 적중률과 축출(eviction) 횟수를 메트릭으로 관찰하고, 설정 키처럼 전체 개수가 고정된 도메인이 아니라 동적 키를 다룬다면 `latestSeen` 맵이 무한히 커지지 않도록 짧은 TTL이 있는 Caffeine 캐시로 상한을 두어야 합니다. `L1VersionSweeper`의 Lua 스크립트는 단일 Redis 노드에서 모든 키의 버전을 한 번의 왕복으로 확인하지만, Redis Cluster 환경에서는 서로 다른 해시 슬롯 키를 한 스크립트에 넘길 수 없으므로 파이프라이닝이나 슬롯 단위 조회로 나누어 호출해야 합니다.
+
 ## 전파 시간과 유실 측정
 
 인스턴스 A가 키 하나를 20ms 간격으로 500번 갱신하고, 인스턴스 B는 같은 키를 쉬지 않고 읽으며 새 버전을 처음 본 시각을 기록했습니다. 두 프로세스가 같은 PC에 있어 벽시계(µs)를 그대로 비교했습니다.
@@ -227,8 +229,14 @@ TTL만 있을 때는 낡은 값이 남은 TTL만큼, 최대 약 7.8초까지 보
 > 무효화 메시지는 반드시 **DB 커밋과 L2 갱신이 끝난 뒤**에 발행해야 합니다. 커밋 전에 발행하면 다른 인스턴스가 L1을 지운 직후 L2나 DB에서 이전 값을 다시 읽어 L1에 올리고, 그 값은 L1 TTL 동안 그대로 남습니다. 또 Redis Cluster의 일반 Pub/Sub은 메시지를 모든 노드로 전파하므로 인스턴스 수와 메시지량이 많다면 Sharded Pub/Sub(`SPUBLISH`)도 함께 검토합니다.
 {: .prompt-warning }
 
+## 정리
+
 - [ ] L1에 올리는 데이터가 수 초의 stale을 허용하는가?
 - [ ] L1 TTL이 메시지 유실 시 허용 가능한 stale 상한과 같거나 짧은가?
 - [ ] 무효화 메시지를 커밋과 L2 갱신 이후에 발행하는가?
 - [ ] 값에 버전을 두어 늦게 도착한 낡은 값이 L1에 올라가지 않게 했는가?
 - [ ] 구독 커넥션 재연결 이벤트를 로그나 메트릭으로 확인할 수 있는가?
+
+{% linkpreview "https://github.com/ben-manes/caffeine/wiki" %}
+{% linkpreview "https://redis.io/docs/latest/develop/pubsub/" %}
+{% linkpreview "https://docs.spring.io/spring-data/redis/reference/redis/pubsub.html" %}

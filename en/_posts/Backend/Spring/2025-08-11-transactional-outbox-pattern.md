@@ -35,7 +35,7 @@ flowchart TD
 
 One layer deeper, when multiple application instances run the relay concurrently, PostgreSQL's `FOR UPDATE SKIP LOCKED` prevents two relays from grabbing the same rows. Any row already locked by another transaction is skipped without blocking, so each relay instance claims a disjoint batch. I covered how row locks interact with MVCC in [transaction isolation levels and MVCC](/en/posts/transaction-isolation-level-mvcc/).
 
-This design guarantees **at-least-once delivery**, not exactly-once. If the relay sends the HTTP request and crashes before updating `published_at`, the next poll sends the same event again. That means the consumer must be idempotent.
+This design guarantees **at-least-once delivery**, not exactly-once. If the relay sends the HTTP request and crashes before updating `published_at`, the next poll sends the same event again. That means the consumer must be idempotent. Two table-level safeguards round out the design: a partial index on `WHERE published_at IS NULL` so polling cost stays flat as historical rows accumulate, and an `attempts` cap so a permanently failing poison-pill event cannot stall the relay forever.
 
 ## Implementation
 
@@ -195,7 +195,12 @@ class OutboxRelay(
 }
 ```
 
-Enable scheduling with `@EnableScheduling` on a configuration class. On the receiving notification server, run `INSERT INTO processed_event(event_id) VALUES (:eventId) ON CONFLICT (event_id) DO NOTHING` first. If zero rows are affected, treat the event as already processed and skip it. Wrap that insert and the actual dispatch record in the same transaction to make deduplication airtight.
+Enable scheduling with `@EnableScheduling` on a configuration class. Four implementation details matter here:
+
+1. **Separating `id` from `event_id` and using `JSONB`**: The auto-incrementing `BIGSERIAL id` keeps `ORDER BY id` and the partial B-tree index compact and sequential, while `event_id` (`UUID`) serves as the external `Idempotency-Key` without exposing internal sequence numbers. Storing `payload` as `JSONB` validates JSON syntax at insert time and lets operators query stuck rows directly (for example, filtering by `payload->>'registrationId'`) during incident triage.
+2. **`JdbcClient` with `Propagation.MANDATORY`**: Outbox rows are append-only, so inserting them directly with `JdbcClient` avoids JPA entity management and dirty-checking overhead. Because Spring shares the active transaction's JDBC connection between Hibernate and `JdbcClient`, both writes still commit atomically. Marking `append()` with `Propagation.MANDATORY` throws an `IllegalTransactionStateException` immediately if someone calls it outside an active `@Transactional` boundary.
+3. **`fixedDelay` and breaking on failure**: Using `fixedDelayString` instead of `fixedRate` waits two seconds *after* the previous `relay()` invocation finishes, preventing overlapping polls on the same instance when the notification server responds slowly. Inside the loop, catching an exception increments `attempts` and breaks out of the current batch so a newer event isn't dispatched ahead of an older failed one. Once a row hits `attempts = 10`, the polling query skips it, leaving it in the table (`published_at IS NULL AND attempts >= 10`) as a queryable dead-letter record for manual inspection and replay.
+4. **Consumer-side deduplication**: On the receiving notification server, run `INSERT INTO processed_event(event_id) VALUES (:eventId) ON CONFLICT (event_id) DO NOTHING` first. If zero rows are affected, treat the event as already processed and skip it. Wrap that insert and the actual dispatch record in the same transaction to make deduplication airtight.
 
 ## Comparing approaches and when not to use Outbox
 
@@ -214,7 +219,7 @@ There are also times **not to use Outbox**. Don't add an outbox table and cleanu
 > Notice that the relay above holds row locks and a database connection open while the HTTP call is in flight. If the notification server slows down, that transaction stretches out—so always put a short read timeout on `notificationClient`. Also, running multiple relay instances with `SKIP LOCKED` can deliver two events for the same aggregate out of order. If strict ordering matters, either run a single active relay instance or attach an aggregate version number so consumers ignore stale events.
 {: .prompt-warning }
 
-Published rows grow indefinitely unless you prune them. Deleting millions of rows in one query causes long locks and WAL spikes, so clean them up in small batches.
+Published rows grow indefinitely unless you prune them. Deleting millions of rows in one query causes long locks, WAL spikes, and autovacuum lag, so clean them up in small batches with a `LIMIT 1000` subquery. While the partial index (`idx_outbox_unpublished`) keeps polling fast as long as unpublished rows stay small, batched pruning is still required to keep table bloat under control.
 
 ```sql
 -- Run nightly: delete published rows older than 7 days in 1,000-row chunks
@@ -232,3 +237,7 @@ WHERE id IN (
 - [ ] Does the relay's HTTP client enforce a short read timeout so DB connections aren't held open?
 - [ ] If event order matters, have you restricted the relay to a single worker or added version checks on the consumer?
 - [ ] Are you alerting on rows that hit the `attempts` limit and running a batched cleanup job for old published rows?
+
+{% linkpreview "https://microservices.io/patterns/data/transactional-outbox.html" %}
+{% linkpreview "https://debezium.io/documentation/reference/stable/transformations/outbox-event-router.html" %}
+{% linkpreview "https://www.postgresql.org/docs/17/sql-select.html" %}

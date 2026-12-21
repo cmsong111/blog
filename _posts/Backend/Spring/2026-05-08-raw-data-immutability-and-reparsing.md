@@ -14,7 +14,7 @@ image:
 
 ---
 
-## 문제 상황: 외부 API 응답을 도메인 모델에 즉시 매핑할 때 생기는 재앙
+## 문제 상황: 외부 API 응답을 도메인 모델에 즉시 매핑할 때 생기는 한계
 
 외부 시스템(공공데이터포털, 법령정보 Open API, 결제 대행사, 날씨 정보 등)으로부터 데이터를 연동해 서비스 DB를 구축할 때, 흔히 다음과 같은 직관적인 흐름으로 코드를 작성하곤 합니다.
 
@@ -32,12 +32,10 @@ image:
    외부 API가 간혹 JSON 대신 `{"Law":"일치하는 판례가 없습니다."}` 같은 HTML 안내문을 뱉거나, 특정 필드가 누락되어 저장이 실패했을 때, 원본 응답이 남아있지 않으면 왜 실패했는지 디버깅할 근거가 사라집니다.
 
 ```mermaid
-flowchart LR
-    subgraph Bad["기존의 취약한 단일 파이프라인"]
-        A1["외부 API 호출"] --> B1["즉시 파싱 및 DTO 매핑"]
-        B1 --> C1["도메인 엔티티 저장"]
-        B1 -. 파서 버그 발생 시 .-> D1["수만 건 외부 API 전면 재호출 필요 (쿼터 고갈, 레이트 리밋 차단)"]
-    end
+flowchart TD
+    A1["외부 API 호출"] --> B1["즉시 파싱 및 DTO 매핑"]
+    B1 --> C1["도메인 엔티티 저장"]
+    B1 -.->|"파서 버그·필드 추가"| D1["수만 건 API 전면 재호출 (쿼터 고갈)"]
 ```
 
 이러한 문제를 근본적으로 해결하기 위해, 저희는 **"수집(Ingestion)"과 "정제(Transformation)"의 단계를 물리적으로 완전히 격리**하는 불변 원문 보존 및 무중단 재파싱 아키텍처를 설계했습니다.
@@ -50,19 +48,12 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    subgraph Phase1["1단계: 수집 및 원문 불변 보존 (Collection Phase)"]
-        API["외부 Open API"] -->|호출| Client["LawPrecedentClient"]
-        Client -->|"원본 JSON"| Import["JudgmentImportService.collect()"]
-        Import -->|"원본 그대로 INSERT/UPDATE"| RawDB[("raw_judgments 테이블\n(rawJson 불변 보존)")]
-        RawDB -->|"1차 파싱 시도"| Parser["JudgmentParser\n(parserVersion: law-prec-v4)"]
-        Parser -->|"성공 시 도메인 저장"| MainDB[("judgments 도메인 테이블")]
-        Parser -.->|"실패 시 보류 기록"| Pending["raw.parseError 기록\n(원문은 그대로 유지)"]
-    end
-    subgraph Phase2["2단계: 로컬 무중단 재파싱 (Reparse Phase)"]
-        Batch["judgment-reparse 배치 작업"] -->|"외부 호출 0건"| RawDB
-        RawDB -->|"최신 파서로 재해석"| Parser
-        Parser -->|"멱등적 업데이트"| MainDB
-    end
+    API["외부 Open API"] --> Collect["JudgmentImportService.collect()"]
+    Collect -->|"원본 그대로 저장"| RawDB[("raw_judgments\n(원문 불변 보존)")]
+    RawDB -->|"파싱 및 교차 검증"| Parser["JudgmentParser\n(law-prec-v4)"]
+    Parser -->|"성공 시 멱등 갱신"| MainDB[("judgments\n(도메인 테이블)")]
+    Parser -.->|"실패 시 보류 기록"| Pending["parseError 기록\n(원문 유지)"]
+    Batch["judgment-reparse 배치"] -->|"외부 호출 0건"| RawDB
 ```
 
 ### 아키텍처의 핵심 규칙
@@ -317,6 +308,8 @@ class JudgmentParser(private val mapper: JsonMapper) {
 }
 ```
 
+단기 연호 변환과 법원명 약칭 정규화의 실제 예외 케이스는 [공공 데이터 연호 변환과 사건번호 정규화 파싱 트러블슈팅](/posts/public-data-parsing-troubleshooting-dangi-court/)에서 별도로 정리했습니다.
+
 ---
 
 ## 수집과 재파싱 서비스 구현: `JudgmentImportService`
@@ -464,9 +457,9 @@ class JudgmentImportService(
 
 ---
 
-## 무중단 재파싱 배치 작업: 외부 쿼터 0건의 기적
+## 무중단 재파싱 배치 작업: 외부 쿼터 0건의 로컬 처리
 
-새로운 파서 버전(`law-prec-v4`)이 배포되었을 때, 기존 원문들을 자동으로 스캔하여 재파싱하는 배치 작업(`judgmentReparseJob`)을 구성합니다.
+새로운 파서 버전(`law-prec-v4`)이 배포되었을 때, 기존 원문들을 [JSON 체크포인트 재개 패턴](/posts/batch-checkpoint-resume-pattern/)으로 스캔하여 재파싱하는 배치 작업(`judgmentReparseJob`)을 구성합니다.
 
 ```kotlin
 // src/main/kotlin/com/example/server/judgment/application/JudgmentCollectionJobs.kt
@@ -635,15 +628,27 @@ class JudgmentImportTest : IntegrationTestSupport() {
 
 ---
 
-## 정리하며: 데이터 파이프라인의 핵심은 '결합도 낮추기'
+## 트레이드오프, 운영 함정 및 정리
 
-외부 시스템과 결합된 백엔드 파이프라인을 구축할 때 가장 경계해야 할 것은 **"외부 시스템의 불안정성과 내 서비스 도메인의 강한 결합"**입니다.
+외부 시스템과 결합된 백엔드 파이프라인에서 가장 경계해야 할 것은 **"외부 시스템의 불안정성과 내 서비스 도메인의 강한 결합"**입니다. 원문 불변 보존은 재파싱 비용을 극적으로 줄여 주지만, 모든 워크로드에 무조건 적합한 것은 아닙니다.
 
-1. **원문은 불변의 원천 기록(Source of Truth)입니다**:
-   API 스펙이나 파서 로직은 언제든 바뀔 수 있지만, "그 시점에 외부 시스템이 나에게 무엇을 보냈는가"는 변하지 않는 역사적 사실입니다. 이 사실을 데이터베이스에 영구 보존하는 것만으로도 미래에 발생할 수 있는 수많은 리스크를 사전에 예방할 수 있습니다.
-2. **수집과 파싱을 분리하면 운영이 편해집니다**:
-   수집기는 오직 "데이터를 가져와 원문에 적재하는 것"에만 집중하고, 파서는 "원문을 읽어 비즈니스 모델로 가공하는 것"에만 집중합니다. 파서의 정규식 하나를 고칠 때마다 외부 API 제공사의 눈치를 보거나 쿼터를 걱정할 필요가 완전히 사라집니다.
-3. **점진적 무중단 마이그레이션이 가능해집니다**:
-   파서 버전을 올리더라도 일괄 다운타임 없이 백그라운드 배치로 기존 원문들을 차례차례 안전하게 재파싱할 수 있습니다.
+### 언제 쓰지 말아야 하는가
 
-외부 데이터를 기반으로 서비스를 구축하고 계신다면, 응답을 곧바로 도메인 엔티티에 쏟아붓기 전에 **불변 원문 테이블과 버전 관리형 파서 구조**를 도입해 보시기를 강력히 추천합니다.
+PostgreSQL은 큰 `TEXT` 컬럼을 TOAST(The Oversized-Attribute Storage Technique)로 자동 압축해 저장하므로 수만~수십만 건의 JSON 원문은 디스크 부담이 크지 않습니다. 반면 **하루 수 테라바이트 단위로 유입되는 스트리밍 텔레메트리**나 **짧은 보존 기한이 법적으로 강제되는 민감 개인정보(PII)**를 주 OLTP 테이블에 영구 적재하면 스토리지 비용과 삭제 규정 준수 부담이 커집니다. 이런 경우에는 원문을 수명 주기 정책이 걸린 오브젝트 스토리지(S3/GCS)에 아카이브하고 RDBMS에는 오브젝트 키와 메타데이터만 남기는 편이 안전합니다.
+
+> **운영 함정: 트랜잭션 롤백과 풀 스캔 주의**  
+> `collect()`에서 파싱 예외(`JudgmentParseException`) 외의 예기치 않은 `RuntimeException`이 발생해 트랜잭션이 통째로 롤백되면 `raw_judgments`에 저장하려던 원문까지 함께 사라집니다. 원문 적재와 파싱 실패 기록이 유실되지 않도록 예외 경계를 명확히 관리하고, `reparseCandidates` 조회가 수십만 건 이상으로 커질 때는 `(parser_version, id)` 조건을 타는 부분 인덱스를 함께 설계해 배치 풀 스캔을 막아야 합니다.
+{: .prompt-warning }
+
+### 실무 적용 전 체크리스트
+
+- [ ] **파싱 전 원문 선(先) 커밋**: 파싱이나 교차 검증이 실패해도 원문 JSON과 실패 사유(`parseError`)를 롤백하지 않고 보존하는가?
+- [ ] **명시적 파서 버전 관리**: 정규화 규칙이나 추출 필드가 바뀔 때마다 `parserVersion` 상수를 올려 재파싱 대상을 자동 식별하는가?
+- [ ] **수동 데이터 및 삭제 건 보호**: 자동 재파싱이 관리자가 수동 입력(`MANUAL`)했거나 소프트 삭제한 도메인 레코드를 덮어쓰지 않도록 차단했는가?
+- [ ] **수집과 재파싱의 단일 경로 유지**: `collect()`와 `reparse()`가 동일한 `parseAndApply()` 메서드를 공유해 로컬 재파싱 결과가 신규 수집과 완전히 일치하는가?
+
+### 참고 자료
+
+{% linkpreview "https://www.postgresql.org/docs/current/storage-toast.html" %}
+
+{% linkpreview "https://docs.spring.io/spring-data/jpa/reference/jpa/transactions.html" %}

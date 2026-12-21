@@ -83,11 +83,11 @@ The header specifies RS256 and includes a key ID. The payload includes an issuer
 }
 ```
 
-A key ID helps a verifier choose among public keys it already trusts, such as keys published by a configured issuer. The verifier still has to validate the signature and enforce the expected algorithm, issuer, audience, and time bounds for its application. A decoded claim by itself does not authenticate the caller.
+A key ID helps a verifier choose among public keys it already trusts, such as keys published by a configured issuer via JWKS. The verifier still has to validate the signature and enforce the expected algorithm, issuer, audience, and time bounds for its application. A decoded claim by itself doesn't authenticate the caller. Grouping custom fields like `user_id` and `email` under `https://api.openai.com/...` namespaces also follows RFC 7519's collision-resistant naming guidance, so downstream services don't accidentally confuse them with claims from another identity provider.
 
 ## Velog access and refresh tokens
 
-The access token uses HS256 with a short payload. The observed issuer is `velog.io`, and this sample uses `sub` to mark it as an access token.
+The access token uses HS256 with a short payload. The observed issuer is `velog.io`, and this sample uses `sub` to mark it as an access token rather than storing a user identifier there.
 
 ```json
 {
@@ -106,7 +106,7 @@ The access token uses HS256 with a short payload. The observed issuer is `velog.
 }
 ```
 
-The refresh sample uses the same signing algorithm. Its payload identifies the user, carries a separate `token_id`, and has an expiration beyond that of the access token.
+The refresh sample uses the same signing algorithm. Its payload identifies the user, carries a separate `token_id`, and has an expiration far beyond that of the access token.
 
 ```json
 {
@@ -126,11 +126,11 @@ The refresh sample uses the same signing algorithm. Its payload identifies the u
 }
 ```
 
-The identifier gives a service a handle for looking up or revoking that refresh token if it maintains a server-side record. Its presence in the JWT does not prove how the service stores or revokes tokens.
+Keeping the access payload limited to a UUID `user_id` keeps every HTTP `Authorization` header small and avoids exposing sequential account counts. Separating the refresh identifier (`token_id`) gives the backend a concrete handle for looking up or revoking a single device session if it maintains a server-side record. Its presence in the JWT doesn't prove how the service stores or revokes tokens, but it's the structural hook you need to support targeted logout or rotation.
 
 ## OKKY access and refresh tokens
 
-The access token uses HS512. Its payload contains numeric user, avatar, and person identifiers alongside a `roles` claim.
+The access token uses HS512. Its payload contains numeric user, avatar, and person identifiers alongside a `roles` claim, while omitting `iss` and `sub`.
 
 ```json
 {
@@ -166,7 +166,7 @@ The refresh payload is smaller and carries a separate `tokenId`.
 }
 ```
 
-A signed JWT payload can be decoded by anyone who holds it. Internal identifiers, including sequential ones, are visible to that holder. I keep identifiers and personal data out unless the consumer has a concrete reason to use them.
+Embedding `roles`, `avatarId`, and `personId` directly in the access token saves extra database queries on routine API calls. The flip side is staleness: if a user's role or avatar changes, the old claim stays valid until `exp` passes. And because a signed JWT payload can be Base64URL-decoded by anyone who holds it, internal identifiers—including sequential integers—are visible to the client. I keep sequential IDs and personal data out of payloads unless the consumer has a concrete reason to read them.
 
 ## Compare the sample designs
 
@@ -179,18 +179,31 @@ A signed JWT payload can be decoded by anyone who holds it. Internal identifiers
 | Token type | Access token from a separate issuance flow | `sub` distinguishes access and refresh in the samples | Refresh sample has `tokenId` |
 | `iss` | Present | Present | Absent in the samples |
 
-RS256 lets a verifier check a signature using a public key. With HMAC, the same secret is needed for signing and verification. That difference matters if several services verify incoming tokens and only the authentication service should issue them. A trusted set of public keys and a key ID can support rotation without sharing the signing key.
+Comparing the three side by side highlights two practical trade-offs:
 
-Velog and OKKY both show a refresh identifier and a narrow refresh payload. That is the part I want to borrow. In the club project I had focused on extending the access token's `exp`. A shorter access lifetime paired with revocable refresh tokens gives the service a more specific way to end a session.
+- **Symmetric HMAC vs. asymmetric RSA/ECDSA**: If a single monolith both issues and verifies tokens, `HS256` or `HS512` keeps configuration simple and verification fast. Once multiple services or an API gateway validate incoming tokens, sharing a symmetric secret turns every verifier into a potential token issuer. Asymmetric signing with `RS256` (or `ES256`) and a `kid` header lets you publish public keys and rotate signing keys without handing out the private key.
+- **Claim richness vs. header bloat and staleness**: Carrying `scp`, `roles`, or profile fields inside the access token avoids a database read per request, but it inflates every HTTP request header and locks in stale permissions until `exp`. Keeping refresh tokens minimal—just a user identifier and a `token_id`—avoids repeating unnecessary data on long-lived credentials.
+
+### When not to use stateless JWTs
+
+Even with a clean claim schema, **stateless JWTs aren't always the right session mechanism**. If your application needs immediate server-side revocation—such as kicking out a compromised account, revoking admin privileges immediately, or enforcing single-device login—a purely stateless access token can't stop a valid signature before `exp`. Once you add a Redis token-version check or denylist on every request (see [instant stateless JWT revocation with Redis](/en/posts/stateless-jwt-instant-revocation-redis/)), you've already reintroduced server-side state on the hot path. For a single-domain web app where instant revocation matters most, standard HTTP-only server sessions are simpler and carry fewer edge cases.
+
+> Signing a JWT protects integrity, not confidentiality. Anyone who can read the token can Base64URL-decode the header and payload, so never place secrets, sensitive personal data, or internal fields you don't want exposed into claims.
+{: .prompt-warning }
 
 ## Decide what a verifier actually needs
 
-- Keep access tokens short-lived enough for the service's session and exposure requirements.
-- Include a refresh identifier when you need to revoke just one refresh token, and back it with server-side state.
-- Include only identity and authorization fields the consuming service needs.
-- Use a fixed validation policy per token type and check the expected issuer and audience where the design requires them.
-- Plan key rotation if multiple services verify tokens with a trusted public key set.
+ChatGPT's token structure scales best across independent resource servers because asymmetric keys, `kid`, and `scp` scopes let each service verify tokens without sharing signing secrets. From Velog and OKKY, the takeaway I wanted most for my club project was separating short-lived access tokens from minimal, individually revocable refresh tokens rather than simply stretching the access token's `exp`.
 
-The exact claims and their current values belong to the issuer. I use these sample shapes to compare choices in my own design.
+Before finalizing a JWT schema for a new service, I check these four items:
 
-[RFC 7519 on JWT claims](https://www.rfc-editor.org/rfc/rfc7519#section-4)
+- [ ] **Short access lifetime with refresh rotation**: Is the access token `exp` short enough for your exposure window, paired with a refresh flow?
+- [ ] **Individually revocable refresh tokens**: Does the refresh token carry a unique identifier (`jti` or `token_id`) backed by server-side state so a single session can be revoked?
+- [ ] **Minimal, non-sensitive claims**: Are personal details, secrets, and sequential internal IDs excluded unless a verifier strictly needs them?
+- [ ] **Asymmetric keys and `kid` for multi-service verification**: If more than one service verifies tokens, have you planned public-key verification and key rotation with `kid`?
+
+The exact claims and their current values belong to each issuer. I use these observed shapes as concrete baselines when weighing trade-offs in my own designs.
+
+{% linkpreview "https://datatracker.ietf.org/doc/html/rfc7519" %}
+
+{% linkpreview "https://datatracker.ietf.org/doc/html/rfc9700" %}

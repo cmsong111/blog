@@ -34,6 +34,8 @@ flowchart TD
 
 느린 호출도 실패만큼 위험합니다. `slow-call-duration-threshold`보다 오래 걸린 호출은 성공이어도 느린 호출로 세고, 그 비율이 `slow-call-rate-threshold`를 넘으면 회로가 열립니다. 이 값은 read 타임아웃보다 짧게 잡아야 타임아웃으로 끊기기 전에 "느려지는 중"을 감지할 수 있습니다.
 
+`HALF_OPEN` 상태에서는 `permitted-number-of-calls-in-half-open-state`로 지정한 3건만 시험 호출로 통과시키고, 그 결과가 나오기 전까지 들어오는 나머지 요청은 `CallNotPermittedException`으로 차단합니다. 막 회복 중인 외부 API에 트래픽이 한꺼번에 쏟아지는 현상을 막기 위한 장치입니다. 또한 `automatic-transition-from-open-to-half-open-enabled: true`를 켜 두면, `wait-duration-in-open-state`가 지났을 때 새 요청이 들어오지 않아도 내부 타이머가 상태를 `HALF_OPEN`으로 전환해 모니터링 지표에 현재 상태가 바로 드러납니다.
+
 ## Bulkhead 방식 비교와 선택 기준
 
 | 구분 | Semaphore Bulkhead | ThreadPool Bulkhead |
@@ -162,6 +164,8 @@ class NoticeCache {
 
 폴백을 가장 바깥인 `@Retry`에 단 것이 핵심입니다. `@CircuitBreaker`에 폴백을 달면 예외가 그 안에서 삼켜져 바깥의 Retry가 재시도할 기회 자체가 사라집니다. 또 회로가 열렸을 때 나오는 `CallNotPermittedException`은 `retry-exceptions`에 없으므로 재시도 없이 곧바로 폴백으로 넘어갑니다.
 
+설정의 세부 항목도 의도가 분명합니다. `spring-boot-starter-aop`를 추가한 이유는 Resilience4j 어노테이션이 Spring AOP 프록시로 동작하기 때문이며, 같은 빈 내부에서 `this`로 메서드를 직접 호출하면 애스펙트가 전혀 타지 않으므로 반드시 외부 빈 경계에서 호출해야 합니다. 세마포어 Bulkhead의 `max-wait-duration`을 `0`으로 두면 10개 슬롯이 모두 찼을 때 11번째 요청이 스레드를 붙잡고 기다리지 않고 즉시 `BulkheadFullException`을 던져 캐시 폴백으로 빠집니다. 마지막으로 `record-exceptions`에는 네트워크·타임아웃 오류(`ResourceAccessException`)와 5xx(`HttpServerErrorException`)만 넣고 4xx(`HttpClientErrorException`)는 제외해, 잘못된 요청 파라미터 때문에 회로가 열리는 일을 막았습니다.
+
 ## 동작 확인과 모니터링
 
 ```bash
@@ -188,3 +192,6 @@ curl -s "localhost:8080/actuator/metrics/resilience4j.bulkhead.available.concurr
 - [ ] 폴백을 가장 바깥 애스펙트에 두어 Retry가 정상 동작하는가?
 - [ ] 4xx처럼 우리 요청이 잘못된 경우를 실패율에서 제외했는가?
 - [ ] 상태 전이 메트릭에 알림을 걸어 회로가 열린 사실을 바로 알 수 있는가?
+
+{% linkpreview "https://resilience4j.readme.io/docs/circuitbreaker" %}
+{% linkpreview "https://resilience4j.readme.io/docs/bulkhead" %}

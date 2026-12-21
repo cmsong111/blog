@@ -186,7 +186,7 @@ docker logs order-api --tail 1 | jq '{msg: .message, traceId, spanId, orderId}'
 }
 ```
 
-OTLP 경로로 들어간 로그는 Loki에서 `trace_id`, `span_id`가 structured metadata로 저장됩니다. Grafana Explore에서 `{service_name="order-api"} | trace_id="4bf92f3577b34da6a3ce929d0e0e4736"`처럼 조회하면 한 요청의 로그만 깔끔하게 모입니다.
+OTLP 경로로 들어간 로그는 Loki에서 `trace_id`, `span_id`가 스트림 레이블이 아니라 structured metadata로 저장됩니다. 요청마다 달라지는 고카디널리티 값을 스트림 레이블로 올리면 Loki 인덱스가 급격히 커지기 때문입니다. 대신 저카디널리티 레이블인 `service_name`으로 스트림을 먼저 좁힌 뒤 Grafana Explore에서 `{service_name="order-api"} | trace_id="4bf92f3577b34da6a3ce929d0e0e4736"`처럼 조회하면 한 요청의 로그만 깔끔하게 모입니다.
 
 > 스타터의 기본 샘플링 확률은 `0.1`입니다. 샘플링되지 않은 요청도 MDC에는 `traceId`가 찍히지만 Tempo에는 해당 트레이스가 없습니다. "로그에 traceId는 있는데 트레이스가 안 보인다"는 대부분 이 경우이므로, 홈랩 검증 단계에서는 `1.0`으로 두고 확인하는 편이 덜 헷갈립니다.
 {: .prompt-warning }
@@ -203,3 +203,6 @@ OTLP 경로로 들어간 로그는 Loki에서 `trace_id`, `span_id`가 structure
 - [ ] 비즈니스 키는 MDC 대신 `addKeyValue`로 남기는가
 - [ ] 로컬 개발 콘솔은 사람이 읽는 패턴으로 유지했는가
 - [ ] 샘플링 비율과 "traceId는 있으나 트레이스가 없는" 상황을 팀이 이해하고 있는가
+
+{% linkpreview "https://docs.spring.io/spring-boot/reference/features/logging.html" %}
+{% linkpreview "https://docs.micrometer.io/tracing/reference/index.html" %}

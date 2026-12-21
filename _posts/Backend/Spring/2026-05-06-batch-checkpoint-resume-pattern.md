@@ -32,6 +32,15 @@ image:
 ![관리자 작업 이어 실행(RESUME) 대시보드 화면](/assets/images/2026-05-06/admin-jobs-resume-button.png)
 _그림 1. 완성된 관리자 대시보드 (`/admin/jobs`). 150건 처리 후 안전하게 중단된 작업의 JSON 체크포인트(page=42, 68건 대기)가 보존되어 있으며, [이어 실행] 버튼을 통해 즉시 재개할 수 있습니다._
 
+| 기준 | 자체 JSON 체크포인트 (`REQUIRES_NEW`) | Spring Batch `JobRepository` (`ExecutionContext`) |
+| :--- | :--- | :--- |
+| 상태 저장 단위 | 페이지 번호 + 미처리 일련번호(`pending`) 목록 | 스텝 단위 `ExecutionContext` 키-값 + 청크 오프셋 |
+| 트랜잭션 경계 | 외부 API 호출 완료 후 항목별 짧은 독립 커밋 | 청크(N건) 단위 일괄 트랜잭션 |
+| 부분 페이지 재개 | 42페이지 36번째 항목부터 중복 조회 없이 재개 | 커스텀 `ItemStreamReader` 상태 관리 직접 구현 필요 |
+| 스키마·운영 제어 | 기존 `job_settings`/`job_runs` 2개 컬럼으로 통합 | `BATCH_*` 9개 테이블 및 JobParameters 규약 관리 |
+
+**언제 쓰지 말아야 하는가.** 분당 수백만 건의 내부 DB 레코드를 읽고 변환하는 순수 로컬 ETL 배치에서는 항목마다 `REQUIRES_NEW` 커밋을 열면 PostgreSQL WAL I/O가 병목이 됩니다. 이런 대용량 DB-to-DB 작업은 Spring Batch의 청크 처리나 `JdbcTemplate` 벌크 업서트가 훨씬 적합하며, 이 패턴은 건당 100ms~1초가 걸리는 순차 외부 API 수집에 맞춰 쓰는 것이 맞습니다.
+
 ---
 
 ## 1. 체크포인트 상태 머신: JSON 기반 커서 모델링
@@ -72,17 +81,13 @@ data class JudgmentCollectionCursor(
 4. **완료 상태 전이**: 마지막 페이지(`lastPage == true`)이면서 `pending`의 크기가 1개인 마지막 항목을 처리하면 `done = true`로 상태를 마킹합니다.
 
 ```mermaid
-stateDiagram-v2
-    [*] --> Idle: 작업 대기
-    Idle --> FetchPage: pending 목록이 비어 있음
-    FetchPage --> FetchPage: 100건 수신 후 pending 채움 & page++
-    FetchPage --> ConsumeItem: pending.first() 추출
-    ConsumeItem --> SaveAndCommit: 개별 트랜잭션(REQUIRES_NEW) 성공
-    SaveAndCommit --> ConsumeItem: pending.drop(1) 반영 후 체크포인트 갱신
-    ConsumeItem --> RollbackAndSkip: 파싱/DB 오류 발생
-    RollbackAndSkip --> ConsumeItem: 엔티티 롤백 & 에러 기록 후 pending.drop(1)
-    ConsumeItem --> Complete: lastPage=true && pending 소진
-    Complete --> [*]: 작업 종료 (done=true)
+flowchart TD
+    A["작업 시작 / 커서 복원"] --> B{"pending 목록\n비어 있음?"}
+    B -->|"예"| C["목록 API 호출\npending 100건 채움 & page++"]
+    C --> D["pending.first() 소비\n상세 API 호출"]
+    B -->|"아니오"| D
+    D --> E["REQUIRES_NEW 커밋\npending.drop(1) 체크포인트 저장"]
+    E -.->|"lastPage && 소진"| F["done = true 완료"]
 ```
 
 ---
@@ -288,40 +293,16 @@ class JobStateStore(
 ```
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    actor Batch as JudgmentCollectionJobs
-    participant Context as JobContext
-    participant Store as JobStateStore (REQUIRES_NEW)
-    participant Importer as JudgmentImportService
-    participant DB as PostgreSQL (Business & Meta)
-    Batch->>Context: processResult("prec:214589", nextJsonCursor, action)
-    Context->>Context: check() (리스 만료 & 취소 요청 검증)
-    Context->>Store: recordResult(runId, itemKey, nextCursor)
-    
-    activate Store
-    Note over Store,DB: 새 트랜잭션 Tx-Item 시작
-    Store->>Importer: action() 실행 (판례 파싱 및 엔티티 저장 시도)
-    
-    alt 파싱 또는 비즈니스 로직 에러 발생
-        Importer-->>Store: error = "MalformedXmlException: 닫는 태그 누락"
-        Note over Store: 비즈니스 엔티티는 저장하지 않음
-        Store->>DB: INSERT INTO job_run_errors (runId, itemKey, error)
-        Store->>DB: UPDATE job_runs SET failureCount++, checkpoint = nextCursor
-        Store->>DB: UPDATE job_settings SET checkpoint = nextCursor
-    else 정상 저장 성공
-        Importer->>DB: INSERT INTO raw_judgments (...)
-        Importer-->>Store: error = null
-        Store->>DB: UPDATE job_runs SET successCount++, checkpoint = nextCursor
-        Store->>DB: UPDATE job_settings SET checkpoint = nextCursor
-    end
-    
-    Note over Store,DB: Tx-Item 독립 커밋 완료!
-    deactivate Store
-    
-    Store-->>Context: return (error == null)
-    Context-->>Batch: 다음 판례로 계속 진행
+flowchart TD
+    A["JobContext.processResult()"] --> B["context.check()\n리스·취소 플래그 검증"]
+    B --> C["JobStateStore.recordResult()\nREQUIRES_NEW 시작"]
+    C --> D{"action() 결과\n에러 문자열 반환?"}
+    D -->|"null (성공)"| E["도메인 저장 + successCount++\n체크포인트 커밋"]
+    D -.->|"에러 반환"| F["도메인 미저장 + job_run_errors\nfailureCount++ & 체크포인트 커밋"]
 ```
+
+> **운영 주의사항**: `JobStateStore.recordResult()`는 `Propagation.REQUIRES_NEW`로 새 DB 커넥션을 엽니다. 호출 측인 `collect()`나 상위 서비스 메서드에 실수로 `@Transactional`을 붙여 두면 외부 트랜잭션이 커넥션을 점유한 채 내부 커넥션을 추가로 요구해 HikariCP 풀 데드락이 발생할 수 있습니다. 배치 루프 메서드는 반드시 논트랜잭션으로 유지하고, `action()` 내부에서 복구 가능한 파싱·검증 오류는 예외를 던지지 않고 에러 문자열로 반환해야 체크포인트와 `job_run_errors`가 같은 트랜잭션에서 원자적으로 커밋됩니다.
+{: .prompt-warning }
 
 이 패턴의 결정적인 장점은 **"외부 API로부터 잘못된 데이터가 내려오더라도, 해당 1건만 실패 이력에 기록되고 커서는 다음 번호로 정상 전진한다"**는 점입니다. 따라서 문제 있는 데이터 1건 때문에 전체 배치가 죽거나, 다음 스케줄러 실행 때 동일한 에러를 무한 반복하는 대참사가 완전히 차단됩니다.
 
@@ -501,15 +482,14 @@ fun activate(id: Long) {
 
 ## 6. 정리 및 실무 권장사항
 
-Spring Batch의 거대한 청크 트랜잭션 프레임워크 없이도, Kotlin과 스프링의 기본 기능(`@Transactional(propagation = REQUIRES_NEW)`, Jackson, PostgreSQL)만으로 견고한 체크포인트 상태 머신을 완성할 수 있었습니다.
+Spring Batch의 거대한 청크 트랜잭션 프레임워크 없이도, Kotlin과 스프링의 기본 기능(`@Transactional(propagation = REQUIRES_NEW)`, Jackson, PostgreSQL)만으로 외부 API 수집에 특화된 체크포인트 상태 머신을 구성할 수 있습니다. 운영 적용 전 점검할 네 가지 항목입니다.
 
-실무에서 이 패턴을 적용할 때 다음 원칙을 반드시 기억하시기 바랍니다:
+- [ ] 외부 HTTP 호출(`client.detail(...)`)을 `@Transactional` 바깥에 두고, 순수 DB 쓰기만 짧은 `REQUIRES_NEW`로 격리했는가
+- [ ] 재실행이나 중복 수신이 발생해도 안전하도록 도메인 저장 로직을 유니크 인덱스 또는 `ON CONFLICT DO UPDATE` 기반 멱등 쓰기로 구현했는가
+- [ ] 커서 JSON에는 페이지·ID 위주의 최소 상태만 담고, 컬럼 한도(10,000자) 초과 전 부가 메타데이터를 잘라내는 방어 로직을 두었는가
+- [ ] 상태 갱신 시 `job_settings`에 비관적 락(`lockByName`)을 걸어 취소·만료된 워커가 최신 체크포인트를 덮어쓰지 못하게 막았는가
 
-1. **외부 I/O와 DB 트랜잭션의 엄격한 분리**:
-   외부 HTTP 호출(`client.detail(...)`)은 절대 `@Transactional` 안에서 수행하지 마세요. 외부 호출이 끝난 뒤 순수 DB 쓰기 단계(`action()`)에만 짧은 독립 트랜잭션을 적용해야 커넥션 풀 고갈을 방지할 수 있습니다.
-2. **비즈니스 저장 로직의 멱등성(Idempotency) 보장**:
-   체크포인트를 통해 중복 실행을 최소화하더라도, 분산 환경에서는 동일 데이터가 재전송될 가능성이 언제나 존재합니다. DB 저장 로직은 항상 `ON CONFLICT DO UPDATE` 또는 유니크 인덱스 기반의 멱등한 저장을 보장해야 합니다.
-3. **체크포인트 크기 모니터링**:
-   커서 객체에 과도한 비즈니스 데이터를 담지 마세요. 식별자(ID 목록, 페이지 번호) 위주로 가볍게 유지하고, 예외적으로 긴 메타데이터는 안전하게 잘라내는 방어 로직을 마련해야 합니다.
+### 참고 자료
 
-대규모 외부 데이터 수집 배치를 설계하고 계신다면, 무거운 프레임워크 도입에 앞서 작고 단단한 **JSON 체크포인트 상태 머신과 트랜잭션 격리 패턴**을 적극 검토해 보시길 권장합니다.
+{% linkpreview "https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/tx-propagation.html" %}
+{% linkpreview "https://docs.spring.io/spring-batch/reference/index.html" %}

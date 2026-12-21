@@ -53,18 +53,12 @@ _그림 1. `./gradlew bootRun` 실행 시 Docker Compose를 자동 감지하여 
 
 ```mermaid
 flowchart TD
-    Start["1. ./gradlew bootRun (dev 프로필)"] --> DCM["2. DockerComposeLifecycleManager"]
-    DCM --> Up["3. docker compose up -d 실행"]
-    Up --> Health{"4. 컨테이너 Healthcheck 통과 대기 (pg_isready, redis-cli ping)"}
-    Health -- 성공 --> DPS["5. DynamicPropertySource 등록 (spring.datasource.url 등 동적 주입)"]
-    DPS --> JPA["6. Hibernate DDL 반영 (ddl-auto: update)"]
-    JPA --> Init["7. SQL 초기화 (seed-dev.sql 실행)"]
-    Init --> Check{"8. PL/pgSQL DO 블록: 기준 유저 존재 여부 검사"}
-    Check -- "기존 유저 존재 (재기동)" --> Skip["9. RETURN (0ms 조기 종료, 중복 방지)"]
-    Check -- "비어 있는 DB (최초 기동)" --> Insert["10. 유저·판사·판례·게시글 10건 일괄 INSERT"]
-    Skip --> Admin["11. DevAdminInitializer (관리자 계정 생성)"]
-    Insert --> Admin
-    Admin --> Ready["12. Tomcat 8080 포트 리스닝 및 애플리케이션 준비 완료"]
+    Compose["./gradlew bootRun<br/>Docker Compose 기동 + Healthcheck"] -->|"Healthy"| JPA["ConnectionDetails 주입 및<br/>Hibernate ddl-auto: update"]
+    JPA --> Seed{"PL/pgSQL DO 블록:<br/>기준 유저 존재 여부"}
+    Seed -->|"존재 (재기동)"| Skip["RETURN 조기 종료 (3 ms)"]
+    Seed -->|"없음 (최초 기동)"| Insert["유저·판사·판례·댓글 INSERT"]
+    Skip --> Ready["DevAdminInitializer + Tomcat 준비"]
+    Insert --> Ready
 ```
 
 핵심은 **Docker Compose 모듈이 컨테이너의 헬스체크 통과 시점까지 애플리케이션 초기화를 안전하게 지연**시키고, **PostgreSQL의 PL/pgSQL 블록이 멱등성 검사를 전담**하는 구조입니다.
@@ -98,7 +92,7 @@ dependencies {
 
 ### 3.2 `docker-compose.yaml` 작성과 헬스체크 설정
 
-프로젝트 루트 경로에 `docker-compose.yaml`을 생성합니다. 여기서 가장 중요한 포인트는 **각 서비스의 `healthcheck` 블록**입니다. 헬스체크가 없으면 컨테이너 프로세스는 떴지만 데이터베이스 엔진이 내부 초기화 중일 때 스프링 부트가 커넥션을 맺으려다 실패할 수 있습니다.
+프로젝트 루트 경로에 `docker-compose.yaml`을 생성합니다. 여기서 가장 중요한 포인트는 **각 서비스의 `healthcheck` 블록**입니다. 헬스체크가 없으면 컨테이너 프로세스는 떴지만 데이터베이스 엔진이 내부 초기화 중일 때 스프링 부트가 커넥션을 맺으려다 실패할 수 있습니다(자세한 헬스체크 설계는 [Docker Compose `depends_on`과 `condition: service_healthy` 설정 가이드](/posts/docker-compose-depends-on-healthy/) 참고).
 
 ```yaml
 # docker-compose.yaml
@@ -160,7 +154,7 @@ spring:
 ![Docker Desktop에서 PostgreSQL과 Redis 컨테이너가 정상 구동 중인 대시보드 화면](/assets/images/2026-05-19/docker-desktop-postgres-redis-running.png)
 _그림 2. Spring Boot 기동과 동시에 Docker Desktop에 생성 및 구동된 demo-backend-server스프링 부트 백엔드 컨테이너 그룹 (PostgreSQL 17, Redis 7)_
 
-> Spring Boot 프로세스가 종료되어도 기본적으로 도커 컨테이너는 내려가지 않고 유지됩니다(`lifecycle-management: start-only`). 따라서 코드를 수정하고 다시 실행할 때 컨테이너 재시작 대기 시간 없이 1~2초 만에 초고속 재기동이 가능합니다.
+> Spring Boot 프로세스가 종료되어도 기본적으로 도커 컨테이너는 내려가지 않고 유지됩니다(`lifecycle-management: start-only`). 따라서 코드를 수정하고 다시 실행할 때 컨테이너 재시작 대기 시간 없이 1~2초 만에 빠르게 재기동할 수 있습니다.
 {: .prompt-info }
 
 ---
@@ -266,7 +260,7 @@ $seed$;
 이렇게 하면 데이터베이스 내부의 `seq` 카운터가 증가하지 않아, 이후 애플리케이션에서 신규 엔티티를 `save()`할 때 시퀀스가 1을 채번하면서 `Unique index or primary key violation` 에러가 터지게 됩니다.
 
 따라서 위의 SQL처럼:
-- 기본키가 UUIDv7인 경우 고정된 식별자를 명시합니다.
+- 기본키가 UUIDv7인 경우 고정된 식별자를 명시합니다([JPA 엔티티 기본키로 UUIDv7을 선택한 이유](/posts/why-uuidv7-for-jpa-entity-pk/) 참고).
 - 자동 증가 ID를 갖는 연관 테이블(`articles`, `judgments`)을 참조할 때는 `JOIN` 절을 통해 사건번호(`case_number`) 같은 **도메인 자연키로 조회하여 동적 주입**함으로써 시퀀스 충돌을 원천 차단했습니다.
 
 ---
@@ -365,27 +359,38 @@ docker compose down -v
 
 ---
 
-## 7. 정리 및 배운 점
+## 7. 트레이드오프, 운영 함정 및 정리
 
-로컬 개발 환경에서의 개발자 경험(DX)은 단순히 "편하다"는 감상을 넘어 팀의 전체적인 생산성과 코드 품질에 직결됩니다.
+로컬 개발 환경에서의 개발자 경험(DX)은 단순히 "편하다"는 감상을 넘어 팀의 온보딩 속도와 코드 품질에 직결됩니다.
 
 | 구분 | 도입 전 | 도입 후 |
 | :--- | :--- | :--- |
-| **인프라 기동** | 터미널 별도 분리 후 수동 `docker compose up` | `./gradlew bootRun` 시 100% 자동 기동 및 헬스체크 대기 |
+| **인프라 기동** | 터미널 별도 분리 후 수동 `docker compose up` | `./gradlew bootRun` 시 자동 기동 및 헬스체크 대기 |
 | **환경 변수 관리** | 포트, DB URL, 레디스 비밀번호 수동 주입 | Spring Boot `ConnectionDetails` 동적 주입 |
-| **데이터 보존** | `ddl-auto: create`로 재시작 시 수집 데이터 유실 | `ddl-auto: update`로 수집된 판례 데이터 안전 유지 |
+| **데이터 보존** | `ddl-auto: create`로 재시작 시 수집 데이터 유실 | `ddl-auto: update`로 수집된 판례 데이터 유지 |
 | **예제 데이터 적재** | PK 충돌 오류 또는 빈 데이터베이스 수동 적재 | PL/pgSQL `DO` 블록으로 멱등 단 1회 안전 적재 |
 | **초기화 비용** | 복잡한 수동 스크립트 실행 | `docker compose down -v` 한 줄로 클린 복구 |
 
-특히 **"PostgreSQL의 `DO` 블록과 `ScriptUtils`의 커스텀 구분자(`^^^ END OF SCRIPT ^^^`) 조합"**은 별도의 마이그레이션 도구(Flyway/Liquibase)를 도입하기 전 단계의 초기 프로토타입이나 개발 단계에서 매우 가볍고 우아하게 멱등성을 확보할 수 있는 실용적인 패턴이었습니다.
+### 언제 쓰지 말아야 하는가
 
-로컬 환경 설정에 매번 시간을 빼앗기거나 DB 재시작 때마다 테스트 데이터가 날아가 스트레스를 받고 계셨다면, Spring Boot Docker Compose와 PL/pgSQL 멱등 시드 패턴을 적용해 보시길 추천합니다.
+**"PostgreSQL의 `DO` 블록 + `ScriptUtils` 커스텀 구분자(`^^^ END OF SCRIPT ^^^`) + `ddl-auto: update`"** 조합은 로컬 `dev` 프로필에서 빠르게 개발 환경을 표준화할 때 가장 빛을 발합니다. 반면 **스테이징·프로덕션 환경**에서는 `ddl-auto: update`가 컬럼 이름 변경, `NOT NULL` 백필, 롤백을 안전하게 처리하지 못하므로 절대 사용하지 말고 Flyway나 Liquibase 같은 버전 관리형 마이그레이션 도구를 써야 합니다. 또한 `DO $seed$` 문법은 PostgreSQL 전용이므로 H2 인메모리 DB를 쓰는 슬라이스 테스트에서는 동작하지 않습니다.
 
----
+> **운영 함정: 프로필 격리 누락과 `spring-boot-docker-compose` 배포 포함**  
+> `seed-dev.sql`을 기본 `data.sql` 이름으로 두거나 `application.yaml` 공통 설정에 `spring.sql.init.mode: always`를 선언하면 운영 배포나 통합 테스트에서도 시드 스크립트가 실행되어 치명적인 데이터 오염이 발생합니다. 시드 경로는 반드시 `application-dev.yaml`에만 한정하고, `spring-boot-docker-compose` 의존성은 `developmentOnly` 스코프로 격리해 프로덕션 JAR에 포함되지 않도록 막아야 합니다.
+{: .prompt-warning }
 
-## 참고 자료
+### 실무 적용 전 체크리스트
 
-- [Spring Boot Official Docs - Docker Compose Support](https://docs.spring.io/spring-boot/reference/features/dev-services.html#features.dev-services.docker-compose)
-- [PostgreSQL Documentation - DO Statement](https://www.postgresql.org/docs/current/sql-do.html)
-- [PostgreSQL Documentation - PL/pgSQL Structure](https://www.postgresql.org/docs/current/plpgsql-structure.html)
+- [ ] **의존성 스코프 격리**: `spring-boot-docker-compose`를 `implementation`이 아닌 `developmentOnly`로 선언했는가?
+- [ ] **서비스별 헬스체크 명시**: `docker-compose.yaml`의 PostgreSQL과 Redis 서비스에 `healthcheck`를 정의해 준비 완료 전 커넥션 실패를 차단했는가?
+- [ ] **초기화 순서와 구분자 설정**: `application-dev.yaml`에 `defer-datasource-initialization: true`와 커스텀 `spring.sql.init.separator`를 함께 지정했는가?
+- [ ] **IDENTITY 시퀀스 보호**: 숫자 기본키 하드코딩을 피하고, 연관 테이블 외래키는 사건번호 같은 도메인 자연키 `JOIN`으로 동적 해결했는가?
+
+### 참고 자료
+
+{% linkpreview "https://docs.spring.io/spring-boot/reference/features/dev-services.html#features.dev-services.docker-compose" %}
+
+{% linkpreview "https://www.postgresql.org/docs/current/sql-do.html" %}
+
+{% linkpreview "https://www.postgresql.org/docs/current/plpgsql-structure.html" %}
 

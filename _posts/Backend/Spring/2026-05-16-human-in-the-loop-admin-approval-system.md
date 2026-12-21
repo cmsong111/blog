@@ -28,7 +28,7 @@ image:
 [원칙] 뉴스는 발견 근거일 뿐이며, 판례는 공식 원문으로만 확정한다.
 ```
 
-이를 해결하기 위해 AI의 역할은 '후보 발굴 및 쟁점 요약'으로 한정하고, **운영자가 관리자 콘솔에서 미확인 정보를 손쉽게 보정(Correction)하여 공식 API와 재대조한 뒤, 클릭 한 번으로 공식 수집 파이프라인에 안전하게 편입시키는 휴먼 인 더 루프(Human-in-the-Loop, HITL) 관리자 시스템**을 구축하기로 결정했습니다.
+이를 해결하기 위해 AI의 역할은 '후보 발굴 및 쟁점 요약'으로 한정하고, **운영자가 관리자 콘솔에서 미확인 정보를 손쉽게 보정(Correction)하여 공식 API와 재대조한 뒤, 클릭 한 번으로 공식 수집 파이프라인에 안전하게 편입시키는 휴먼 인 더 루프(Human-in-the-Loop, HITL) 관리자 시스템**을 구축하기로 결정했습니다. (HITL 체크포인트와 에이전트 안전성의 개념적 배경은 [Human-in-the-Loop(HITL) 설계와 에이전트 안전성](/posts/human-in-the-loop-hitl-and-agent-safety/) 글에서 별도로 다루었습니다.)
 
 ![관리자 판결 탐색 후보 목록 대시보드 화면](/assets/images/2026-05-16/admin-discovery-candidates-list-ui.png)
 _그림 1. 완성된 관리자 판결 탐색 후보 대시보드 화면 (`/admin/judgment-discoveries`). 상태별 탭, 우선순위, 사건번호 식별 상태, 독립 출처 수가 한눈에 표시됩니다._
@@ -40,19 +40,13 @@ _그림 1. 완성된 관리자 판결 탐색 후보 대시보드 화면 (`/admin
 후보 데이터는 AI의 최초 탐색부터 최종 판례 적재까지 아래와 같은 6단계 상태 머신(State Machine)을 따릅니다:
 
 ```mermaid
-stateDiagram-v2
-    direction LR
-    [*] --> NEW: AI 탐색 배치 등록
-    NEW --> AWAITING_SOURCE: 식별 정보 기반 원문 대조 대기
-    AWAITING_SOURCE --> NEEDS_REVIEW: 14일 초과 또는 식별 정보 미확인
-    AWAITING_SOURCE --> VERIFIED: 공식 API 원문 일련번호(precSerial) 일치
-    
-    state "Human-in-the-Loop (운영자 개입)" as HITL {
-        NEEDS_REVIEW --> NEW: 관리자 식별 정보 보정 (correct)
-        NEEDS_REVIEW --> REJECTED: 관리자 반려 (reject)
-    }
-    VERIFIED --> IMPORTED: 관리자 승인 후 가져오기 (approve)
-    IMPORTED --> [*]
+flowchart TD
+    NEW["NEW (확인 대기)"] -->|"원문 대조 배치"| AWAIT["AWAITING_SOURCE (원문 대기)"]
+    AWAIT -->|"precSerial 일치"| VERIFIED["VERIFIED (원문 확인)"]
+    AWAIT -.->|"14일 초과·식별 미확인"| REVIEW["NEEDS_REVIEW (검토 필요)"]
+    REVIEW -->|"관리자 보정 (correct)"| NEW
+    REVIEW -.->|"관리자 반려 (reject)"| REJECTED["REJECTED (반려)"]
+    VERIFIED ==>|"관리자 승인 (approve)"| IMPORTED["IMPORTED (가져옴)"]
 ```
 
 ### 상태 정의 (`DiscoveryStatus`)
@@ -278,7 +272,7 @@ class AdminDiscoveryService(
 
 관리자가 화면에서 보정 폼을 열어놓고 기사 본문을 찾아 사건번호를 입력하는 동안, 백그라운드 탐색 배치가 동일 후보에 새 기사 링크를 추가하거나 원문 대조 배치가 상태를 변경할 수 있습니다. 
 
-이를 방어하기 위해 `BaseEntity`의 `@Version` 컬럼을 폼의 히든 필드(`form.version`)로 넘기고, 서비스의 `correct` 메서드에서 버전 일치 여부를 검증합니다:
+이를 방어하기 위해 `BaseEntity`의 `@Version` 컬럼을 폼의 히든 필드(`form.version`)로 넘기고, 서비스의 `correct` 메서드에서 버전 일치 여부를 검증합니다([JPA `@Version` 낙관적 락으로 동시 수정 유실 방지하기](/posts/jpa-optimistic-locking-version-lost-update/)에서 정리한 2단계 검증 패턴과 동일합니다):
 
 ```kotlin
 // JudgmentDiscoveryService.kt
@@ -387,7 +381,7 @@ _그림 2. 탐색 후보 상세 및 식별 정보 보정 폼 (`/admin/judgment-d
 
 새로운 데이터 소스가 추가되었다고 해서 '판례 생성' 로직을 새롭게 작성하는 것은 대표적인 안티패턴입니다. 기사에서 온 후보든, 기존 정기 크롤러에서 온 판례든 시스템 내의 모든 판례는 동일한 무결성 검증을 거쳐야 합니다.
 
-따라서 저희는 기존에 운영되던 `JudgmentImportService.collect()` 파이프라인을 그대로 재사용했습니다:
+따라서 저희는 기존에 운영되던 `JudgmentImportService.collect()` 파이프라인을 그대로 재사용했습니다([외부 데이터 수집 파이프라인의 원문 불변 보존과 재파싱 아키텍처](/posts/raw-data-immutability-and-reparsing/) 참고):
 
 ```kotlin
 // JudgmentDiscoveryService.kt
@@ -432,16 +426,33 @@ _그림 3. 관리자 승인 후 공식 수집 파이프라인 편입 완료 화�
 
 ---
 
-## 마치며: 프로덕션 AI 파이프라인의 핵심은 '통제권'
+## 승인 전략 비교, 운영 함정 및 정리
 
-LLM과 웹 검색 그라운딩을 활용한 데이터 수집은 기존 키워드 크롤러가 찾지 못하던 가치 있는 최신 정보를 놀라운 속도로 발굴해 줍니다. 
+LLM과 웹 검색 그라운딩을 활용한 데이터 수집은 기존 키워드 크롤러가 놓치던 최신 정보를 빠르게 발굴해 줍니다. 하지만 데이터 신뢰성이 핵심인 도메인에서 AI 출력값을 검증 없이 본 테이블에 바로 적재하면 오탐과 환각이 곧바로 서비스 장애로 이어집니다. 도메인의 오류 허용 수준에 따라 아래 세 가지 승인 전략 중 하나를 선택해야 합니다.
 
-하지만 엔터프라이즈 환경이나 데이터 신뢰성이 생명인 도메인에서 **"AI가 가져왔으니 알아서 DB에 넣겠지"**라는 접근은 반드시 장애나 데이터 오염으로 이어집니다.
+| 전략 | 처리량 | 데이터 오염 위험 | 운영 부하 | 적합한 도메인 |
+| :--- | :--- | :--- | :--- | :--- |
+| **완전 자동 반영** | 매우 높음 | 높음 (오탐·환각 즉시 노출) | 낮음 (샘플링 사후 감사) | 저위험 태그 추천, 비핵심 메타데이터 보강 |
+| **관리자 승인 큐 (1단계 HITL)** | 중간 | 낮음 (공식 원문 대조 + 1인 확인) | 중간 (검토 필요 건만 집중 처리) | 판례·법령·상품 마스터 등 정밀도가 중요한 정형 데이터 |
+| **이중 검토 (Maker-Checker)** | 낮음 | 매우 낮음 | 높음 (2인 이상 교차 승인) | 금융 정산, 의료 처방, 규제 보고 데이터 |
 
-이번 휴먼 인 더 루프(HITL) 관리자 시스템을 구축하면서 얻은 핵심 교훈은 다음과 같습니다:
+### 언제 쓰지 말아야 하는가
 
-1. **AI는 발굴(Discovery)에 집중하고, 확정(Verification)은 공식 시스템에 맡긴다**: 뉴스는 단지 '이런 판결이 선고되었다'는 알림일 뿐, 데이터베이스의 원천은 신뢰할 수 있는 공식 기관 API여야 합니다.
-2. **사람의 개입 지점은 극도로 간결해야 한다**: 식별 정보의 일치 여부 판정, 원문 재대조, 수집 승인까지 전 과정을 버튼 클릭 몇 번으로 끝낼 수 있어야 운영 부하가 생기지 않습니다.
-3. **낙관적 락과 트랜잭션 분리는 필수적이다**: 백그라운드 AI 배치와 사람의 웹 인터랙션이 교차하는 지점에서는 데이터 충돌 방지와 DB 커넥션 풀 보호가 시스템의 안정성을 좌우합니다.
+사람의 승인 게이트는 공짜가 아닙니다. **하루 수만 건 이상 유입되고 간헐적인 포맷 오류가 허용되는 저위험 데이터**에 모든 항목마다 운영자 승인을 걸면 큐가 감당할 수 없이 쌓여 파이프라인 자체가 마비됩니다. 이런 워크로드에는 엄격한 스키마 검증과 자동 롤백, 그리고 주기적 샘플링 감사를 적용하는 편이 낫습니다. HITL은 **처리량보다 데이터 정확도와 출처 보증이 훨씬 비싼 도메인**에서 제값을 합니다.
 
-AI의 강력한 탐색 능력과 사람의 정교한 검증이 결합된 아키텍처를 고민하시는 분들께 도움이 되기를 바랍니다.
+> **운영 함정: `@Transactional` 자기 호출(Self-Invocation)과 대기 큐 적체**  
+> 외부 API 호출을 트랜잭션 밖으로 빼내려다 같은 클래스 내부에서 `this.importRaw()`처럼 `@Transactional` 메서드를 직접 호출하면 Spring AOP 프록시를 거치지 않아 트랜잭션이 아예 열리지 않습니다. 본문처럼 비(非)트랜잭션 오케스트레이터(`AdminDiscoveryService`)와 트랜잭션 전담 빈(`JudgmentDiscoveryService`)을 물리적으로 분리해야 합니다. 또한 `AWAITING_SOURCE` 상태에 만료 기한(예: 14일)을 두지 않으면 영구 미등록 사건이 무한 재시도되며 외부 API 쿼터를 계속 소모하므로 반드시 `NEEDS_REVIEW` 전환 상한을 설정해야 합니다.
+{: .prompt-warning }
+
+### 실무 적용 전 체크리스트
+
+- [ ] **AI와 공식 원천의 역할 분리**: AI는 후보 발굴과 요약에만 쓰고, 정식 도메인 레코드는 반드시 신뢰할 수 있는 공식 API 원문으로 확정하는가?
+- [ ] **보정 플래그(`corrected`) 기반 멱등성**: 관리자가 수정한 식별 정보를 다음 날 백그라운드 탐색 배치가 덮어쓰지 못하도록 차단했는가?
+- [ ] **외부 API 트랜잭션 격리**: 1~3초 이상 걸리는 외부 조회·본문 수집 호출을 `@Transactional` 밖에서 실행하고 별도 빈으로 짧은 DB 쓰기만 위임하는가?
+- [ ] **낙관적 락과 단일 수집 경로 재사용**: `@Version` 검증으로 배치-관리자 동시 수정 충돌을 막고, 승인 후 적재는 기존 공식 수집 파이프라인을 그대로 재사용하는가?
+
+### 참고 자료
+
+{% linkpreview "https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/annotations.html" %}
+
+{% linkpreview "https://docs.spring.io/spring-data/jpa/reference/jpa/locking.html" %}

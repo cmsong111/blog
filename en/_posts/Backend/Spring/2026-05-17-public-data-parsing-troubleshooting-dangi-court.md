@@ -23,13 +23,10 @@ While building a backend ingestion pipeline for hundreds of thousands of court p
 
 ```mermaid
 flowchart TD
-    Raw["Public Precedent API Response (JSON)"] --> Check{"Parse and Reconcile"}
-    Check -->|"Issue 1"| Issue1["Dangi date: 42880215<br/>(Dangi 4288 = 1955 CE)"]
-    Check -->|"Issue 2"| Issue2["Court mismatch<br/>List: Full name vs Body: Abbr + Panel"]
-    Check -->|"Issue 3"| Issue3["Merged case range<br/>4285-MinSang-169 vs 1691"]
-    Issue1 --> Fail1["Future year stored or parse failure"]
-    Issue2 --> Fail2["Same case rejected as mismatch"]
-    Issue3 --> Fail3["Naive contains() collides across cases"]
+    Raw["Public Precedent API (JSON)"] --> Check{"Parse and Reconcile"}
+    Check -->|"Issue 1"| Issue1["Dangi date 42880215<br/>(Future year or parse error)"]
+    Check -->|"Issue 2"| Issue2["Court abbr and panel<br/>(False mismatch hold)"]
+    Check -->|"Issue 3"| Issue3["Merged case range<br/>(Naive contains collision)"]
 ```
 
 1. **Legacy Dangi calendar dates**: Supreme Court rulings issued before 1962 sometimes return ruling dates like `42880215` (Dangi year 4288, February 15—which is February 15, 1955 CE). Calling `LocalDate.parse` directly either stores a ruling from the year 4288 or trips date validation.
@@ -241,7 +238,13 @@ Running that local transaction cleared roughly 1,200 held records—covering bot
 
 ---
 
-## Production checklist
+## Production pitfalls, checklist, and references
+
+Public data ingestion rarely ends at JSON deserialization. Historical era boundaries, symmetric name normalization, and explicit regex digit boundaries work together to keep hundreds of thousands of legacy records clean without silently dropping valid rulings.
+
+> **Operational pitfall: regex recompilation and backtracking on long text**  
+> When reparsing tens of thousands of records in a batch job, compiling `Regex(...)` inside every method call adds measurable overhead—hoist fixed patterns into `companion object` constants. Likewise, avoid running greedy `.*` patterns across full multi-kilobyte judgment bodies; restrict extraction to the short header line or bound the input length first so malformed text cannot trigger excessive backtracking.
+{: .prompt-warning }
 
 Before deploying a public-data parser to production, verify these four guardrails:
 
@@ -250,7 +253,10 @@ Before deploying a public-data parser to production, verify these four guardrail
 - [ ] **Explicit regex boundaries**: Replace substring `contains` checks on numeric identifiers with `(?<!\d)...(?!\d)` and `Regex.escape`.
 - [ ] **Versioned immutable raw storage**: Persist raw responses alongside a `parser_version` column so rule fixes replay locally with zero API quota cost.
 
-## References
+### References
 
-- [Java 21 `java.util.regex.Pattern` Documentation (Lookaround Constructs)](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/regex/Pattern.html)
+{% linkpreview "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/regex/Pattern.html" %}
+
+{% linkpreview "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/time/LocalDate.html" %}
+
 - [Act No. 775: Act on the Era Name — Korea National Law Information Center (Korean)](https://www.law.go.kr/LSW/lsInfoP.do?lsiSeq=5489)

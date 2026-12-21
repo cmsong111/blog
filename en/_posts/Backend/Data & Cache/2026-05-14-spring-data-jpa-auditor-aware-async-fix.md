@@ -43,7 +43,7 @@ or processing a request outside of the originally receiving thread?
     at org.springframework.data.jpa.domain.support.AuditingEntityListener.touchForCreate(AuditingEntityListener.java:101)
 ```
 
-All the batch job did was save an entity. Why did auditing blow up with a web request-scope exception?
+All the batch job did was save an entity. Why did JPA auditing blow up with a web request-scope exception? The answer lies in how `AuditingEntityListener` hooks into Hibernate's `@PrePersist` and `@PreUpdate` callbacks. Every `save()` call—regardless of which thread triggered it—invokes `AuditorAware.getCurrentAuditor()` before Hibernate flushes the SQL `INSERT` or `UPDATE`. When your `AuditorAware` bean reaches into servlet-only state, any non-HTTP thread fails immediately.
 
 ---
 
@@ -90,30 +90,30 @@ Every method call on that proxy delegates to `RequestContextHolder.currentReques
 ```mermaid
 sequenceDiagram
     autonumber
-    participant App as AuditorAwareImpl (Singleton)
+    participant App as AuditorAwareImpl
     participant Proxy as HttpServletRequest Proxy
-    participant Holder as RequestContextHolder (ThreadLocal)
-    Note over App,Holder: Case 1: Tomcat HTTP thread (http-nio-exec)
-    App->>Proxy: request.getHeader("X-Forwarded-For")
+    participant Holder as RequestContextHolder
+    Note over App,Holder: HTTP thread (http-nio-exec)
+    App->>Proxy: getHeader("X-Forwarded-For")
     Proxy->>Holder: currentRequestAttributes()
-    Holder-->>Proxy: Returns ServletRequestAttributes
-    Proxy-->>App: Returns "192.168.1.15"
-    Note over App,Holder: Case 2: Background scheduler thread (scheduling-1)
-    App->>Proxy: request.getHeader("X-Forwarded-For")
+    Holder-->>Proxy: ServletRequestAttributes
+    Proxy-->>App: "192.168.1.15"
+    Note over App,Holder: Scheduler thread (scheduling-1)
+    App->>Proxy: getHeader("X-Forwarded-For")
     Proxy->>Holder: currentRequestAttributes()
-    Holder-->>Proxy: null (no request bound to ThreadLocal)
-    Proxy-->>App: Throws IllegalStateException / ScopeNotActiveException
+    Holder-->>Proxy: null (no bound request)
+    Proxy-->>App: IllegalStateException
 ```
 
-- **HTTP servlet threads (`http-nio-exec`)**: `DispatcherServlet` binds the incoming request to `RequestContextHolder`, so proxy calls succeed.
-- **Background threads (`scheduling-1`, `@Async`, batch workers)**: They never pass through `DispatcherServlet`. Their `ThreadLocal` has no request attributes attached.
-- Touching any method on the proxy (`getHeader`, `getRemoteAddr`) immediately throws `IllegalStateException: No thread-bound request found`.
+- **HTTP servlet threads (`http-nio-exec`)**: `DispatcherServlet` binds the incoming request to `RequestContextHolder` at the start of the request lifecycle and clears it in a `finally` block, so proxy calls resolve cleanly.
+- **Background threads (`scheduling-1`, `@Async`, batch workers)**: They execute on independent thread pools and never pass through `DispatcherServlet`. Their `ThreadLocal` has no request attributes attached.
+- Touching any method on the proxy (`getHeader`, `getRemoteAddr`, even `toString`) forces `RequestObjectFactory` to call `RequestContextHolder.currentRequestAttributes()`, which immediately throws `IllegalStateException: No thread-bound request found`, wrapped by Spring as `BeanCreationException` / `ScopeNotActiveException`.
 
 ### 3. `SecurityContextHolder` is also thread-local
 
-`SecurityContextHolder` defaults to `MODE_THREADLOCAL`. Authentication details live on the servlet thread and do not propagate automatically to schedulers or async pools.
+`SecurityContextHolder` defaults to `MODE_THREADLOCAL`. Authentication details are stored on the servlet thread by `SecurityContextHolderFilter` and cleared after the response is sent—they never cross into `@Scheduled` or `@Async` worker pools automatically.
 
-In a background thread, `authentication` is `null`. My fallback branch caught `authentication == null` and tried to return `SYSTEM (${getClientIp()})`, which still called `request.getHeader(...)` and triggered the exact same crash.
+In a background thread, `authentication` is `null`. My fallback branch caught `authentication == null` and tried to return `SYSTEM (${getClientIp()})`, which still invoked `request.getHeader(...)` on the request-scoped proxy and triggered the exact same crash. That subtle bug is easy to miss in controller tests using `MockMvc`, because `MockMvc` always binds a mock `ServletRequestAttributes` to the test thread.
 
 ---
 
@@ -161,7 +161,7 @@ object RequestUtils {
 }
 ```
 
-Casting `RequestContextHolder.getRequestAttributes()` with Kotlin's safe cast (`as? ServletRequestAttributes`) returns `null` without triggering Spring's scoped-proxy exception.
+Casting `RequestContextHolder.getRequestAttributes()` with Kotlin's safe cast (`as? ServletRequestAttributes`) returns `null` without triggering Spring's scoped-proxy exception. Notice the difference between the two static methods on `RequestContextHolder`: `currentRequestAttributes()` throws `IllegalStateException` when no request is bound, whereas `getRequestAttributes()` simply returns `null`. Also make sure your reverse proxy (such as Nginx or a cloud load balancer) strips untrusted client-supplied `X-Forwarded-For` headers before appending the real remote address; otherwise clients can spoof the leftmost IP recorded in audit logs.
 
 ### Step 2: Defensive `AuditorAwareImpl`
 
@@ -295,19 +295,38 @@ _Figure 2. Integration test logs. The scheduler thread (`scheduling-1`) falls ba
 
 ### 2. Persisted audit columns in PostgreSQL
 
-Inspecting the `judgment` table in DataGrip confirms that manual admin entries and overnight crawler inserts are cleanly distinguished:
+Inspecting the `judgment` table in DataGrip confirms that manual admin entries and overnight crawler inserts are cleanly distinguished. Instead of failing halfway through a batch run, the scheduler commits every row with `SYSTEM (unknown)`, while web requests continue recording the exact operator account and IP address.
 
 ![PostgreSQL judgment table showing admin IP vs SYSTEM (unknown) in created_user](/assets/images/2026-05-14/background-batch-entity-created-by-db.png)
 _Figure 3. PostgreSQL `judgment` table. Manual admin inserts store `username (IP)`, while scheduled crawler inserts store `SYSTEM (unknown)`._
 
 ---
 
-## Caveats and checklist
+## Context propagation trade-offs and checklist
 
-What if you actually *want* an `@Async` task spawned by a user's HTTP request to record that user's identity rather than `SYSTEM`? Do not rely on `RequestContextHolder` across threads—Tomcat recycles the `HttpServletRequest` as soon as the HTTP response finishes, which causes race conditions or corrupted headers in child threads. Instead, wrap your `TaskExecutor` with `DelegatingSecurityContextAsyncTaskExecutor` (for `SecurityContext` propagation) or pass the user ID explicitly as a method argument.
+Falling back to `SYSTEM (unknown)` is the right default for `@Scheduled` jobs, startup initializers, and queue consumers that run independently of any user session. However, if an HTTP request spawns an `@Async` task—such as generating a report or applying a bulk admin update—you often want the audit columns to record the user who triggered the work.
 
-**Production checklist:**
-- Never constructor-inject `HttpServletRequest` into singleton beans invoked by JPA listeners, schedulers, or async workers.
-- Use `RequestContextHolder.getRequestAttributes()` (null-safe) instead of `currentRequestAttributes()` (throws).
-- Return an explicit fallback string (e.g. `SYSTEM (unknown)`) when `@CreatedBy` / `@LastModifiedBy` columns are `NOT NULL`.
-- Add at least one `@SpringBootTest` that clears `SecurityContextHolder` and saves an entity without `MockMvc` so regressions fail in CI before hitting production.
+| Strategy | Best fit | Pros | Trade-offs and limits |
+| :--- | :--- | :--- | :--- |
+| **`AuditorAware` `SYSTEM` fallback** | `@Scheduled`, batch jobs, startup hooks | Zero web-context coupling, never throws | Cannot distinguish which user triggered an `@Async` task |
+| **`DelegatingSecurityContextAsyncTaskExecutor`** | User-triggered `@Async` tasks | Propagates `SecurityContext` and clears it after execution | Does not carry `HttpServletRequest` (pass IP separately if needed) |
+| **`MODE_INHERITABLETHREADLOCAL`** | Avoid in pooled executors | Automatically copies context to child threads on creation | **Leaks previous users' credentials when thread pools reuse threads** |
+| **Explicit parameter / `TaskDecorator` snapshot** | Async jobs needing both user ID and client IP | Completely decoupled from servlet request lifecycle | Adds a snapshot DTO or custom `TaskDecorator` configuration |
+
+**When to propagate context instead of falling back to `SYSTEM`**: If compliance or operational auditing requires tracing user-initiated background writes back to an individual operator, wrap your `TaskExecutor` with `DelegatingSecurityContextAsyncTaskExecutor` so Spring Security copies the `SecurityContext` onto the worker thread and wipes it in a `finally` block. If you also need the client IP or request ID, extract those strings on the HTTP thread first and pass them as immutable values into a `TaskDecorator` or method argument.
+
+> Watch out for two dangerous shortcuts in async code: never pass `HttpServletRequest` to a background thread or enable `RequestContextHolder.setRequestAttributes(..., true)`, because Tomcat recycles the request object as soon as the HTTP response finishes—leading to empty headers or cross-request data corruption. Likewise, never set `SecurityContextHolder.MODE_INHERITABLETHREADLOCAL` on a pooled `TaskExecutor`, because reused pool threads retain stale authentication contexts across unrelated requests.
+{: .prompt-warning }
+
+### Production checklist
+
+- [ ] Never constructor-inject `HttpServletRequest` into singleton beans invoked by JPA listeners, schedulers, or async workers.
+- [ ] Use `RequestContextHolder.getRequestAttributes()` (null-safe) instead of `currentRequestAttributes()` (throws).
+- [ ] Return an explicit fallback string (such as `SYSTEM (unknown)`) when `@CreatedBy` / `@LastModifiedBy` columns are `NOT NULL`.
+- [ ] Add at least one `@SpringBootTest` that clears `SecurityContextHolder` and saves an entity without `MockMvc` so regressions fail in CI before hitting production.
+
+## References
+
+{% linkpreview "https://docs.spring.io/spring-data/jpa/reference/auditing.html" %}
+
+{% linkpreview "https://docs.spring.io/spring-security/reference/features/integrations/concurrency.html" %}

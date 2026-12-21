@@ -45,7 +45,7 @@ processor 순서는 의미가 있습니다. `memory_limiter`는 메모리가 한
 
 ## Step 1. Collector 설정
 
-`bearertokenauth` 확장은 contrib 배포판에 포함되어 있고, 서버 인증기로 쓰면 `Authorization: Bearer <토큰>` 헤더를 검증합니다. 토큰은 환경 변수로만 주입합니다.
+`bearertokenauth` 확장은 contrib 배포판에 포함되어 있고, 서버 인증기로 쓰면 `Authorization: Bearer <토큰>` 헤더를 검증합니다. 토큰은 환경 변수로만 주입하며, 같은 Docker 호스트 내부의 컨테이너는 `otlp/internal` gRPC 포트로 바로 보내고 외부 워크로드만 `otlp/public` HTTP 엔드포인트와 토큰 검증을 거치도록 경계를 나누었습니다.
 
 ```yaml
 # ~/homelab-otel/collector/config.yaml
@@ -271,3 +271,9 @@ Collector를 입구로 두니 애플리케이션 설정은 엔드포인트와 �
 - [ ] processor 순서가 `memory_limiter → tail_sampling → batch`인가
 - [ ] Prometheus에 `--web.enable-remote-write-receiver`를 추가하고 리소스 속성 레이블 변환을 꺼 두었는가
 - [ ] Grafana에서 Tempo↔Loki 상호 링크가 trace ID로 동작하는가
+
+### 참고 자료
+
+{% linkpreview "https://opentelemetry.io/docs/collector/configuration/" %}
+{% linkpreview "https://grafana.com/docs/tempo/latest/configuration/" %}
+{% linkpreview "https://grafana.com/docs/loki/latest/send-data/otel/" %}

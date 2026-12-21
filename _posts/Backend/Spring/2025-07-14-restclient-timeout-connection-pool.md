@@ -134,7 +134,7 @@ class NoticeApiClient(builder: RestClient.Builder) {
 }
 ```
 
-`RestClient.create()`로 직접 만들면 Boot 설정이 전혀 적용되지 않습니다. 자동 구성된 `RestClient.Builder`를 주입받아야 위 타임아웃과 풀 설정이 반영됩니다.
+`RestClient.create()`로 직접 만들면 Boot 설정이 전혀 적용되지 않습니다. 자동 구성된 `RestClient.Builder`를 주입받아야 위 타임아웃과 풀 설정이 반영됩니다. 또한 `evictExpiredConnections()`와 `evictIdleConnections(TimeValue.ofSeconds(30))`를 함께 켜 둔 이유는, 중간 로드 밸런서나 NAT 장비가 먼저 끊어 버린 유휴 소켓을 재사용하려다 발생하는 간헐적 연결 끊김을 줄이기 위해서입니다.
 
 ## 느린 서버로 직접 재현하고 진단하기
 
@@ -174,3 +174,7 @@ jcmd $(pgrep -f club-api) Thread.print | grep -c "PoolingHttpClientConnectionMan
 - [ ] 라우트당 최대 커넥션을 동시 호출량과 상대 서버 허용량 사이에서 정했는가?
 - [ ] `RestClient.create()` 대신 자동 구성된 `RestClient.Builder`를 쓰는가?
 - [ ] 느린 목 서버로 동시 호출 테스트를 돌려 실패 시간이 예상 범위인지 확인했는가?
+
+{% linkpreview "https://docs.spring.io/spring-boot/reference/io/rest-client.html" %}
+{% linkpreview "https://docs.spring.io/spring-framework/reference/integration/rest-clients.html" %}
+{% linkpreview "https://hc.apache.org/httpcomponents-client-5.4.x/index.html" %}
