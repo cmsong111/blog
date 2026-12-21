@@ -24,19 +24,22 @@ When building AI features in a Spring Boot backend, you don't always want every 
 | Data privacy | Prompts never leave your machine | Sent to external provider |
 | Latency & throughput | Bound by local GPU/VRAM | High concurrency, managed scaling |
 | Model quality | Good for 3B–11B local tasks | Stronger reasoning and long context |
+| Operations | Manage model weights, GPU memory, and daemon | Manage API keys, quotas, and spend |
 
-Local Ollama is great for offline prototyping, privacy-sensitive internal tools, and zero-cost local development. **Don't rely on a single local Ollama instance** for high-concurrency production traffic or complex multi-step reasoning unless you have dedicated GPU capacity and proper queueing.
+Local Ollama works well for offline prototyping, privacy-sensitive internal tools, and zero-cost local development. **When not to use local Ollama**: don't rely on a single local Ollama instance for high-concurrency production traffic or complex multi-step reasoning unless you have dedicated GPU capacity and proper request queueing.
+
+Two hardware limits show up quickly once you go past single-request tests. First, alternating between a text model (`llama3.2`) and an 11B vision model (`llama3.2-vision`) on a single VRAM-constrained GPU triggers model swapping—Ollama unloads one model from memory to load the other, causing sharp latency spikes. Second, Ollama's default HTTP listener on port `11434` ships without authentication, so exposing it directly on `0.0.0.0` outside a private network is unsafe.
 
 ## Project setup and prerequisites
 
-Before running the Spring Boot app, install Ollama and pull the two models used in this post:
+Before running the Spring Boot app, install Ollama and pull both models ahead of time. Pulling weights before startup prevents the first HTTP request from stalling and hitting a client read timeout while Ollama downloads gigabytes of data:
 
 ```bash
 ollama pull llama3.2
 ollama pull llama3.2-vision
 ```
 
-Next, add the Spring AI BOM and the Ollama starter to `build.gradle.kts`. Spring AI auto-configures an `OllamaChatModel` bean pointing to `http://localhost:11434` by default (you can override it with `spring.ai.ollama.base-url` if Ollama runs on another host).
+Next, add the Spring AI BOM and the Ollama starter to `build.gradle.kts`. When the starter is on the classpath, Spring AI's `OllamaAutoConfiguration` registers an `OllamaApi` client and an `OllamaChatModel` bean pointing to `http://localhost:11434` by default. If you host Ollama on a separate homelab box or container, override the endpoint with `spring.ai.ollama.base-url` in `application.yml`.
 
 ```kotlin
 extra["springAiVersion"] = "1.0.0-M7"
@@ -104,7 +107,7 @@ curl -X POST http://localhost:8080/ollama \
 }'
 ```
 
-Spring AI returns the full `ChatResponse` object, including the generated text, finish reason, model name, and token usage counts:
+Spring AI returns the full `ChatResponse` object, including the generated text (`result.output.text`), finish reason (`stop`), resolved model name, and token usage counters (`metadata.usage`). Even though local inference doesn't bill per token, tracking `promptTokens` and `completionTokens` helps you stay inside the model's context window and spot prompts that silently truncate.
 
 ```json
 {
@@ -166,12 +169,15 @@ Spring AI returns the full `ChatResponse` object, including the generated text, 
 
 ## Step 2: Multimodal vision with image input
 
-Ollama's vision models accept image attachments alongside text prompts. In Spring AI, wrap a `Resource` and `MimeType` in a `Media` instance and attach it to `UserMessage`. I tested this with the landscape image below (`11-1600x900.jpg` placed in `src/main/resources`):
+Ollama's vision models accept image attachments alongside text prompts for captioning, visual QA, or extracting structured facts from screenshots and photos. In Spring AI, wrap a `Resource` and `MimeType` in a `Media` instance and attach it to `UserMessage`; Spring AI encodes the binary payload and sends it in Ollama's `/api/chat` `images` array. I tested this with the landscape image below (`11-1600x900.jpg` placed in `src/main/resources`):
 
 ![Sample landscape photo used to test Ollama vision model analysis](/assets/images/2025-04-29/ollama-vision-sample.jpg)
 _Figure 1. Sample landscape photo passed to the Ollama `llama3.2-vision` model._
 
-Switch the model option to `OllamaModel.LLAMA3_2_VISION_11b` and pass the `Media` list into `UserMessage`:
+Switch the model option to `OllamaModel.LLAMA3_2_VISION_11b` and pass the `Media` list into `UserMessage`. The `init` block below is a shortcut so the output prints immediately on local startup.
+
+> Never call `ollamaChatModel.call(...)` inside a `@Service` `init` block in a real application. Loading an 11B vision model into VRAM blocks the Spring context initialization thread, and if the local Ollama daemon isn't running, bean creation fails and aborts application startup.
+{: .prompt-warning }
 
 ```kotlin
 @Service
@@ -229,9 +235,11 @@ Running the service produced the following description directly from the local 1
 
 ## Step 3: Structured output with JSON Schema
 
-Free-form text is hard to parse reliably in backend code. Spring AI's `BeanOutputConverter` inspects a target Kotlin data class, generates a JSON Schema, and passes it into Ollama's `.format(outputConverter.jsonSchemaMap)` option. Ollama constrains token decoding to match that schema, and `outputConverter.convert(...)` deserializes the JSON payload straight into a typed `Person` object.
+Free-form text is hard to parse reliably in backend code, especially when a smaller local model wraps JSON in markdown code fences or adds commentary. Spring AI's `BeanOutputConverter` inspects a target Kotlin data class via Jackson and reflection, generates a JSON Schema, and passes it into Ollama's `.format(outputConverter.jsonSchemaMap)` option.
 
-Annotate each field with `@field:JsonProperty(required = true, value = "...")` so Jackson and the schema generator mark every property as required:
+Unlike prompt-only formatting hints, Ollama's `format` schema option constrains token decoding at the sampler level so the output conforms to the schema, and `outputConverter.convert(...)` deserializes the payload straight into a typed `Person` instance.
+
+In Kotlin, annotate each property with `@field:JsonProperty(required = true, value = "...")`. Using the `@field:` use-site target ensures Jackson and the schema generator see the annotation on the backing field and mark every property as required in the generated schema:
 
 ```kotlin
 @Service
@@ -299,14 +307,25 @@ class AiService(
 response: Person(name=John Doe, age=30, height=72.0, weight=190.5, hobbies=[Reading, Hiking], address=123 Main St, phone=+1-555-1234, email=john.doe@example.com)
 ```
 
-## Caveats and takeaways
+## Migrating to Spring AI 2.0.x and production caveats
 
-Running Ollama through Spring AI gives you a fast, zero-cost loop for testing chat, vision, and schema-constrained JSON generation locally. Keep a few practical limits in mind before moving past prototypes:
+The examples above preserve the exact `1.0.0-M7` behavior verified against local Ollama. When starting a new project on **Spring AI 2.0.1 (Spring Boot 4.x)** or moving past local prototypes, keep these four changes and operational limits in mind:
 
-- **Avoid calling models inside `init` blocks in real services**: Calling `ollamaChatModel.call(...)` inside a `@Service` `init` block blocks Spring application startup until the model finishes loading into memory. Use a controller, `ApplicationRunner`, or test instead.
-- **Account for cold starts and VRAM**: Loading `llama3.2-vision` (11B) takes noticeable memory and startup time on the first request. Configure HTTP read timeouts accordingly if Ollama loads models on demand.
-- **Prefer `ChatClient` on newer Spring AI releases**: While `OllamaChatModel.call(...)` works directly, Spring AI 1.0 GA and **2.0.1** favor the fluent `ChatClient` API (`.prompt().system(...).user(...).call().entity(...)`) for chaining advisors, structured outputs, and tool calling, and externalizing model names via `spring.ai.ollama.chat.options.model`.
+1. **Move to the `ChatClient` Fluent API**: Instead of manually constructing `Prompt` and `OllamaOptions` on `OllamaChatModel`, inject `ChatClient.Builder` and chain `.prompt().system(...).user(...).call().entity(Person::class.java)`. This also lets you attach advisors for logging, memory, and RAG without duplicating boilerplate.
+2. **Externalize model names and upgrade the BOM**: Bump `spring-ai-bom` to `2.0.1` and configure the model name as a string (`"llama3.2"`) or via `spring.ai.ollama.chat.options.model` in `application.yml` instead of hardcoding `OllamaModel` enum constants, so swapping to a newer model requires no code change.
+3. **Avoid calling models inside `init` blocks**: Calling `ollamaChatModel.call(...)` inside a `@Service` `init` block blocks Spring startup until the model finishes loading into memory. Trigger calls from a controller, `ApplicationRunner`, or an integration test instead.
+4. **Budget for cold starts and HTTP read timeouts**: Loading `llama3.2-vision` (11B) takes noticeable VRAM and startup time on the first request. Configure your HTTP client read timeout generously if Ollama loads models on demand rather than keeping them pinned in memory.
 
-For Spring AI 2.0.1 `ChatClient` and structured output patterns, see [Using Google GenAI with Spring AI ChatClient](/en/posts/spring-ai-google-genai-chat-client/) and [Structured JSON Schema outputs with Spring AI](/en/posts/spring-ai-gemini-structured-output-json-schema/).
+> If you share an Ollama instance across a dev server or homelab, watch two operational traps. First, mixing text and vision models on one GPU causes repeated model unload/load cycles unless you size VRAM and cap `OLLAMA_MAX_LOADED_MODELS` and concurrent requests. Second, Ollama's default HTTP port has no built-in authentication—keep it bound to `localhost` or put it behind an authenticated reverse proxy.
+{: .prompt-warning }
+
+### Pre-deploy checklist
+
+- [ ] Confirm all required models (`llama3.2`, `llama3.2-vision`) are pre-pulled and fit within available GPU VRAM.
+- [ ] Use `SystemMessage` (or `ChatClient.system(...)`) instead of `AssistantMessage` for role and persona instructions.
+- [ ] Externalize `spring.ai.ollama.base-url` and model names in `application.yml` rather than hardcoding enum values.
+- [ ] Configure HTTP read timeouts for cold model loads and add fallback error handling when the local Ollama daemon is unreachable.
+
+For Spring AI 2.0.1 `ChatClient`, structured outputs, and multimodal pipelines, see [Using Spring AI ChatClient with Google GenAI for sync calls](/en/posts/spring-ai-google-genai-chat-client/), [Structured JSON Schema outputs with Spring AI](/en/posts/spring-ai-gemini-structured-output-json-schema/), and [Multimodal vision and audio pipelines with Spring AI and Gemini](/en/posts/spring-ai-gemini-multimodal-vision-audio/).
 
 {% linkpreview "https://docs.spring.io/spring-ai/reference/api/chat/ollama-chat.html" %}

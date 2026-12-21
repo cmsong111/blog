@@ -7,13 +7,13 @@ alt_url: /posts/tools-skills-prompts-conceptual-hierarchy/
 mermaid: true
 ---
 
-> Plain prompts and raw function-calling tools aren't enough to run multi-step engineering workflows reliably. This post breaks down the hierarchy of prompts, atomic tools, and procedural skills, then walks through progressive disclosure and a production `SKILL.md` layout.
+> Plain prompts and raw function-calling tools aren't enough to run multi-step engineering workflows reliably. This post breaks down the hierarchy of prompts, atomic tools, and procedural skills, then walks through progressive disclosure, a production `SKILL.md` layout, and when to skip the skill layer altogether.
 
 ---
 
-## Why atomic tool calls fall short
+## 1. Why atomic tool calls fall short
 
-Function calling gave LLMs a way to interact with external systems. Reading files, running shell commands, and calling REST APIs let an agent inspect and change real state instead of just generating text.
+[Function calling](/en/posts/llm-tool-use-and-function-calling-mechanisms/) gave LLMs a way to interact with external systems. Reading files, running shell commands, and calling REST APIs let an agent inspect and change real state instead of just generating text.
 
 Once I started wiring agents into real engineering tasks, though, I hit a clear structural limit: a flat list of atomic tools won't produce repeatable automation on its own.
 
@@ -39,40 +39,17 @@ That gap is where **skills** come in.
 
 ---
 
-## The three-tier hierarchy of prompts, tools, and skills
+## 2. The three-tier hierarchy of prompts, tools, and skills
 
 To keep an agent runtime predictable, you need clean boundaries between what a prompt, a tool, and a skill own.
 
 ```mermaid
 flowchart TD
-    subgraph AgentRuntime["Agent Runtime"]
-        UserGoal["User goal ('Cut release v1.2.0')"]
-        Planner["Orchestrator / Reasoning Engine"]
-        SysPrompt["System prompt (lightweight skill index)"]
-    end
-
-    subgraph SkillLayer["Skill Layer (Procedural Capability)"]
-        SkillMeta["Skill metadata (name, trigger condition)"]
-        SkillDoc["SKILL.md (steps, constraints, checks)"]
-        Scripts["scripts/ (deterministic helpers)"]
-        Refs["references/ (domain policy docs)"]
-    end
-
-    subgraph ToolLayer["Tool Layer (Atomic Mechanism)"]
-        ToolGit["run_command (git tag, push)"]
-        ToolFile["read_file / write_to_file"]
-        ToolHTTP["curl / GitHub API calls"]
-    end
-
-    UserGoal --> Planner
-    SysPrompt --> Planner
-    Planner -->|"1. Match user intent"| SkillMeta
-    SkillMeta -->|"2. Load instructions on demand"| SkillDoc
-    SkillDoc -->|"3. Read domain rules"| Refs
-    SkillDoc -->|"4. Run deterministic scripts"| Scripts
-    SkillDoc -->|"5. Chain atomic tools"| ToolGit
-    SkillDoc --> ToolFile
-    SkillDoc --> ToolHTTP
+    Goal["User goal + lightweight system prompt"] --> Planner["Orchestrator (match skill index)"]
+    Planner -->|"Load on demand"| Skill["SKILL.md (steps, constraints, rollback)"]
+    Skill -->|"Offload exact logic"| Scripts["scripts/ (deterministic helpers)"]
+    Skill -->|"Read edge rules"| Refs["references/ (domain policy docs)"]
+    Skill -->|"Orchestrate order"| Tools["Atomic Tools (run_command, read_file, API)"]
 ```
 
 ### Comparing the three layers
@@ -91,7 +68,7 @@ I like to think of the split in plain terms:
 
 ---
 
-## Progressive disclosure in agent runtimes
+## 3. Progressive disclosure in agent runtimes
 
 The main architectural trick behind skills is **progressive disclosure**. Instead of dumping every workflow document into the prompt at startup, the runtime loads context in three stages only when it's needed.
 
@@ -99,21 +76,19 @@ The main architectural trick behind skills is **progressive disclosure**. Instea
 sequenceDiagram
     autonumber
     participant Agent as Agent Runtime
-    participant Memory as LLM Context Window
-    participant Disk as Skill Filesystem (.agent/skills/)
+    participant Memory as LLM Context
+    participant Disk as Skill Store (.agents/skills/)
 
-    Note over Agent,Memory: Stage 1: Discovery
-    Disk->>Memory: Inject skill names and 1-line descriptions (~50 tokens/skill)
+    Note over Agent,Disk: Stage 1: Discovery
+    Disk->>Memory: Inject skill names + 1-line descriptions (~50 tokens/skill)
 
-    Note over Agent,Memory: Stage 2: Activation
-    Agent->>Agent: Parse user intent ("Cut a release")
-    Agent->>Disk: Read git-release/SKILL.md
-    Disk-->>Memory: Load workflow steps and constraints (1,000-2,000 tokens)
+    Note over Agent,Disk: Stage 2: Activation
+    Agent->>Disk: Read matching SKILL.md
+    Disk-->>Memory: Load workflow steps and constraints
 
-    Note over Agent,Memory: Stage 3: Deep Execution
-    Memory->>Disk: Run scripts/preflight_check.sh and read stdout
-    Memory->>Disk: Read references/semver-rules.md on demand
-    Agent-->>Agent: Execute atomic tools to finish safely
+    Note over Agent,Disk: Stage 3: Deep Execution
+    Agent->>Disk: Run scripts/ and read references/ on demand
+    Disk-->>Memory: Return stdout -> finish via atomic tools
 ```
 
 1. **Discovery**: The initial system prompt only carries each skill's `name` and short `description`. Even with 50 installed skills, the index stays under roughly 2,000 tokens.
@@ -122,7 +97,7 @@ sequenceDiagram
 
 ---
 
-## Standard skill directory layout
+## 4. Standard skill directory layout
 
 Modern agent runtimes like Claude Code, Antigravity, and Semantic Kernel treat a skill as an isolated filesystem package rather than a loose text snippet.
 
@@ -148,7 +123,7 @@ Each folder has a narrow job:
 
 ---
 
-## A production `SKILL.md` specification
+## 5. A production `SKILL.md` specification
 
 Here's a concrete `SKILL.md` for automating a Git release with pre-flight checks, deterministic version bumping, and explicit rollback guardrails.
 
@@ -222,7 +197,7 @@ bash scripts/preflight_check.sh
 
 ---
 
-## When to package a skill—and when not to
+## 6. When to package a skill—and when not to
 
 Encapsulating a workflow as a skill pays off in three clear ways:
 
@@ -234,19 +209,30 @@ That said, don't wrap everything in a skill. Skip the skill layer when:
 
 - **It's a one-off task**: If you won't run the procedure more than twice, a short direct prompt is faster to write and maintain.
 - **There's no branching logic or LLM judgment**: If the steps are 100% deterministic from start to finish, write a plain shell script, Makefile target, or GitHub Actions workflow instead of involving an LLM at all.
-- **The skill just wraps one tool call**: A skill that only says "run `git status`" adds indirection without adding value.
+- **The skill just wraps one tool call**: A skill that only says "run `git status`" adds indirection and index tokens without adding value.
+
+> **Production pitfall: Vague `description` fields cause false triggers and rule conflicts**  
+> If multiple skills use broad descriptions like `"Helps with Git tasks"` or `"Checks code quality"`, the runtime activates overlapping skills on unrelated prompts, polluting context and introducing contradictory instructions. Give every skill a narrow trigger boundary (exact task, file type, and exclusions) and merge overlapping skills instead of stacking them.
+{: .prompt-warning }
 
 ---
 
-## Takeaways and checklist
+## 7. Summary and skill design checklist
 
 Better foundation models alone don't turn an agent into a dependable engineering tool. How you structure the boundary between intent, procedure, and execution matters just as much.
 
-Before you ship a new skill into a team repository, run through this short checklist:
+Before shipping a new skill into a team repository, verify these checks:
 
-- Keep the frontmatter `description` sharp and specific so the runtime triggers it only on matching requests.
-- Move exact calculations, parsing, and validation out of prose and into `scripts/`.
-- Put large policy tables or rare edge cases in `references/` so routine runs stay cheap.
-- Declare explicit stop conditions, forbidden commands, and rollback steps right inside `SKILL.md`.
+- [ ] Write a sharp, narrow `description` in frontmatter so the runtime triggers the skill only on matching requests.
+- [ ] Move exact calculations, parsing, and schema checks out of prose and into deterministic helpers under `scripts/`.
+- [ ] Keep large policy tables or rare edge cases in `references/` so routine runs stay cheap.
+- [ ] Declare explicit pre-flight stop conditions, forbidden commands, and rollback steps directly inside `SKILL.md`.
 
 Once a team accumulates more than a handful of skills, copying `SKILL.md` folders by hand quickly breaks down. For versioning, dependency checks, and security auditing across shared skill packages, see [distributing AI agent skills through a GitHub marketplace](/en/posts/agent-skills-marketplace-github-distribution/).
+
+### References
+
+- Agent Skills Open Specification:
+  {% linkpreview "https://agentskills.io/" %}
+- Anthropic Engineering — Effective context engineering for AI agents:
+  {% linkpreview "https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents" %}

@@ -12,24 +12,34 @@ image:
 
 > Spring Boot 4.x 및 Spring AI 2.0.1의 공식 Google GenAI 스타터(`spring-ai-starter-model-google-genai`)를 연동하여, `ChatClient` Fluent API를 구성하는 표준 패턴을 정리합니다. `gemini-3.5-flash-lite` 모델을 기반으로 시스템 프롬프트(페르소나) 주입, 동기 텍스트 호출, 그리고 `.entity()`를 활용한 DTO 구조화 매핑까지 실제 동작하는 예제 코드로 살펴봅니다.
 
----
+> 본 문서의 코드는 **Spring Boot 4.1.1, Spring AI 2.0.1, Kotlin 2.3.21, `gemini-3.5-flash-lite`** 환경에서 테스트했습니다.
+{: .prompt-info }
 
-## Spring AI 2.0.1의 핵심: ChatClient Fluent API
+## Spring AI 2.0.1의 ChatClient Fluent API 동작 원리와 선택 기준
 
-과거 Spring AI 1.x 초기에는 각 공급자별 `ChatModel` 구현체(예: `GoogleGenAiChatModel`)를 직접 주입받아 `Prompt` 객체와 `ChatOptions`를 장황하게 조립해야 했습니다. 
+과거 Spring AI 1.x 초기에는 각 공급자별 `ChatModel` 구현체(예: `GoogleGenAiChatModel`)를 직접 주입받아 `Prompt` 객체, `Message` 리스트, `ChatOptions`를 매번 조립해야 했습니다. **Spring AI 2.0.x**에서는 스프링의 `RestClient`·`WebClient`와 동일한 설계 철학을 따르는 **`ChatClient` Fluent API**가 표준 진입점으로 자리 잡았습니다.
 
-하지만 **Spring AI 2.0.x**부터는 스프링의 `WebClient`나 `RestClient`와 동일한 철학의 **`ChatClient` Fluent API**가 도입되었습니다. 이를 통해 단일 빌더 패턴 안에서 시스템 프롬프트, 사용자 메시지, 파라미터 오버라이드, 출력 변환(Structured Outputs)을 직관적인 체이닝 방식으로 호출할 수 있습니다.
+내부적으로 `ChatClient`는 불변 요청 스펙(`ChatClientRequestSpec`)을 구성한 뒤, 등록된 어드바이저 체인(로깅, 대화 메모리, RAG 등)을 순서대로 통과시켜 하위 `ChatModel`에 위임합니다. `.entity()`를 호출하면 `BeanOutputConverter` 같은 `StructuredOutputConverter`가 프롬프트에 JSON Schema 지침을 덧붙이고, 돌아온 문자열을 Jackson으로 대상 Kotlin DTO에 역직렬화합니다.
 
 ```mermaid
-flowchart LR
-    Builder["ChatClient.Builder"] --> Client["ChatClient"]
-    Client --> Prompt["prompt()"]
-    Prompt --> System["system('페르소나...')"]
-    System --> User["user('질문...')"]
-    User --> Call["call()"]
+flowchart TD
+    Builder["ChatClient.Builder"] --> Client["ChatClient (스레드 안전 빈)"]
+    Client --> Prompt["prompt().system(...).user(...)"]
+    Prompt --> Call["call() — Gemini 동기 HTTP 호출"]
     Call --> Content["content() → String"]
-    Call --> Entity["entity(DTO.class) → Kotlin Object"]
+    Call --> Entity["entity(DTO) → Kotlin 객체"]
 ```
+
+상황에 따라 어떤 호출 방식을 고를지 아래 표로 정리했습니다.
+
+| 호출 방식 | 반환 타입 | 적합한 시나리오 | 주요 트레이드오프 |
+| :--- | :--- | :--- | :--- |
+| **`ChatClient.call().content()`** | `String` | 짧은 요약, 배치 작업, 사내 자동화 도구 | 전체 응답이 끝날 때까지 호출 스레드 블로킹 |
+| **`ChatClient.call().entity(T)`** | 타입 지정 DTO | 구조화 데이터 추출, 분류, 폼 자동 채우기 | 스키마 지침 토큰 증가, 잘못된 JSON 시 변환 실패 |
+| **`ChatClient.stream().content()`** | `Flux<String>` | 대화형 웹 채팅 UI | 스트리밍 도중 단일 DTO로 즉시 파싱하기 어려움 |
+| **직접 `ChatModel` 호출** | `ChatResponse` | 저수준 메타데이터·토큰 상세 제어 | 코드가 장황해지고 `ChatClient` 어드바이저 우회 |
+
+**동기 `call()`을 쓰지 말아야 하는 경우**: 응답 생성에 수 초 이상 걸리는 사용자 대면 채팅 UI에서는 블로킹 `call()`을 피하는 편이 낫습니다. 사용자가 빈 로딩 화면을 보며 기다리는 동안 Servlet(Tomcat) 워커 스레드가 그대로 점유되므로, 체감 응답 속도와 서버 동시 처리량 모두 불리해집니다. 이 경우에는 [WebFlux와 SSE를 활용한 Gemini 실시간 스트리밍 채팅](/posts/spring-ai-gemini-streaming-chat-sse/)처럼 리액티브 스트리밍을 선택합니다.
 
 ---
 
@@ -92,13 +102,13 @@ spring:
 스프링 부트가 기동되면 `GoogleGenAiAutoConfiguration`이 위 프로퍼티를 감지하여 `GoogleGenAiChatModel`과 프로토타입 빈인 `ChatClient.Builder`를 자동 등록합니다:
 
 ![ChatClient Builder 자동 구성 로그](/assets/images/2026-03-12/spring-ai-chat-client-builder-debug.png)
-_Spring Boot 기동 로그: GoogleGenAiChatModel이 gemini-3.5-flash-lite로 자동 구성된 모습_
+_그림 1. Spring Boot 기동 로그에서 `GoogleGenAiChatModel`이 `gemini-3.5-flash-lite`로 자동 구성된 모습._
 
 ---
 
 ## ChatClient 빈 등록 및 기본 시스템 프롬프트 설정
 
-`ChatClient`는 스레드 안전(Thread-safe)하므로 애플리케이션 전역에서 사용할 기본 빈을 설정 클래스에 정의해 두면 편리합니다:
+Spring AI 자동 구성은 `ChatClient.Builder`를 프로토타입(prototype) 빈으로 등록하므로, 역할이 다른 여러 클라이언트가 필요하다면 각각 독립된 `ChatClient` 빈을 만들 수 있습니다. 빌드된 `ChatClient` 인스턴스 자체는 불변이고 스레드 안전(Thread-safe)하므로, 애플리케이션 전역에서 공용으로 사용할 기본 빈에 `defaultSystem(...)`을 지정해 두면 서비스 코드가 간결해집니다. 요청마다 `.system(...)`을 다시 호출해도 공용 빈의 기본값은 변하지 않고 해당 호출에만 덮어씌워집니다.
 
 ```kotlin
 package io.github.cmsong111.generate_text
@@ -126,9 +136,10 @@ fun main(args: Array<String>) {
 
 ---
 
-## 텍스트 생성 서비스 구현 (TextGenerationService)
+## 텍스트 생성 서비스와 컨트롤러 구현
 
-`ChatClient`를 주입받아 세 가지 시나리오를 처리하는 비즈니스 서비스를 구성합니다:
+`ChatClient`를 주입받아 세 가지 시나리오를 처리하는 서비스와 이를 노출하는 REST 컨트롤러를 구성합니다.
+
 1. **단순 프롬프트 호출**: `generateSimple(prompt)`
 2. **동적 시스템 프롬프트 오버라이드**: `generateWithSystem(systemPrompt, userPrompt)`
 3. **구조화된 DTO 반환**: `recommendBook(topic)`
@@ -196,14 +207,12 @@ class TextGenerationService(
 }
 ```
 
-> `.entity(BookRecommendation::class.java)`를 체이닝하면 Spring AI 내부의 `BeanOutputConverter`가 동작하여 프롬프트에 DTO의 JSON Schema 지침을 자동 주입하고, 모델이 반환한 JSON 문자열을 객체로 안전하게 파싱합니다.
+> `.entity(BookRecommendation::class.java)`를 체이닝하면 Spring AI 내부의 `BeanOutputConverter`가 동작하여 프롬프트에 DTO의 JSON Schema 지침을 자동 주입하고, 모델이 반환한 JSON 문자열을 객체로 역직렬화합니다. `jackson-module-kotlin` 의존성이 있어야 Kotlin의 non-null 주 생성자가 별도 기본 생성자 없이도 매핑됩니다.
 {: .prompt-info }
 
----
+### 3. REST 컨트롤러 노출 (`TextGenerationController`)
 
-## REST 컨트롤러 노출 (TextGenerationController)
-
-외부 HTTP 클라이언트에서 손쉽게 호출할 수 있도록 웹 엔드포인트를 매핑합니다:
+외부 HTTP 클라이언트에서 세 가지 호출 패턴을 테스트할 수 있도록 웹 엔드포인트를 매핑합니다.
 
 ```kotlin
 package io.github.cmsong111.generate_text.controller
@@ -294,7 +303,7 @@ class TextGenerationIntegrationTests {
 Gradle 테스트를 실행하면 약 4초 만에 Google GenAI로부터 유료 표준 티어(`standard`)로 처리된 응답이 도착하며 테스트가 성공합니다:
 
 ![TextGeneration 통합 테스트 성공 로그](/assets/images/2026-03-12/spring-ai-text-generation-test-pass.png)
-_JUnit 5 실시간 통합 테스트 통과 및 BookRecommendation 객체 역직렬화 결과_
+_그림 2. JUnit 5 실시간 통합 테스트 통과 및 `BookRecommendation` 객체 역직렬화 결과._
 
 실제 출력된 로그 결과는 다음과 같습니다:
 
@@ -323,20 +332,30 @@ BookRecommendation(
 서버 기동 후 실제 HTTP 요청을 보내면 다음과 같이 깔끔한 JSON 응답을 얻을 수 있습니다:
 
 ![cURL HTTP API 호출 응답 콘솔](/assets/images/2026-03-12/spring-ai-generate-api-curl-response.png)
-_REST 엔드포인트 호출 결과: /api/generate 및 /api/generate/book_
+_그림 3. `/api/generate` 및 `/api/generate/book` REST 엔드포인트 `curl` 호출 결과._
 
 ---
 
-## 정리 및 다음 단계
+## 운영 주의사항 및 정리
 
-- **Spring AI 2.0.1의 `ChatClient` Fluent API**는 기존 `ChatModel` 대비 가독성과 생산성을 획기적으로 향상시킵니다.
-- `spring-ai-starter-model-google-genai`를 통해 최소한의 YAML 설정만으로 `gemini-3.5-flash-lite` 모델을 즉시 연동할 수 있습니다.
-- `.entity(Class)`를 활용하면 프롬프트 작성자가 수동으로 JSON 파싱을 구현할 필요 없이 규격화된 DTO로 즉시 바인딩됩니다.
+동기 `ChatClient` 호출은 코드가 단순하고 테스트하기 쉽지만, 프로덕션 환경에 적용하기 전에 다음 운영 함정을 먼저 점검해야 합니다.
 
-하지만 동기(Synchronous) 방식의 `call()`은 모델이 전체 텍스트 생성을 마칠 때까지 클라이언트가 블로킹(대기)되어야 하므로 사용자의 체감 대기 시간이 길어집니다.
+> 외부 LLM 동기 호출은 모델 부하나 긴 응답 때문에 수 초에서 수십 초까지 지연될 수 있습니다. HTTP 클라이언트 타임아웃을 지정하지 않거나 Servlet 워커 스레드에서 무제한 대기하면, 트래픽이 몰릴 때 Tomcat 스레드 풀이 고갈되어 AI와 무관한 일반 API까지 연쇄 장애로 이어질 수 있습니다.
+{: .prompt-warning }
 
-다음 포스트에서는 Spring WebFlux와 **Server-Sent Events(SSE)**를 결합하여, 첫 글자 응답 지연을 0.3초대로 단축하는 **실시간 스트리밍 채팅(Streaming Chat)**을 구현해 봅니다.
+- **CI 환경의 실시간 API 테스트 격리**: `@SpringBootTest`에서 실제 Gemini API를 호출하면 PR 빌드마다 지연과 비용이 발생합니다. `@EnabledIfEnvironmentVariable(named = "SPRING_AI_GOOGLE_GENAI_API_KEY", matches = ".+")`나 JUnit `@Tag("integration")`으로 기본 빌드와 분리합니다.
+- **`.entity()` 역직렬화 실패 대비**: 프롬프트 기반 JSON 지침은 모델이 앞뒤에 설명 문장이나 코드 블록을 덧붙이면 파싱 예외를 낼 수 있습니다. 엄격한 스키마 보장이 필요하면 `temperature`를 낮추거나 Gemini 네이티브 Structured Output 옵션과 결합합니다([Spring AI Gemini 구조화된 응답 실전 적용](/posts/spring-ai-gemini-structured-output-json-schema/)).
+- **대화형 UI는 SSE 스트리밍으로 전환**: 사용자가 긴 답변을 기다리는 화면에서는 블로킹 `.call()` 대신 [WebFlux와 SSE를 활용한 Gemini 실시간 스트리밍 채팅](/posts/spring-ai-gemini-streaming-chat-sse/) 패턴을 적용해 첫 토큰 지연(TTFT)을 줄입니다.
 
----
+### 실무 적용 전 체크리스트
 
-> 본 포스트의 전체 실습 코드는 [GitHub 저장소 (cmsong111/spring-ai-examples/generate-text)](https://github.com/cmsong111/spring-ai-examples/tree/master/generate-text)에서 확인하실 수 있습니다.
+- [ ] `SPRING_AI_GOOGLE_GENAI_API_KEY`를 환경 변수로 주입하고 `application.yaml`에 평문 키가 없는지 확인했는가?
+- [ ] Kotlin `data class` DTO 역직렬화를 위해 `jackson-module-kotlin`과 `kotlin-reflect`가 런타임 클래스패스에 포함되어 있는가?
+- [ ] 실시간 외부 API 통합 테스트가 CI 기본 빌드에서 실수로 실행되지 않도록 조건부 실행 또는 태그로 분리했는가?
+- [ ] 동기 `call()` 경로에 명시적인 HTTP 타임아웃과 예외 처리(폴백 응답)를 적용했는가?
+
+공식 문서와 전체 실습 코드:
+
+{% linkpreview "https://docs.spring.io/spring-ai/reference/api/chatclient.html" %}
+
+{% linkpreview "https://github.com/cmsong111/spring-ai-examples/tree/master/generate-text" %}

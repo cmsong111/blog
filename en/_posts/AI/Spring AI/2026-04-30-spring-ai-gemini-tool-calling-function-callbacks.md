@@ -19,43 +19,30 @@ image:
 
 ## How the tool calling loop works
 
-When you pass a `@Tool` bean to `ChatClient`, Spring AI's `ToolCallingAdvisor` runs a multi-turn loop between Gemini and your Spring application without exposing those intermediate steps to the HTTP caller (for a deeper look at the underlying protocol, see [LLM tool use and function calling mechanisms](/en/posts/llm-tool-use-and-function-calling-mechanisms/)).
+When you pass a `@Tool` bean to `ChatClient`, Spring AI's `ToolCallingAdvisor` runs a multi-turn loop between Gemini and your Spring application without exposing those intermediate round trips to the HTTP caller (for a deeper look at the underlying protocol, see [LLM tool use and function calling mechanisms](/en/posts/llm-tool-use-and-function-calling-mechanisms/)).
+
+From the client's perspective, this is a single HTTP `POST`. Under the hood, Spring AI makes two LLM round trips: on turn 1, Gemini inspects the prompt and the generated JSON Schema and returns a structured `FunctionCall`; `ToolCallingAdvisor` invokes `getOrderStatus("ORD-1002")` reflectively, serializes the returned DTO as a `FunctionResponse` JSON payload, and sends it back on turn 2 so Gemini can synthesize the final answer.
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    actor User as Client
-    participant API as ToolCallingController
-    participant Advisor as ToolCallingAdvisor
-    participant Gemini as Google Gemini API
-    participant Tools as "@Tool OrderTools Bean"
-    User->>API: POST /api/tools/chat ("Check status for ORD-1002")
-    API->>Advisor: chatClient.prompt().tools(orderTools).call()
-    Advisor->>Gemini: Turn 1 (prompt + getOrderStatus JSON Schema)
-    Note over Gemini: Decides live lookup is required
-    Gemini-->>Advisor: FunctionCall (name="getOrderStatus", args={orderId="ORD-1002"})
-
-    Advisor->>Tools: Reflectively invoke getOrderStatus("ORD-1002")
-    Tools-->>Advisor: OrderStatus(status=SHIPPED, carrier="FedEx", ...)
-
-    Advisor->>Gemini: Turn 2 (FunctionResponse JSON payload)
-    Note over Gemini: Synthesizes final user-facing answer
-    Gemini-->>Advisor: AssistantMessage ("Your 27-inch monitor is shipped via FedEx...")
-    Advisor-->>API: Final response text
-    API-->>User: 200 OK
+flowchart TD
+    Req["POST /api/tools/chat (Check ORD-1002)"] --> Turn1["Turn 1: prompt + @Tool JSON Schema"]
+    Turn1 --> Call["Gemini FunctionCall (getOrderStatus)"]
+    Call --> Exec["ToolCallingAdvisor invokes OrderTools bean"]
+    Exec --> Turn2["Turn 2: send FunctionResponse JSON"]
+    Turn2 --> Final["Gemini final natural-language answer -> 200 OK"]
 ```
 
-From the client's perspective, this is a single HTTP `POST`. Under the hood, Spring AI makes two LLM round trips: one to receive the structured `FunctionCall`, and a second to feed back the serialized `FunctionResponse` so Gemini can write the final answer.
+### Choosing `@Tool` vs. `FunctionCallback` vs. MCP server
 
-### Choosing `@Tool` vs. alternatives
+Spring AI offers three ways to expose tools, depending on whether tool definitions are static, tenant-scoped at runtime, or shared across services:
 
-| Approach | Best fit | Latency / overhead | When to avoid |
+| Registration style | Definition timing | Best fit | Caveat |
 | :--- | :--- | :--- | :--- |
-| Spring AI `@Tool` bean | In-process DB lookups, internal service calls in the same JVM | Low (local reflection) | Tools shared across multiple services or languages |
-| MCP server | Cross-team or multi-agent tool catalogs over stdio/HTTP | Medium (extra process or network hop) | Single-service prototypes with 2–3 local methods |
-| Prompt-stuffed context | Static reference data that fits in one prompt | Lowest (1 LLM call) | Live transactional data (orders, inventory, prices) |
+| Declarative `@Tool` bean | Compile / startup time | In-process DB lookups and internal service calls in the same JVM | Hard to generate schemas dynamically per tenant at runtime |
+| Programmatic `FunctionCallback` | Runtime | Per-tenant tool sets, OpenAPI-driven dynamic tool registration | More boilerplate and manual schema wiring than `@Tool` |
+| MCP server (stdio / HTTP) | Separate process or service | Cross-team or multi-agent tool catalogs shared across languages | Extra network and operational overhead for 2–3 local methods |
 
-**When not to use `@Tool` directly**: Don't expose destructive write operations (refunds, account deletion, bulk updates) to an unguarded tool loop without a human approval step or strict authorization checks. Also skip tool calling for deterministic workflows where a regular REST endpoint or service pipeline already knows which database query to run—paying for two LLM round trips just to route a fixed query adds latency and cost for zero benefit.
+**When not to use tool calling directly**: Don't expose destructive write operations (refunds, account deletion, bulk updates) to an unguarded tool loop without a human approval step and strict authorization checks—one prompt injection is enough to trigger unintended mutations. Also skip tool calling for deterministic workflows where a regular REST endpoint already knows which database query to run; paying for two LLM round trips just to route a fixed lookup adds latency and token cost for zero benefit.
 
 ---
 
@@ -85,7 +72,7 @@ dependencies {
 
 ### `application.yaml`
 
-Always cap tool invocations per request. A confused model retrying a failing lookup in a tight loop can burn through your token quota and hold HTTP threads open:
+Always cap tool invocations per request. A confused model retrying a failing lookup in a tight loop can burn through your token quota and hold Tomcat servlet threads open until timeout. Setting `on-limit-exceeded: return-error-response` ensures that when a loop hits either limit, Spring AI returns a structured limit-reached message back to Gemini so the model can stop cleanly and explain the issue to the user rather than aborting the HTTP request with a `500`:
 
 ```yaml
 server:
@@ -119,7 +106,7 @@ logging:
 
 ## Writing business tools with `@Tool` and `@ToolParam`
 
-The `description` strings on `@Tool` and `@ToolParam` aren't documentation comments—they are the prompt instructions Gemini uses to decide **when** to call a method and **how** to format its arguments. Vague descriptions lead to malformed inputs or skipped tool calls.
+The `description` strings on `@Tool` and `@ToolParam` aren't documentation comments—they are the prompt contract Gemini uses to decide **when** to call a method and **how** to format its arguments. Under the hood, Spring AI scans `@Tool` methods with `MethodToolCallbackProvider`, inspects parameter types and `@ToolParam` metadata via reflection, and generates the JSON Schema attached to every turn. Vague descriptions or missing format examples lead to malformed inputs or skipped tool calls.
 
 ### `tools/OrderTools.kt`
 
@@ -176,7 +163,7 @@ class OrderTools {
 }
 ```
 
-Notice the input validation inside `getOrderStatus`. Never trust model-supplied arguments blindly: trim whitespace, normalize case, and validate against a strict regex before touching any repository.
+Notice the defensive input validation inside `getOrderStatus`. Treat model-supplied arguments exactly like untrusted user input: trim whitespace, normalize case, and validate against a strict regex (`^ORD-\d{4}$`) before querying any repository.
 
 ---
 
@@ -189,7 +176,7 @@ During integration testing, I asked the chatbot about a nonexistent order (`ORD-
 > However, the Google GenAI SDK requires every `FunctionResponse` payload to be a JSON object (`Map`). `GoogleGenAiChatModel` runs `JsonParser.fromJson` unconditionally on the tool result string, throwing `org.springframework.ai.retry.NonTransientAiException: Failed to parse JSON` whenever a plain string comes back.
 {: .prompt-warning }
 
-The fix is a one-line custom `ToolExecutionExceptionProcessor` bean that wraps every tool exception message in a valid JSON object (`{"error": "..."}`).
+The fix is a one-line custom `ToolExecutionExceptionProcessor` bean that wraps every tool exception message in a valid JSON object (`{"error": "..."}`) before handing it back to the model.
 
 ### `ToolCallingApplication.kt`
 
@@ -224,15 +211,15 @@ class ToolCallingApplication {
 ```
 
 ![Comparison of default tool exception parsing failure and custom JSON processor](/assets/images/2026-04-30/tool-calling-exception-json-handling.png)
-_Figure 1. DefaultToolExecutionExceptionProcessor triggering Failed to parse JSON versus graceful recovery after wrapping errors as JSON._
+_Figure 1. `DefaultToolExecutionExceptionProcessor` triggering `Failed to parse JSON` versus graceful recovery after wrapping errors as JSON._
 
-With that bean registered, Gemini receives `{"error": "Order ORD-9999 not found"}` cleanly and responds to the user with a polite message asking them to double-check the order number.
+With that bean registered, Gemini receives `{"error": "Order ORD-9999 not found"}` cleanly and responds to the user with a polite message asking them to double-check the order number. Pairing `throw-exception-on-error: false` with this JSON wrapper also keeps recoverable validation failures—like a mistyped order ID format—inside the conversation loop so the model can ask a clarifying question instead of aborting the session with a `500`.
 
 ---
 
 ## Binding tools in `ChatClient` and verifying locally
 
-In the service layer, attach your tool beans per request using `.tools(...)`. Keeping a separate `chatWithoutTools` method also makes it easy to compare grounded tool responses against baseline model behavior.
+In the service layer, attach only the tool beans relevant to that endpoint using `.tools(...)`. Keeping a separate `chatWithoutTools` method also makes it easy to compare grounded tool responses against baseline model behavior during regression tests—confirming that live order queries actually hit `OrderTools` instead of hallucinating shipping numbers from the prompt.
 
 ### `service/ToolCallingService.kt`
 
@@ -261,6 +248,8 @@ class ToolCallingService(
 }
 ```
 
+### Running the Gradle suite and curl verification
+
 Run the unit and integration suite to verify JSON Schema generation, the custom exception processor, and multi-tool orchestration:
 
 ```bash
@@ -270,7 +259,7 @@ Run the unit and integration suite to verify JSON Schema generation, the custom 
 ![Console output showing tool calling unit and integration tests passing](/assets/images/2026-04-30/tool-calling-test-pass.png)
 _Figure 2. Unit and integration test suite covering schema generation, JSON error wrapping, and live Gemini tool calls._
 
-Now test the live endpoint with `curl`:
+Now test the live endpoint with `curl` to confirm Gemini invokes `OrderTools.getOrderStatus("ORD-1002")` and returns the live shipping status:
 
 ```bash
 curl -s -X POST http://localhost:8088/api/tools/chat \
@@ -279,7 +268,7 @@ curl -s -X POST http://localhost:8088/api/tools/chat \
 ```
 
 ![Curl output and backend logs for a live Gemini OrderTools call](/assets/images/2026-04-30/tool-calling-order-status-curl.png)
-_Figure 3. Gemini invoking OrderTools with ORD-1002 and returning a live shipping summary._
+_Figure 3. Gemini invoking `OrderTools` with `ORD-1002` and returning a live shipping summary._
 
 ```json
 {
@@ -291,8 +280,19 @@ _Figure 3. Gemini invoking OrderTools with ORD-1002 and returning a live shippin
 
 ## Production caveats and checklist
 
-- **Always wrap tool exceptions in JSON for Gemini**: Register a custom `ToolExecutionExceptionProcessor` returning `{"error": "..."}` when running Spring AI 2.0.1 with `spring-ai-starter-model-google-genai`.
-- **Enforce per-tool and total call limits**: Configure `max-calls-per-tool-default` and `max-total-tool-calls` so retry loops can't exhaust quotas or block servlet threads.
-- **Keep tool schemas tight**: Every `@Tool` bean you attach is serialized into the prompt on every turn. Only pass the tools relevant to that endpoint instead of registering every bean globally.
-- **Validate all tool inputs server-side**: Treat LLM arguments like untrusted user input—enforce format regexes, authorization scopes, and read-only boundaries inside the tool method itself.
-- **Need live web results instead of internal DB lookups?** For open-ended external facts, pair Gemini with built-in web search—see [Google Search Grounding with Spring AI and Gemini](/en/posts/spring-ai-gemini-search-grounding/).
+- **Keep tool schemas scoped per endpoint**: Every `@Tool` bean you attach is serialized into the prompt on every turn. Registering all beans globally inflates input token counts and increases accidental tool invocations.
+- **Need live web results instead of internal DB lookups?** For open-ended external facts, pair Gemini with built-in web search instead of maintaining custom scraper tools—see [Google Search Grounding with Spring AI and Gemini](/en/posts/spring-ai-gemini-search-grounding/).
+
+### Pre-deploy checklist
+
+- [ ] Register a custom `ToolExecutionExceptionProcessor` returning `{"error": "..."}` whenever running Spring AI 2.0.1 with `spring-ai-starter-model-google-genai`.
+- [ ] Set `max-calls-per-tool-default` and `max-total-tool-calls` in `application.yaml` to cap runaway loops.
+- [ ] Validate format regexes, authorization scopes, and read-only boundaries inside every `@Tool` method.
+- [ ] Attach only the tool beans required for each endpoint rather than registering every tool globally.
+
+### References
+
+{% linkpreview "https://docs.spring.io/spring-ai/reference/api/tools.html" %}
+{% linkpreview "https://ai.google.dev/gemini-api/docs/function-calling" %}
+
+> The complete source code for this walkthrough is in [cmsong111/spring-ai-examples/tool-calling](https://github.com/cmsong111/spring-ai-examples/tree/master/tool-calling).

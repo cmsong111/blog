@@ -17,36 +17,26 @@ image:
 
 ## Blocking calls vs reactive SSE streaming
 
-With a synchronous `call()`, the HTTP connection stays idle for 3–7 seconds until Gemini finishes generating the entire response. Switching to `stream()` backed by `Flux<String>` and `text/event-stream` pushes each token chunk to the browser the moment it arrives.
+With a synchronous `call()`, the HTTP connection stays idle for several seconds while Gemini generates the entire response, blocking the calling thread until the final token arrives. Switching to `ChatClient`'s `.stream()` API backed by Project Reactor's `Flux<String>` and `text/event-stream` pushes each token chunk to the browser the moment Gemini's `streamGenerateContent` endpoint emits it, cutting perceived Time to First Token (TTFT) down to roughly 0.3 seconds.
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    actor User as Browser
-    participant Server as Spring Boot (ChatClient)
-    participant Gemini as Google Gemini API
-    Note over User,Gemini: 1. Sync Blocking (call) — 4 to 8s wait
-    User->>Server: POST /api/chat (prompt)
-    Server->>Gemini: generateContent (sync)
-    Note over Server: Thread blocks until full response completes
-    Gemini-->>Server: Complete JSON response
-    Server-->>User: 200 OK (entire text at once)
-    Note over User,Gemini: 2. Reactive Streaming (stream + SSE) — ~0.3s TTFT
-    User->>Server: GET /api/chat/stream (SSE)
-    Server->>Gemini: streamGenerateContent (Flux chunks)
-    Gemini-->>Server: Chunk 1 ("Hello")
-    Server-->>User: data: Hello\n\n (live render)
-    Gemini-->>Server: Chunk 2 (", world!")
-    Server-->>User: data: , world!\n\n
+flowchart TD
+    Browser["Browser (Fetch Reader)"] --> Controller["Spring MVC / SSE Controller"]
+    Controller --> Advisor["MessageChatMemoryAdvisor"]
+    Advisor --> Gemini["Google Gemini (streamGenerateContent)"]
+    Gemini -.->|"Token chunks (Flux)"| Advisor
+    Advisor -.->|"data: token (SSE)"| Browser
 ```
+
+When picking a transport for real-time LLM responses, compare directionality, proxy friendliness, and client complexity:
 
 | Protocol | Direction | Proxy/HTTP compatibility | Best fit |
 | :--- | :--- | :--- | :--- |
-| **Sync HTTP** | Request/Response | Universal | Short outputs, batch jobs, strict DTO parsing |
+| **Sync HTTP (`call()`)** | Request/Response | Universal | Short outputs, batch jobs, strict DTO parsing |
 | **SSE (`text/event-stream`)** | Server → Client | Standard HTTP/1.1 & HTTP/2 | LLM token streaming, live status feeds |
 | **WebSocket** | Full-duplex | Requires Upgrade & sticky sessions | Real-time voice, collaborative editing, bidirectional chat |
 
-**When not to use SSE**: Avoid SSE if you need binary frames, bidirectional audio streaming, or strict end-to-end JSON Schema validation before showing any output to the user. Also watch out for HTTP/1.1 browser limits (6 concurrent connections per origin)—serve SSE over HTTP/2 in production.
+**When not to use SSE**: Avoid SSE if you need binary frames, bidirectional audio streaming, or strict end-to-end JSON Schema validation before showing any output to the user. Also watch out for HTTP/1.1 browser limits (6 concurrent connections per origin)—if users open multiple chat tabs at once, serve SSE over HTTP/2 in production so connections multiplex over a single TCP socket.
 
 ## Project setup and ChatMemory configuration
 
@@ -54,7 +44,7 @@ All code below comes from the [chat-sse module in spring-ai-examples](https://gi
 
 ### 1. Gradle dependencies (`build.gradle.kts`)
 
-Add `spring-ai-starter-model-google-genai`, `reactor-core` for `Flux`, and `reactor-test` for `StepVerifier`:
+You don't have to migrate your whole application to WebFlux just to stream SSE. Standard `spring-boot-starter-web` (Spring MVC) supports returning a Reactor `Flux<String>` via Servlet async dispatch (`ReactiveTypeHandler`) as long as `reactor-core` is on the classpath. Add `spring-ai-starter-model-google-genai`, `reactor-core`, and `reactor-test` for `StepVerifier`:
 
 ```kotlin
 plugins {
@@ -120,7 +110,7 @@ fun main(args: Array<String>) {
 }
 ```
 
-Under the hood, `MessageChatMemoryAdvisor` loads prior messages for the given `conversationId` before sending the prompt, aggregates the streamed assistant chunks as they complete, and writes the final assistant turn back into `ChatMemory`.
+Under the hood, `MessageChatMemoryAdvisor` loads prior messages for the given `conversationId` before sending the prompt, aggregates the streamed assistant chunks as they arrive, and writes the completed assistant turn back into `ChatMemory` on stream completion (`onComplete`). Because persistence happens at completion, keep in mind that if a client cancels the connection mid-stream, the partial reply won't be saved unless you explicitly handle cancellation signals.
 
 ## Building the streaming service and SSE controller
 
@@ -163,7 +153,7 @@ class ChatSseService(
 
 ### 2. SSE controller (`ChatSseController`)
 
-Returning `Flux<String>` with `produces = [MediaType.TEXT_EVENT_STREAM_VALUE]` tells Spring MVC/WebFlux to keep the response open and frame each emitted string as `data: <token>\n\n`:
+Returning `Flux<String>` with `produces = [MediaType.TEXT_EVENT_STREAM_VALUE]` tells Spring MVC/WebFlux to keep the HTTP response open, flush chunks as they arrive, and frame each emitted string as `data: <token>\n\n`. Defaulting `conversationId` to `"default"` keeps quick `curl` checks working while letting authenticated clients pass their own session key:
 
 ```kotlin
 package io.github.cmsong111.chat_sse.controller
@@ -198,7 +188,7 @@ class ChatSseController(
 
 ## Consuming the SSE stream in the browser
 
-Instead of `EventSource` (which only supports `GET` and lacks custom auth headers), I used `fetch` with `response.body.getReader()` so the same pattern extends easily to `POST` requests and bearer tokens:
+Instead of the browser's built-in `EventSource` (which only supports `GET` requests and doesn't allow custom `Authorization` headers), I used `fetch` with `response.body.getReader()` and a streaming `TextDecoder`. That keeps the frontend lightweight while making it straightforward to switch to `POST` bodies or bearer tokens later. Passing `{ stream: true }` to `decoder.decode(...)` ensures multi-byte UTF-8 characters split across TCP packets decode cleanly without replacement characters:
 
 ```javascript
 async function sendStreamMessage(userMessage, conversationId) {
@@ -229,12 +219,14 @@ async function sendStreamMessage(userMessage, conversationId) {
 }
 ```
 
+In a real chat UI, wire an `AbortController` into `fetch(url, { signal })` so users can cancel a long generation mid-stream. Aborting the browser request closes the underlying HTTP connection, which propagates a cancellation signal through Spring's async servlet dispatch to the Reactor `Flux` and stops unnecessary upstream streaming.
+
 ![Live SSE browser chat UI](/assets/images/2026-03-19/spring-ai-sse-browser-chat-ui.png)
 _Figure 1. Browser chat UI streaming tokens in real time while retaining context for session-user-1._
 
 ## Testing reactive streams with StepVerifier and curl
 
-Standard JUnit assertions can't wait on asynchronous `Flux` emissions cleanly. Use Project Reactor's **`StepVerifier`** to subscribe, collect each emitted token, and verify stream completion (`onComplete`) alongside multi-turn memory recall:
+Standard JUnit assertions can't wait on asynchronous `Flux` emissions cleanly because Reactor publishers are cold—nothing runs until a subscriber attaches. Project Reactor's **`StepVerifier`** subscribes to the stream, collects each emitted token, and asserts clean termination (`verifyComplete()`) so you can verify both live streaming and multi-turn memory recall in a deterministic test:
 
 ```kotlin
 package io.github.cmsong111.chat_sse
@@ -303,18 +295,31 @@ Running the Gradle test suite verifies both live chunk streaming and memory reca
 ![SSE streaming integration test pass output](/assets/images/2026-03-19/spring-ai-sse-streaming-test-pass.png)
 _Figure 2. StepVerifier integration test passing with live token emissions and multi-turn recall._
 
-You can also inspect raw SSE frames directly from the terminal using `curl -N` (which disables output buffering):
+You can also inspect raw SSE frames directly from the terminal using `curl -N` (`--no-buffer`). Without `-N`, `curl` buffers incoming bytes before flushing them to `stdout`, which can make a healthy SSE endpoint look like a blocking response:
 
 ![cURL SSE stream token output console](/assets/images/2026-03-19/spring-ai-sse-curl-streaming-terminal.png)
 _Figure 3. Terminal output from curl -N showing incremental data: frames arriving as tokens generate._
 
 ## Production caveats and checklist
 
-Before deploying SSE chat streaming behind a load balancer, check these four points:
+SSE streaming works smoothly on `localhost`, but deploying behind a reverse proxy or load balancer surfaces a few predictable traps:
 
-- **Disable reverse-proxy buffering**: Nginx buffers responses by default, which turns SSE back into a blocking wait. Add `proxy_buffering off;` or return the `X-Accel-Buffering: no` response header.
-- **Buffer partial lines on the client**: A single `reader.read()` chunk can split a `data:` line across two TCP packets; keep a trailing line buffer in production frontend code instead of splitting each chunk in isolation.
-- **Raise async request timeouts**: Spring MVC's default async timeout (`spring.mvc.async.request-timeout`) is 30 seconds, which can cut off long reasoning responses mid-stream.
-- **Replace `InMemoryChatMemoryRepository` before scaling out**: In-memory history disappears on pod restarts and breaks under multi-instance load balancing. To persist sessions across instances, move to Redis—see [Persisting Spring AI ChatMemory in Redis with Gemini](/en/posts/spring-ai-chat-memory-redis-gemini/).
+> Reverse proxies like Nginx buffer upstream responses by default. When buffering is enabled, the proxy holds every chunk until the stream finishes and flushes the entire reply at once, wiping out the TTFT benefit of SSE. Add `proxy_buffering off;` to your SSE location block or emit the `X-Accel-Buffering: no` response header from Spring Boot.
+{: .prompt-warning }
 
-> Full source code is available in [cmsong111/spring-ai-examples/chat-sse](https://github.com/cmsong111/spring-ai-examples/tree/master/chat-sse).
+- **Buffer partial lines on the client**: A single `reader.read()` chunk can split a `data:` line across two TCP packets. In production frontend code, retain any incomplete trailing line in a buffer and prepend it to the next decoded chunk instead of splitting each chunk in isolation.
+- **Raise async request timeouts**: Spring MVC's default async timeout (`spring.mvc.async.request-timeout`) is 30 seconds, which can cut off long responses mid-stream. Size it above your worst-case generation duration.
+- **Replace `InMemoryChatMemoryRepository` before scaling out**: In-memory history disappears on pod restarts and breaks under multi-instance load balancing. To persist sessions across instances, move to Redis—see [Persisting Gemini chat sessions with Spring AI and Redis](/en/posts/spring-ai-chat-memory-redis-gemini/).
+
+### Pre-deploy checklist
+
+- [ ] Disable proxy buffering (`proxy_buffering off;` or `X-Accel-Buffering: no`) on Nginx, Ingress, or API gateways in front of the SSE endpoint.
+- [ ] Raise `spring.mvc.async.request-timeout` above your longest expected streaming response duration.
+- [ ] Enforce a non-null `chat_memory_conversation_id` (ideally scoped to the authenticated user) whenever `MessageChatMemoryAdvisor` is registered globally.
+- [ ] Swap `InMemoryChatMemoryRepository` for Redis or JDBC before running multiple backend instances.
+
+Official documentation and full sample repository:
+
+{% linkpreview "https://docs.spring.io/spring-ai/reference/api/chatclient.html" %}
+
+{% linkpreview "https://github.com/cmsong111/spring-ai-examples/tree/master/chat-sse" %}

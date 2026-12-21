@@ -57,7 +57,7 @@ val chatResponse: ChatResponse = chatModel.call(prompt)
 With Google Search enabled, `chatResponse.result.output.text` returned a clean summary. The moment I tried to extract the grounding sources from the response metadata, everything fell apart.
 
 ![Debug console comparing Spring AI ChatResponse and Google GenAI SDK grounding metadata](/assets/images/2026-05-09/gemini-grounding-metadata-debug-dump.png)
-_Figure 1. Side-by-side debug dump showing Spring AI ChatResponse dropping groundingMetadata to null while the Google GenAI SDK preserves all fields._
+_Figure 1. Side-by-side debug dump showing Spring AI `ChatResponse` dropping `groundingMetadata` to `null` while the Google GenAI SDK preserves all fields._
 
 Three pieces of data disappeared inside Spring AI's mapping layer:
 
@@ -104,7 +104,7 @@ I also hit a second problem with global options: enabling Google Search on a sha
 | `thoughtTokens` / `toolTokens` breakdown | Merged into generic totals | Exposed individually |
 | Per-call tool isolation | Easy to leak via default options | Explicit per-request `GenerateContentConfig` |
 
-**When not to bypass Spring AI**: If your app only needs standard chat completions, structured JSON output, or multi-provider portability across OpenAI and Gemini, stay on `ChatClient`. Dropping down to the raw SDK only pays off when your business rules depend on provider-native metadata like `groundingChunks` or per-category safety ratings.
+**When not to bypass Spring AI**: If your app only needs standard chat completions, structured JSON output, or multi-provider portability across OpenAI and Gemini, stay on `ChatClient`. Dropping down to the raw SDK only pays off when your business rules depend on provider-native metadata like `groundingChunks`, per-category safety ratings, or separated reasoning/tool token counts.
 
 ---
 
@@ -123,7 +123,7 @@ dependencies {
 }
 ```
 
-I reuse the existing `spring.ai.google.genai.api-key` property to build a dedicated `Client` bean with an explicit timeout and no SDK-level retries (failed batch runs retry on the next schedule):
+I reuse the existing `spring.ai.google.genai.api-key` property to build a dedicated `Client` bean with an explicit timeout and no SDK-level retries (`attempts(1)`). Disabling hidden SDK retries keeps the worst-case HTTP wait strictly below the batch job's distributed lock lease, letting the scheduler handle retries cleanly on the next run instead of overlapping executions:
 
 ```kotlin
 // src/main/kotlin/com/example/server/discovery/JudgmentDiscoveryConfig.kt
@@ -193,7 +193,7 @@ data class JudgmentDiscoveryProperties(
 
 ### 2. Extracting `groundingMetadata` cleanly
 
-`GeminiDiscoveryModel` separates `search()` (Google Search tool enabled, no JSON schema) from `structure()` (JSON Schema enforced, search tool disabled):
+`GeminiDiscoveryModel` separates `search()` (Google Search tool enabled, no JSON schema) from `structure()` (JSON Schema enforced, search tool disabled). Inside `search()`, it validates that each chunk URI starts with `http://` or `https://` before constructing a `GroundedSource`, filtering out any malformed or non-web references before they reach the database:
 
 ```kotlin
 // src/main/kotlin/com/example/server/discovery/application/DiscoveryModel.kt
@@ -328,7 +328,7 @@ class GeminiDiscoveryModel(
 
 > **Filter out `thought == true` parts on Gemini 2.5/3.5**:
 > Reasoning-capable Gemini models can include internal thought parts alongside the final output. If you concatenate every part blindly, internal chain-of-thought text leaks into your JSON payload and breaks parsing. Always filter `part.thought().orElse(false) != true`.
-{: .prompt-info }
+{: .prompt-warning }
 
 ---
 
@@ -354,12 +354,16 @@ Every chip in the admin console links to a URL present in `groundingChunks`. Rev
 
 ---
 
-## Takeaways and checklist
+## Takeaways, checklist, and references
 
-- **Verify sources from metadata, never prose**: Prompt instructions alone won't stop fabricated URLs. Read `groundingChunks` directly and reject candidates with zero verified sources.
-- **Hide vendor SDKs behind a domain port**: Defining `DiscoveryModel` keeps `com.google.genai.*` isolated to one adapter so unit tests stay fast and vendor upgrades stay contained.
-- **Split search and structuring calls**: Attach `GoogleSearch` only on the retrieval turn, and run `responseJsonSchema` on a separate tool-free turn to avoid accidental searches and lower latency.
-- **Strip `thought` parts before parsing**: Always filter `part.thought == true` when reading raw Gemini candidate parts.
+Framework abstractions keep standard integrations portable and quick to wire up, but when your domain rules depend directly on provider-native metadata like `groundingChunks` or separated token counts, dropping down to the official SDK behind a domain port gives you full control without leaking vendor types across your codebase.
+
+### Pre-deploy checklist
+
+- [ ] Read verified URLs exclusively from `groundingMetadata.groundingChunks` and reject candidates with zero verified sources.
+- [ ] Hide `com.google.genai.*` behind a domain interface (`DiscoveryModel`) so unit tests mock the port without hitting the SDK.
+- [ ] Attach `GoogleSearch` only on the retrieval turn, and run `responseJsonSchema` on a separate tool-free turn.
+- [ ] Filter out `part.thought == true` parts before concatenating candidate text or parsing JSON payloads.
 
 ### References
 

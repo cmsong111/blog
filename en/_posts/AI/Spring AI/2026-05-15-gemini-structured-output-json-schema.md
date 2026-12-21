@@ -54,6 +54,14 @@ flowchart TD
 
 Because the decoder enforces the schema at the token level, markdown fences, comments, and preamble text cannot be generated. Every response that finishes with `STOP` is guaranteed to match the declared keys, types, and enums.
 
+### Comparing JSON output control strategies
+
+| Strategy | Valid JSON syntax | Key, type & enum enforcement | Small-model reliability | Operational trade-off |
+| :--- | :---: | :---: | :---: | :--- |
+| **Prompt instructions only** | Not guaranteed | Not guaranteed | Low | Markdown fences and invented keys cause parse failures and retries |
+| **`responseMimeType` alone** | Guaranteed | Not guaranteed | Medium | Valid JSON syntax, but fields can still be renamed, omitted, or off-enum |
+| **`responseMimeType` + `responseJsonSchema`** | Guaranteed | Guaranteed | High | Zero syntax retries on `STOP`; deeply nested or recursive schemas hit compiler limits |
+
 ![Gemini Response Schema builder debug console in IntelliJ](/assets/images/2026-05-15/gemini-response-schema-builder-debug.png)
 _Figure 1. Inspecting `GenerateContentConfig` and the `responseJsonSchema` payload inside the IntelliJ debugger._
 
@@ -156,7 +164,7 @@ class GeminiDiscoveryModel(
 }
 ```
 
-Notice the `finish != "STOP"` guard and the `thought` part filter. Even with constrained decoding, a response that hits `MAX_TOKENS` gets cut off mid-object, producing truncated JSON. Checking `finishReason` before parsing turns a confusing Jackson EOF error into an explicit capacity error.
+Notice the `finish != "STOP"` guard and the `thought` part filter. Even with constrained decoding, a response that hits `MAX_TOKENS` gets cut off mid-object, producing truncated JSON. Checking `finishReason` before parsing turns a confusing Jackson EOF error into an explicit capacity error. Likewise, thinking-capable Gemini models can emit internal reasoning chunks marked with `thought == true`; concatenating those chunks ahead of the JSON payload breaks `mapper.readTree()`, so filtering them out keeps deserialization deterministic.
 
 ---
 
@@ -230,7 +238,7 @@ Constrained decoding isn't the right fit for every call:
 
 ## Second line of defense: server-side business rules
 
-JSON Schema guarantees **structural validity**, not **factual accuracy (ground truth)**. A schema-valid response can still fabricate a plausible case number or cite a source ID that doesn't exist in the search results.
+JSON Schema guarantees **structural validity**, not **factual accuracy (ground truth)**. A schema-valid response can still fabricate a plausible case number or cite a source ID that doesn't exist in the search results. (For the full two-stage verification architecture including real-time public API cross-checks, see [verifying LLM search outputs against public API ground truth](/en/posts/llm-hallucination-ground-truth-verification/).)
 
 Right after parsing, every candidate passes through deterministic server-side rules in `DiscoveryRules.check`:
 
@@ -298,5 +306,7 @@ Before shipping structured outputs to production, run through this checklist:
 - [ ] Pair schema enforcement with server-side cross-checks (regex format, enum mapping, and source ID verification) to catch factual hallucinations.
 
 ### References
-- {% linkpreview "https://ai.google.dev/gemini-api/docs/structured-output" %}
-- {% linkpreview "https://docs.spring.io/spring-ai/reference/api/chatclient.html" %}
+
+{% linkpreview "https://ai.google.dev/gemini-api/docs/structured-output" %}
+
+{% linkpreview "https://docs.spring.io/spring-ai/reference/api/chatclient.html" %}

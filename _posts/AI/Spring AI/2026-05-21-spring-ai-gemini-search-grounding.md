@@ -10,11 +10,14 @@ image:
   alt: Google Search Grounding 단위 및 통합 테스트 통과 콘솔
 ---
 
-> 엔터프라이즈 환경에서 최신 웹 정보(오늘의 환율, 주가, 법령 개정안, IT 뉴스 등)를 LLM에 전달하기 위해 자체 웹 크롤러와 벡터 데이터베이스를 구축하는 RAG(검색 증강 생성) 파이프라인은 높은 인프라 운영 비용과 지연 시간을 수반합니다. Google Gemini는 구글의 실시간 검색 인덱스를 LLM의 추론 엔진에 직접 결합하는 **Google Search Grounding(그라운딩)** 기능을 네이티브로 제공합니다. 이를 활용하면 별도의 검색 엔진 API 연동 없이도 최신 웹 데이터 기반의 정확한 답변과 **출처 웹사이트 URL, 실제 실행된 검색 쿼리, 문장별 인용(Citation) 신뢰도**를 받아볼 수 있습니다. 본 글에서는 Spring AI 2.0.1에서 Search Grounding을 구성하는 두 가지 방식과 출처 메타데이터 추출 기법을 다룹니다.
+> 최신 웹 정보(환율, 주가, 법령 개정, IT 뉴스 등)를 LLM에 전달하려고 자체 웹 크롤러와 벡터 DB 기반 RAG를 구축하면 운영 비용과 지연 시간이 크게 늘어납니다. Google Gemini는 구글의 실시간 검색 인덱스를 추론 엔진에 직접 결합하는 **Google Search Grounding**을 네이티브로 제공합니다. 이 글에서는 Spring AI 2.0.1에서 Search Grounding을 연동하는 두 가지 방식, `ChatClient`에서 출처 메타데이터가 누락되는 한계, 그리고 자동 구성된 `com.google.genai.Client`로 출처 URL·인용 세그먼트·`strict` 정책을 구현하는 방법을 정리합니다.
+
+> Spring Boot 4.1.1, Spring AI 2.0.1, Kotlin 2.3.21, `gemini-3.5-flash-lite` 환경에서 검증한 구성입니다.
+{: .prompt-info }
 
 ---
 
-## Google Search Grounding 아키텍처와 출처 인용 구조
+## Google Search Grounding 아키텍처와 대안 비교
 
 Gemini 모델은 사용자의 질문을 받으면 자체 지식만으로 답변할 수 있는지, 아니면 실시간 웹 검색이 필요한지 스스로 판단합니다:
 
@@ -36,9 +39,21 @@ sequenceDiagram
     SpringApp-->>Client: 200 OK (GroundedAnswer JSON)
 ```
 
-- **Grounding Chunks (출처 목록)**: 모델이 참고한 실제 웹 페이지 제목, 도메인, 구글 리다이렉트 URI 목록
-- **Grounding Supports (인용 매핑)**: 생성된 텍스트 중 어떤 문장(`segment`)이 몇 번 출처(`groundingChunkIndices`)를 근거로 작성되었는지, 신뢰도 점수(`confidenceScores`)와 함께 제공
-- **Search Entry Point**: 구글 검색 규정에 따라 사용자 화면에 반드시 노출해야 하는 검색 추천 칩 HTML
+- **Grounding Chunks (`groundingChunks`)**: 모델이 참고한 실제 웹 페이지 제목, 도메인, 구글 리다이렉트 URI 목록
+- **Grounding Supports (`groundingSupports`)**: 생성된 텍스트 중 어떤 문장(`segment`)이 몇 번 출처(`groundingChunkIndices`)를 근거로 작성되었는지, 신뢰도 점수(`confidenceScores`)와 함께 제공
+- **Search Entry Point (`searchEntryPoint`)**: 구글 검색 규정에 따라 사용자 화면에 함께 노출하는 검색 추천 칩 HTML
+
+### Search Grounding vs 사내 RAG vs 정적 프롬프트 선택 기준
+
+| 비교 항목 | Google Search Grounding | 사내 RAG (크롤러 + 벡터 DB) | 정적 프롬프트 (검색 미사용) |
+| :--- | :--- | :--- | :--- |
+| **데이터 범위** | 구글이 색인한 공개 웹 | 사내 문서, 비공개 DB, 인트라넷 | 모델 학습 시점 이전의 사전 지식 |
+| **인프라 유지 비용** | 크롤러·인덱스 운영 부담 없음 | 크롤러·임베딩 파이프라인·벡터 스토어 필수 | 추가 검색 인프라 없음 |
+| **정보 최신성** | 실시간에 근접 | 동기화 배치 주기에 종속 | 학습 컷오프에 고정 |
+| **인용(Citation) 정밀도** | 문장 단위 출처 인덱스 및 신뢰도 제공 | 청킹·메타데이터 설계에 따라 직접 구현 | 출처 검증 불가 |
+| **적합한 유스케이스** | 최신 뉴스·환율·법령 개정·공개 기술 문서 | 사내 규정·고객 이력·폐쇄망 문서 검색 | 코드 변환·문서 요약·고정 규칙 분류 |
+
+**언제 Search Grounding을 쓰지 말아야 하는가**: 사내 비공개 문서를 다루거나, 사용자 질문에 개인정보(PII)·기밀 정보가 포함되어 외부 검색 엔진으로 쿼리가 나가면 안 되는 환경에서는 사용할 수 없습니다. 또한 웹 검색 결과 변동성을 허용할 수 없는 결정론적 오프라인 배치나, 요청당 추가 검색 과금과 외부 검색 지연 시간(수 초)을 감당할 수 없는 저지연 API에도 적합하지 않습니다.
 
 ---
 
@@ -113,11 +128,19 @@ val chatResponse = chatClient.prompt()
 ![ChatClient 옵션 및 serverSideToolInvocations 디버그 로그](/assets/images/2026-05-21/search-grounding-chatclient-options-debug.png)
 _그림 1. GoogleGenAiChatOptions의 googleSearchRetrieval 활성화 및 서버 측 도구 호출 로그_
 
+| 기능 항목 | Spring AI `ChatClient` (2.0.1) | 직접 `com.google.genai.Client` 호출 |
+| :--- | :---: | :---: |
+| **실시간 Google Search Grounding** | 지원 | 지원 |
+| **서버 측 도구 호출 여부 확인** | 지원 | 지원 |
+| **출처 URL (`groundingChunks`)** | 누락됨 | 전체 접근 가능 |
+| **문장별 인용·신뢰도 (`groundingSupports`)** | 누락됨 | 전체 접근 가능 |
+| **`searchEntryPoint` HTML** | 누락됨 | 전체 접근 가능 |
+
 ---
 
-## 완전한 출처 메타데이터 추출: Google GenAI SDK Client 연동
+## Google GenAI SDK로 출처 메타데이터 추출과 Strict 정책 적용
 
-엔터프라이즈 포털이나 챗봇 UI에서 사용자가 답변의 근거가 된 뉴스 기사나 공식 문서를 직접 클릭해 확인할 수 있는 **"출처 링크(Link)"**를 제공하려면, Spring AI 스타터가 스프링 컨텍스트에 자동 등록해 둔 `com.google.genai.Client` 빈을 직접 활용해야 합니다.
+엔터프라이즈 포털이나 챗봇 UI에서 사용자가 답변의 근거가 된 뉴스 기사나 공식 문서를 직접 클릭해 확인할 수 있는 출처 링크를 제공하려면, `spring-ai-starter-model-google-genai` 스타터가 스프링 컨텍스트에 이미 자동 등록해 둔 `com.google.genai.Client` 빈을 주입받아 직접 호출해야 합니다. API 키와 HTTP 클라이언트를 중복 구성할 필요가 없습니다. (Spring AI와 GenAI SDK 하이브리드 비교는 [Spring AI vs Google GenAI SDK Grounding 비교 글](/posts/spring-ai-vs-google-genai-sdk-grounding/)에서 별도로 다룹니다.)
 
 ### dto/GroundedAnswer.kt
 
@@ -202,13 +225,9 @@ object GroundingMetadataMapper {
 }
 ```
 
----
+### 환각 방지 Strict 정책과 서비스 구현
 
-## 환각(Hallucination) 방지 Strict 정책과 서비스 구현
-
-사용자가 최신 이슈를 물어봤음에도 모델이 검색 결과를 찾지 못하고 과거 사전 지식만으로 그럴듯하게 지어내는 환각을 방지하기 위해 `strict` 플래그 정책을 구현합니다. 출처가 하나도 없는 답변(`sources.isEmpty()`)은 강제로 차단하고 대체 안내 문구를 반환합니다:
-
-### service/SearchGroundingService.kt
+사용자가 최신 이슈를 질문했음에도 모델이 검색 도구를 건너뛰고 과거 사전 지식만으로 그럴듯하게 답변하는 환각을 막기 위해 `strict` 플래그 정책을 적용합니다. 출처가 하나도 없는 답변(`sources.isEmpty()`)은 강제로 차단하고 안내 문구를 반환합니다(웹 검색 결과를 공공 API와 2차 교차 대조하는 심화 패턴은 [LLM 환각 방지를 위한 Ground Truth 검증 파이프라인](/posts/llm-hallucination-ground-truth-verification/) 참고):
 
 ```kotlin
 package io.github.cmsong111.search_grounding.service
@@ -252,7 +271,7 @@ class SearchGroundingService(
 
 ---
 
-## 실행 및 검증
+## 실행 및 출처 메타데이터 검증
 
 ### 단위 테스트 및 통합 테스트 수행
 
@@ -280,17 +299,21 @@ _그림 3. Gemini가 구글 검색을 수행하고 원본 출처 URL과 문장�
 
 ---
 
-## 구글 브랜딩 및 검색 추천 칩(Search Suggestions) 정책
+## 구글 브랜딩 정책, 운영 함정과 프로덕션 체크리스트
 
-Google AI Studio API 정책에 따라 Search Grounding 기능을 프로덕션 UI에 노출할 때는 다음 가이드라인을 준수해야 합니다:
+> **운영 함정: 구글 Grounding 표시 규정과 지연 시간·과금 변동성**  
+> Google AI Studio의 Grounding 정책에 따라 사용자 화면에 노출할 때는 반환된 `sources` URL을 임의로 수정하거나 제거하지 말고 클릭 가능한 링크로 제공해야 하며, `searchEntryPointHtml` 검색 추천 칩을 함께 렌더링해야 합니다. 또한 Search Grounding은 요청마다 외부 구글 검색 라운드트립과 별도 Grounding 과금이 발생하므로, 명시적 HTTP 타임아웃과 일일 예산 알림 없이 트래픽이 높은 엔드포인트에 기본 활성화하면 지연 시간 급증과 비용 폭증으로 이어질 수 있습니다.
+{: .prompt-warning }
 
-1. **출처 링크 보존**: 모델이 제공한 `sources`의 URL을 수정하거나 제거하지 않고 사용자에게 직접 접근할 수 있는 하이퍼링크로 제공해야 합니다.
-2. **Search Entry Point 렌더링**: 응답에 포함된 `searchEntryPointHtml`에는 Google 검색창 및 연관 검색어 칩이 포함되어 있으며, 검색 결과 하단에 이를 렌더링하는 것이 권장됩니다.
+프로덕션에 Search Grounding을 배포하기 전에 아래 항목을 점검합니다:
 
----
+- [ ] 출처 링크나 `searchEntryPointHtml`이 필요한 UI라면 Spring AI 2.0.1 `ChatClient` 대신 자동 구성된 `com.google.genai.Client` 빈으로 `groundingMetadata`를 직접 매핑했는가?
+- [ ] 최신성이 중요한 엔드포인트에 `strict` 검증(`sources.isEmpty()` 차단)을 적용해 검색 없이 사전 지식으로 답변하는 환각을 막았는가?
+- [ ] 프런트엔드에서 `searchEntryPointHtml`을 렌더링할 때 구글 필수 스타일·링크를 훼손하지 않으면서 CSP·XSS 정책에 맞게 격리했는가?
+- [ ] 외부 검색 지연 시간 변동과 Grounding 요청당 과금을 고려해 HTTP 타임아웃과 예산 알림을 설정했는가?
 
-## 정리
+### 참고 자료
 
-- Gemini의 **Google Search Grounding**은 별도의 웹 크롤러나 벡터 DB 없이도 최신 실시간 정보를 LLM에 연동할 수 있는 가장 경제적인 솔루션입니다.
-- Spring AI 2.0.1의 `ChatClient` 옵션(`googleSearchRetrieval`)으로 검색 기능을 활성화할 수 있으나, 출처 URL과 문장별 인용 그래프는 누락됩니다.
-- 프로덕션 수준의 신뢰성 있는 출처 링크를 제공하려면, 자동 구성된 **`com.google.genai.Client` 빈으로 `groundingMetadata`를 직접 매핑**하고 `strict` 환각 방지 정책을 결합해야 합니다.
+{% linkpreview "https://ai.google.dev/gemini-api/docs/google-search" %}
+
+{% linkpreview "https://docs.spring.io/spring-ai/reference/api/chat/google-genai-chat.html" %}

@@ -10,49 +10,57 @@ image:
   alt: 동적 도구 검색 단위 및 통합 토큰 비교 테스트 통과 콘솔
 ---
 
-> 엔터프라이즈 시스템이 고도화될수록 AI 에이전트가 호출할 수 있는 사내 도구(`@Tool`)의 수는 수십 개에서 수백 개(주문 조회, 취소, 반품, 배송 추적, 재고 파악, 회원 등급, 쿠폰 발급 등)로 급증합니다. 모든 도구의 JSON Schema를 매 요청마다 프롬프트에 정적으로 실어 보내면 **"프롬프트 토큰 비용의 기하급수적 증가"**, **"모델의 컨텍스트 윈도우 낭비"**, 그리고 **"너무 많은 선택지로 인한 모델의 도구 오선택(Misrouting) 확률 증가"**라는 삼중고에 직면합니다. Spring AI 2.0은 이를 해결하기 위해 필요한 도구만 검색하여 런타임에 동적으로 모델에 주입하는 **`ToolSearchToolCallingAdvisor` (동적 도구 검색)**를 도입했습니다. 본 글에서는 Lucene BM25 색인 기반의 동적 도구 검색을 구축하고, 정적 등록 대비 토큰 소모량을 측정해 봅니다.
+> AI 에이전트가 호출할 수 있는 사내 도구(`@Tool`)가 주문 조회, 취소, 반품, 배송 추적, 재고 확인, 쿠폰 발급 등으로 수십 개 이상 늘어나면, 모든 도구의 JSON Schema를 매 요청마다 프롬프트에 정적으로 실어 보내는 방식은 토큰 비용과 도구 오선택(Misrouting) 측면에서 한계에 부딪힙니다. Spring AI 2.0은 검색 메타 도구만 먼저 노출하고 필요한 도구만 런타임에 동적 주입하는 `ToolSearchToolCallingAdvisor`를 제공합니다. 이 글에서는 `LuceneToolIndex` 기반 동적 도구 검색을 구성하고, 20개 도구 환경에서 정적 등록 대비 프롬프트 토큰을 65.5% 절감한 측정 결과와 운영 기준을 정리합니다.
+
+> Spring Boot 4.1.1, Spring AI 2.0.1, Apache Lucene 9.12.0, Kotlin 2.3.21, `gemini-3.5-flash-lite` 환경에서 검증한 내용입니다.
+{: .prompt-info }
 
 ---
 
-## 정적 도구 등록의 한계와 동적 검색(Dynamic Discovery) 루프
+## 정적 도구 등록의 한계와 동적 도구 검색 선택 기준
 
-도구가 20개만 되어도 전체 도구의 JSON Schema 명세는 수천 토큰에 달하며, 다회전(Multi-turn) 대화 시 매 턴마다 이 비용이 누적됩니다:
+도구가 20개만 되어도 전체 도구의 JSON Schema 명세는 단일 요청당 약 1,500~2,000 토큰에 달합니다. 더 큰 문제는 이 스키마 비용이 대화 시작 시 한 번만 과금되는 것이 아니라, 다회전(Multi-turn) 대화나 도구 호출 루프가 반복될 때마다 **모든 LLM 왕복 요청에 중복 포함**된다는 점입니다. 여기에 서로 비슷한 이름과 파라미터를 가진 도구가 수십 개 쌓이면, 모델이 유사한 도구를 잘못 호출하거나 파라미터를 혼동하는 오선택(Misrouting) 확률도 함께 높아집니다.
+
+`ToolSearchToolCallingAdvisor`는 초기 등록 단계에서 모든 도구를 한꺼번에 주입하는 대신, **검색 → 선택 주입 → 실행**의 2단계 탐색 루프로 전환합니다:
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor User as 사용자
-    participant App as ChatClient & ToolSearchAdvisor
+    participant App as ChatClient + LuceneToolIndex
     participant Gemini as Google Gemini
-    participant Index as LuceneToolIndex (20개 도구 색인)
-    participant Tool as CommerceTools (trackParcel)
-    User->>App: "운송장 4021-5678-0002 택배 지금 어디쯤이야?"
-    App->>Index: 초기 부팅 시 도구 시그니처 색인 (BM25)
-    
-    Note over App,Gemini: 1회차(Iteration 1): toolSearchTool 단 1개만 모델에 노출
-    App->>Gemini: Prompt + [toolSearchTool 명세] (토큰 대폭 절감)
-    Gemini-->>App: toolSearchTool(query: "택배 운송장 배송 위치 추적")
-    
-    App->>Index: search("택배 운송장 배송 위치 추적")
-    Index-->>App: 매칭 도구 반환: [trackParcel]
-    
-    Note over App,Gemini: 2회차(Iteration 2): toolSearchTool + trackParcel 주입
-    App->>Gemini: Prompt + [toolSearchTool, trackParcel 명세]
-    Gemini-->>App: trackParcel(trackingNumber: "4021-5678-0002")
-    
-    App->>Tool: trackParcel 실행 -> "대전 허브 간선상차"
-    App->>Gemini: 도구 실행 결과 JSON 전달
-    Gemini-->>App: 최종 사용자 답변 생성
-    App-->>User: 200 OK ("택배는 현재 대전 허브에 있습니다.")
+    participant Tool as CommerceTools
+    User->>App: "운송장 4021-5678-0002 택배 어디쯤이야?"
+    App->>Gemini: 1회차: [toolSearchTool]만 노출
+    Gemini-->>App: toolSearchTool("택배 운송장 배송 추적")
+    Note over App: BM25 검색 -> [trackParcel] 선택
+    App->>Gemini: 2회차: [toolSearchTool, trackParcel] 주입
+    Gemini-->>App: trackParcel("4021-5678-0002")
+    App->>Tool: trackParcel 실행
+    Tool-->>App: "대전 허브 간선상차"
+    App->>Gemini: 도구 결과 전달 -> 최종 답변 생성
+    App-->>User: 200 OK
 ```
 
-1. **초기 노출 최소화**: 모델에게 처음에는 검색 메타 도구인 `toolSearchTool` 하나만 노출합니다.
-2. **필요 도구 검색**: 모델이 질문의 맥락을 분석하여 적절한 검색 쿼리를 생성하면, 백엔드 색인(`LuceneToolIndex`)이 연관도가 높은 상위 2~3개 도구만 추려냅니다.
-3. **선택적 주입**: 다음 턴에 검색된 도구만 프롬프트에 주입하여 실제 비즈니스 로직을 호출하게 합니다.
+1. **초기 노출 최소화**: 첫 턴에는 모델에게 검색 메타 도구인 `toolSearchTool` 단 1개만 노출해 프롬프트 크기를 최소화합니다.
+2. **BM25 기반 필요 도구 검색**: 모델이 질문 의도에 맞는 검색 쿼리를 넘기면, 애플리케이션 내부의 `LuceneToolIndex`가 등록된 도구 설명을 BM25 점수로 평가해 상위 `maxResults`(예: 3개)만 추려냅니다.
+3. **선택적 주입과 세션 캐싱**: 다음 턴에 검색된 도구 스키마만 주입해 실제 비즈니스 도구를 실행하며, 같은 세션 안에서는 이미 찾은 도구를 재사용합니다.
+
+### 정적 전체 도구 주입 vs 동적 Tool Search 선택 기준
+
+| 비교 항목 | 정적 전체 도구 주입 (Static) | 동적 도구 검색 (`ToolSearchToolCallingAdvisor`) |
+| :--- | :--- | :--- |
+| **적합한 도구 규모** | 소규모 카탈로그 (5~10개 이하) | 중·대규모 카탈로그 (15~20개 이상, MCP 서버 다중 연동) |
+| **턴당 프롬프트 토큰** | 도구 수에 비례해 매 왕복마다 선형 증가 | `toolSearchTool` + 검색된 소수 도구만 전송 |
+| **초기 응답 지연(왕복 수)** | 최소 2회 왕복 (도구 호출 → 최종 답변) | 최소 3회 왕복 (도구 검색 1회 추가) |
+| **도구 오선택(Misrouting) 위험** | 도구 수가 많을수록 급증 | 후보를 상위 2~3개로 좁혀 오선택 완화 |
+| **Context Caching 궁합** | 고정 스키마에 Context Caching 결합 유리 | 턴마다 주입 도구가 달라 프리픽스 캐시 적중률 저하 |
+
+**언제 동적 도구 검색을 쓰지 말아야 하는가**: 노출할 도구가 5~10개 이하로 작고 스키마도 단순하다면, 검색 왕복 1회를 추가하는 동적 방식보다 모든 도구를 정적으로 등록하는 편이 응답 속도와 비용 모두 유리합니다. 특히 고정된 소수 도구 세트를 반복 호출하는 워크로드라면 정적 등록과 Context Caching을 결합하는 것이 더 효과적입니다. 동적 검색은 도구 수가 15~20개를 넘거나 여러 [MCP 서버](/posts/spring-ai-mcp-client-architecture/)에서 수십 개의 도구를 집계할 때 실질적인 이득을 냅니다.
 
 ---
 
-## 프로젝트 환경 및 의존성 구성
+## 프로젝트 환경 및 도구 호출 상한 설정
 
 본 실습 코드는 [spring-ai-examples (tool-search)](https://github.com/cmsong111/spring-ai-examples/tree/master/tool-search) 모듈을 기반으로 합니다.
 
@@ -84,7 +92,7 @@ dependencies {
 
 ### application.yaml 설정
 
-무한 루프 방지를 위해 도구별 최대 호출 횟수를 지정합니다:
+동적 검색은 모델이 원하는 도구를 찾지 못할 때 `toolSearchTool`을 반복 호출할 위험이 있으므로, 도구별·전체 호출 횟수 상한과 초과 시 동작(`return-error-response`)을 반드시 함께 지정합니다:
 
 ```yaml
 server:
@@ -113,10 +121,13 @@ spring:
 
 ## LuceneToolIndex와 ToolSearchToolCallingAdvisor 구성
 
-Spring AI는 세 가지 `ToolIndex` 구현체를 지원합니다:
-- **`RegexToolIndex`**: 추가 의존성이 없는 단순 정규식/키워드 매칭
-- **`LuceneToolIndex`**: 인메모리 역색인(Inverted Index)과 BM25 유사도 점수 기반 검색 (**권장**)
-- **`VectorToolIndex`**: VectorStore와 임베딩 모델을 활용한 시맨틱 유사도 검색
+Spring AI는 세 가지 `ToolIndex` 구현체를 제공합니다. 도구 수와 임베딩 인프라 유무에 따라 선택합니다:
+
+| `ToolIndex` 구현체 | 매칭 방식 | 추가 의존성 | 적합한 환경 |
+| :--- | :--- | :--- | :--- |
+| **`RegexToolIndex`** | 단순 정규식·키워드 매칭 | 없음 | 네이밍 규칙이 고정된 소규모 프로토타입 |
+| **`LuceneToolIndex`** | 인메모리 역색인 + BM25 점수 | `lucene-core` | **20~500개 도구, 네트워크 지연 0ms (권장)** |
+| **`VectorToolIndex`** | 임베딩 코사인 유사도 | `VectorStore` + 임베딩 모델 | 표현이 매우 다양한 대규모 카탈로그 |
 
 또한 세션별로 색인된 도구 캐시가 무한정 증식하지 않도록 **LRU(최대 500 세션)**와 **TTL(30분)** 정책을 결합한 `CompositeEvictionStrategy`를 설정합니다:
 
@@ -290,8 +301,21 @@ _그림 3. 20개 도구 정적 등록(3,420 토큰) 대비 동적 도구 검색(
 
 ---
 
-## 정리
+## 운영 함정과 프로덕션 체크리스트
 
-- 도구 수가 늘어날수록 모든 도구를 정적으로 등록하는 방식은 토큰 비용과 모델의 추론 정확도 측면에서 한계에 부딪힙니다.
-- Spring AI 2.0의 **`ToolSearchToolCallingAdvisor`**는 모델에게 도구 검색 메타 도구만 노출하고, 질문에 부합하는 도구만 런타임에 동적으로 주입합니다.
-- 검색 엔진으로는 인메모리 BM25 점수를 지원하는 **`LuceneToolIndex`**가 가장 적절하며, 세션 누수를 막기 위해 **`CompositeEvictionStrategy` (LRU + TTL)**를 반드시 함께 설정해야 합니다.
+> **운영 함정: BM25 어휘 불일치와 무제한 검색 루프**  
+> `LuceneToolIndex`는 도구 이름과 `@Tool(description = ...)` 문자열에 대한 BM25 어휘 매칭으로 동작합니다. 설명을 `"주문 처리"`처럼 추상적으로 적어두면 사용자가 `"택배"`, `"운송장"`, `"배송 조회"`라고 물을 때 검색 점수가 임계값(`0.25f`)에 미달해 도구를 찾지 못합니다. 도메인 동의어를 `@Tool` 설명에 명시하고, `spring.ai.tools.limits`로 `toolSearchTool` 최대 호출 횟수를 제한해 검색 실패 시 무한 루프에 빠지지 않도록 방어해야 합니다.
+{: .prompt-warning }
+
+프로덕션에 동적 도구 검색을 도입하기 전에 아래 항목을 점검합니다:
+
+- [ ] `spring.ai.tools.limits`(`max-calls-per-tool`, `max-total-tool-calls`, `on-limit-exceeded: return-error-response`)로 검색 무한 루프를 차단했는가?
+- [ ] `CompositeEvictionStrategy`(LRU + TTL)를 적용해 세션별 발견 도구 캐시의 힙 메모리 누수를 막았는가?
+- [ ] `@Tool(description = ...)`에 도메인 동의어를 충분히 기재하고, 실제 사용자 질의로 `LuceneToolIndex` 최소 점수(`0.25f`)를 검증했는가?
+- [ ] 토큰 절감뿐 아니라 추가 검색 왕복 1회로 늘어나는 지연 시간(p50/p95)을 함께 측정해 도구 수 임계점(15~20개 이상)에 맞는지 확인했는가?
+
+### 참고 자료
+
+{% linkpreview "https://docs.spring.io/spring-ai/reference/api/tools.html" %}
+
+{% linkpreview "https://docs.spring.io/spring-ai/reference/api/advisors.html" %}

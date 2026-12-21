@@ -19,37 +19,23 @@ image:
 
 ## Why decouple tools with Model Context Protocol
 
-With MCP, the host application doesn't import domain libraries or depend on the language each tool server is written in—whether Java, Go, Python, or Node.js. Spring AI's MCP Client handles the JSON-RPC `initialize` handshake, discovers remote tool schemas, and wraps them as standard `ToolCallback` instances for `ChatClient`. (For the protocol fundamentals, see [my overview of MCP architecture](/en/posts/model-context-protocol-mcp-architecture/).)
+Keeping every `@Tool` method inside a single Spring Boot service works while one team owns the whole app, but it breaks down quickly once order management, payments, and internal boards live in separate repositories with independent release schedules. With MCP, the host application doesn't import domain libraries or depend on the language each tool server is written in—whether Java, Go, Python, or Node.js. (For the protocol fundamentals, see [my overview of MCP architecture](/en/posts/model-context-protocol-mcp-architecture/).)
+
+At startup, Spring AI's auto-configuration creates an `McpSyncClient` for each configured connection, runs the JSON-RPC `initialize` handshake, and caches the remote `serverInfo` metadata. `SyncMcpToolCallbackProvider` then calls `tools/list` on every active session, filters the returned definitions through any `McpToolFilter` bean, and adapts the remaining tools into standard `ToolCallback` instances for `ChatClient`.
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    participant Host as Spring Boot (mcp-client)
-    participant Filter as McpToolFilter (Allowlist)
-    participant Client as SyncMcpToolCallbackProvider
-    participant Gemini as Google Gemini
-    participant OrderServer as order-server (HTTP:8092)
-    participant ArticleServer as article-server (STDIO)
-    Host->>OrderServer: POST /mcp (initialize)
-    Host->>ArticleServer: Child process stdin/stdout (initialize)
-
-    OrderServer-->>Host: Tools [get_order_status, cancel_order, ...]
-    ArticleServer-->>Host: Tools [createArticle, deleteArticle, ...]
-    Host->>Filter: Pass discovered raw tools
-    Note over Filter: Strip destructive tools (deleteArticle, cancel_order)
-    Filter-->>Client: Inject allowlisted tools only
-    Client->>Gemini: Send ChatClient prompt + allowed schemas
-    Note over Gemini: Chooses list_orders_by_customer
-    Gemini-->>Client: FunctionCall("list_orders_by_customer")
-    Client->>OrderServer: JSON-RPC tools/call (Streamable HTTP)
-    OrderServer-->>Client: Order list JSON
-    Client->>Gemini: Return tool output and generate final answer
+flowchart TD
+    S["MCP Servers (Streamable HTTP / STDIO)"] -->|"initialize + tools/list"| C["McpSyncClient Sessions"]
+    C -->|"Raw tool catalog"| F["McpToolFilter (Fail-Closed Allowlist)"]
+    F -->|"Approved tools only"| P["SyncMcpToolCallbackProvider"]
+    P -->|"Inject ToolCallbacks"| G["ChatClient + Google Gemini"]
+    G -->|"FunctionCall -> tools/call"| S
 ```
 
 This layout gives you two immediate architectural benefits:
 
-- **Loose coupling**: Your AI gateway consumes capabilities over JSON-RPC without sharing database models or deployment cycles with backend microservices.
-- **Client-side security boundary**: Even if an external MCP server exposes destructive mutations like `deleteArticle` or `cancel_order`, `McpToolFilter` prevents those schemas from ever reaching Gemini.
+- **Loose coupling and independent deploys**: Your AI gateway consumes capabilities over JSON-RPC without sharing database models or deployment cycles with backend microservices.
+- **Client-side security boundary**: Even if an external MCP server is upgraded and starts advertising destructive mutations like `deleteArticle` or `cancel_order`, `McpToolFilter` prevents those schemas from ever reaching Gemini.
 
 ---
 
@@ -118,12 +104,14 @@ spring:
 
 ### Choosing between Streamable HTTP and STDIO (and when not to use MCP)
 
-| Transport | Deployment model | Best fit | Main trade-off |
+| Transport | Deployment model | Best fit | Operational trade-off |
 | :--- | :--- | :--- | :--- |
-| **Streamable HTTP** | Remote microservice | Shared backend tools across pods/teams | Requires network auth, TLS, and timeouts |
-| **STDIO** | Local child process | CLI tools, local dev, desktop agents | Tied to host lifecycle; hard to scale horizontally |
+| **Streamable HTTP** | Independent remote microservice | Shared backend tools across pods and teams | Requires TLS, auth headers, explicit timeouts, and retry boundaries |
+| **STDIO** | Local child process spawned by host | CLI tools, local dev, desktop agents | Tied to host lifecycle; extra JVM memory per pod and stdout pollution risk |
 
-Don't reach for MCP if you have a single Spring Boot service with 3–5 internal `@Tool` beans. Wrapping local repository methods in JSON-RPC and HTTP adds serialization overhead, network hops, and extra deployment units for no practical gain.
+**When not to use MCP**: Don't reach for MCP if you have a single Spring Boot service with 3–5 internal `@Tool` beans owned by the same team. Wrapping local repository methods in JSON-RPC and HTTP adds serialization overhead, network hops, and extra deployment units for no practical gain. MCP pays off when multiple AI hosts share tools across team, language, or deployment boundaries.
+
+Also pay attention to `spring.ai.mcp.client.type: sync`. In a standard Spring WebMVC application, synchronous clients are simple to reason about and debug, but each remote `tools/call` blocks a Tomcat request thread until the server responds or `request-timeout` fires. Set `request-timeout` conservatively against your upstream microservice SLA. On the lifecycle side, `McpSyncClient` maintains persistent Streamable HTTP sessions or manages the STDIO child process handle and shuts them down cleanly when the Spring `ApplicationContext` closes—which is why running STDIO processes inside short-lived or rapidly autoscaling containers requires extra care around graceful shutdown signals.
 
 ---
 
@@ -135,7 +123,7 @@ Using a fail-closed allowlist with `McpToolFilter` ensures only explicitly appro
 
 ### `config/McpClientConfig.kt`
 
-During startup, each `McpSyncClient` performs the JSON-RPC `initialize` handshake and caches the remote server's `Implementation` metadata (`serverInfo().name()`). `SyncMcpToolCallbackProvider` then calls `tools/list` on every connected session and passes each discovered tool through any registered `McpToolFilter` bean before exposing it to Spring AI. By checking `serverInfo().name()` against our configuration map, a misconfigured or newly upgraded upstream server cannot silently register extra write operations.
+During startup, each `McpSyncClient` performs the JSON-RPC `initialize` handshake and caches the remote server's `Implementation` metadata (`serverInfo().name()`). `SyncMcpToolCallbackProvider` then calls `tools/list` on every connected session and passes each discovered tool through any registered `McpToolFilter` bean before exposing it to Spring AI. By checking `serverInfo().name()` against our configuration map, a misconfigured or newly upgraded upstream server cannot silently register extra write operations. Binding the allowlist through `@ConfigurationProperties` (`McpToolSecurityProperties`) keeps the policy externalized per environment—for example, allowing read-only tools in production while permitting broader test tools in staging—without recompiling the client. Wrapping the provider in `ObjectProvider<SyncMcpToolCallbackProvider>` also keeps unit tests and slice tests clean when MCP auto-configuration is turned off (`spring.ai.mcp.client.enabled=false`).
 
 ```kotlin
 @Configuration
@@ -188,6 +176,8 @@ app:
         # cancel_order is intentionally omitted and blocked
 ```
 
+In the example app, I also expose two small diagnostic endpoints—`/api/mcp/servers` for the raw tools discovered from each upstream session, and `/api/mcp/tools` for the filtered set actually wired into `ChatClient`. Comparing those two payloads after changing `application.yaml` makes it obvious whether a destructive tool was blocked as intended before any prompt hits Gemini.
+
 ![Comparison of raw discovered MCP tools vs allowlist-filtered tools](/assets/images/2026-06-18/mcp-servers-tools-filtered-curl.png)
 _Figure 1. Comparing raw server tools (`/api/mcp/servers`) against the filtered allowlist actually exposed to Gemini (`/api/mcp/tools`)._
 
@@ -236,5 +226,7 @@ Before deploying an MCP Client to production, verify these four items:
 - [ ] Pair client-side filtering with server-side authorization—`McpToolFilter` stops the model from seeing a tool schema, not a compromised client from calling the endpoint directly.
 
 ### References
-- {% linkpreview "https://docs.spring.io/spring-ai/reference/api/mcp/mcp-client-boot-starter-docs.html" %}
-- {% linkpreview "https://modelcontextprotocol.io/specification/2025-03-26/basic/transports" %}
+
+{% linkpreview "https://docs.spring.io/spring-ai/reference/api/mcp/mcp-client-boot-starter-docs.html" %}
+
+{% linkpreview "https://modelcontextprotocol.io/specification/2025-03-26/basic/transports" %}

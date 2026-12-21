@@ -32,16 +32,17 @@ flowchart TD
 
 When `chatClient.prompt().user(question).call()` executes, the advisor intercepts the request, embeds the user text via the configured `EmbeddingModel`, runs a similarity search against `VectorStore` with your `topK`, `similarityThreshold`, and `filterExpression`, injects the returned chunks into `{question_answer_context}`, and stores the retrieved `Document` list in the response metadata under `QuestionAnswerAdvisor.RETRIEVED_DOCUMENTS`.
 
-### PostgreSQL `pgvector` vs. dedicated vector databases
+### Index type, distance metric, and `pgvector` vs. dedicated vector databases
 
-| Dimension | PostgreSQL `pgvector` | Dedicated Vector DB (Qdrant / Milvus / Pinecone) |
-| :--- | :--- | :--- |
-| **Operational footprint** | Reuses existing PostgreSQL backup, monitoring, and HA | Separate cluster, auth, and deployment pipeline |
-| **Transactional consistency** | Update relational rows and vectors in one ACID transaction | Eventual consistency; requires outbox or CDC sync |
-| **Scale sweet spot** | Thousands to ~tens of millions of vectors | Hundreds of millions+ vectors with horizontal sharding |
-| **Filtering** | Full SQL + JSONB metadata filters | Purpose-built pre/post-filtering indexes |
+Before creating the table, you have three architectural choices to lock down: the index structure (`HNSW` vs. `IVFFlat`), the distance operator (`cosine` vs. `L2`), and whether PostgreSQL itself fits your scale.
 
-**When not to use `pgvector`**: If you need sub-20ms tail latency across hundreds of millions of embeddings or heavy concurrent write throughput that would starve your primary OLTP PostgreSQL instance, offload vector search to a dedicated engine (or at least isolate it onto a dedicated PostgreSQL instance).
+| Decision | Option A | Option B | Practical choice |
+| :--- | :--- | :--- | :--- |
+| **Index type** | **HNSW** (graph-based) | **IVFFlat** (cluster-based) | Default to **HNSW** for steady recall and low query latency under incremental writes, even though it uses more RAM and build time. Pick **IVFFlat** only when memory is tight and you can rebuild indexes in batches on static data. |
+| **Distance metric** | **Cosine distance (`<=>`)** | **L2 / Euclidean (`<->`)** | Default to **cosine distance** for text embeddings where vector direction carries semantic similarity. Use L2 or inner product when your model emits unit-normalized vectors and you want identical ranking with less arithmetic. |
+| **Database engine** | **PostgreSQL `pgvector`** | **Dedicated Vector DB (Qdrant / Milvus / Pinecone)** | Choose `pgvector` from thousands to tens of millions of vectors when ACID transactions with relational tables and SQL/JSONB filtering matter. Move to a dedicated engine for hundreds of millions of vectors with horizontal sharding. |
+
+**When not to use `pgvector`**: If you need sub-20ms tail latency across hundreds of millions of embeddings or heavy concurrent write throughput that would starve your primary OLTP PostgreSQL instance, offload vector search to a dedicated engine—or at least isolate it onto a dedicated PostgreSQL instance so index builds and vacuum cycles don't compete with transactional traffic.
 
 ---
 
@@ -77,6 +78,8 @@ dependencies {
 
 ### Local `pgvector` 17 container (`compose.yaml`)
 
+Spring Boot's `spring-boot-docker-compose` module detects this `compose.yaml` automatically during local runs and wires the JDBC URL, credentials, and lifecycle without manual container commands. Using the official `pgvector/pgvector:pg17` image ensures the `vector` extension is pre-installed so `initialize-schema: true` can execute `CREATE EXTENSION IF NOT EXISTS vector` cleanly on first boot:
+
 ```yaml
 services:
   pgvector:
@@ -107,7 +110,7 @@ I hit two configuration traps immediately when wiring `gemini-embedding-001` to 
 
 ### Working `application.yaml`
 
-Make sure `dimensions: 768` matches in both the embedding block and the `pgvector` block:
+Make sure `dimensions: 768` matches in both the embedding block and the `pgvector` block. If the model returns 3,072 floats while the PostgreSQL column is `vector(768)`, every `vectorStore.add(...)` call fails at insert time with a dimension mismatch error:
 
 ```yaml
 server:
@@ -144,7 +147,7 @@ _Figure 1. `psql` schema inspection confirming the `vector(768)` column and `vec
 
 ## Implementing `RagService` with `QuestionAnswerAdvisor`
 
-`RagService` builds a `SearchRequest` with an optional metadata filter (such as `department == 'HR'` populated during [document ETL ingestion](/en/posts/spring-ai-rag-etl-token-text-splitter/)), binds `QuestionAnswerAdvisor`, and extracts the matched source documents from `chatResponse.metadata` so the caller can render citations:
+`RagService` builds a `SearchRequest` with an optional metadata filter (such as `department == 'HR'` populated during [document ETL ingestion](/en/posts/spring-ai-rag-etl-token-text-splitter/)), binds `QuestionAnswerAdvisor`, and extracts the matched source documents from `chatResponse.metadata` so the caller can render citations and similarity scores. Setting `similarityThreshold(0.6)` keeps weak, off-topic chunks out of the prompt so the model doesn't fabricate an answer from noisy context, while instructing the model to decline when the answer isn't present enforces strict grounding:
 
 ```kotlin
 @Service
@@ -219,7 +222,7 @@ _Figure 2. Passing `PgVectorStoreContainerTests` and Gemini RAG integration test
 
 ### Querying the RAG endpoint with a metadata filter
 
-After ingesting the HR handbook chunks, send a question filtered to `department == 'HR'`:
+After ingesting the HR handbook chunks, send a question filtered to `department == 'HR'`. Notice how the filter expression restricts vector search to HR documents before the top-3 chunks reach Gemini, preventing policies from unrelated departments (such as Engineering or Finance) from leaking into the prompt context:
 
 ```bash
 curl -s -X POST http://localhost:8094/api/rag/ask \
@@ -262,3 +265,6 @@ Before deploying a `pgvector` RAG service, check these four items:
 - [ ] **Both API keys wired**: `spring.ai.google.genai.api-key` and `spring.ai.google.genai.embedding.api-key` explicitly configured.
 - [ ] **Threshold calibration**: Tune `similarityThreshold` (start around `0.55`–`0.65` for cosine) against real queries so borderline matches aren't silently dropped.
 - [ ] **Schema managed by migrations**: Turn off `initialize-schema` outside dev/test and track the HNSW index in your migration tool.
+
+{% linkpreview "https://docs.spring.io/spring-ai/reference/api/vectordbs/pgvector.html" %}
+{% linkpreview "https://github.com/pgvector/pgvector" %}

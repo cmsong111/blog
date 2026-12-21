@@ -17,9 +17,9 @@ image:
 
 ## How Spring AI 2.0.1 ChatClient works
 
-In early Spring AI 1.x codebases, calling a model meant injecting a provider-specific `ChatModel` (such as `GoogleGenAiChatModel`) and manually assembling `Prompt`, `Message`, and `ChatOptions` objects. Spring AI 2.0.x standardizes on **`ChatClient`**, a fluent API modeled after `RestClient` and `WebClient`.
+In early Spring AI 1.x codebases, calling a model meant injecting a provider-specific `ChatModel` (such as `GoogleGenAiChatModel`) and manually assembling `Prompt`, `Message`, and `ChatOptions` objects for every request. Spring AI 2.0.x standardizes on **`ChatClient`**, a fluent API modeled after Spring's `RestClient` and `WebClient` that keeps provider details behind one consistent builder interface.
 
-Under the hood, `ChatClient` builds an immutable request spec, runs any registered advisors (logging, memory, RAG), delegates to the underlying `ChatModel`, and optionally applies a `StructuredOutputConverter` to deserialize the response into a typed DTO.
+Under the hood, `ChatClient` builds an immutable `ChatClientRequestSpec`, executes any registered advisor chain (logging, conversation memory, RAG retrieval) in order, and delegates the final prompt to the underlying `ChatModel`. When you terminate the chain with `.entity(T::class.java)`, Spring AI invokes `BeanOutputConverter` to append JSON Schema instructions to the prompt and deserialize the raw model output into a typed Kotlin object through Jackson.
 
 ```mermaid
 flowchart TD
@@ -27,8 +27,10 @@ flowchart TD
     Client --> Prompt["prompt().system(...).user(...)"]
     Prompt --> Call["call() — Sync HTTP to Gemini"]
     Call --> Content["content() → String"]
-    Call --> Entity["entity(DTO::class.java) → Kotlin Object"]
+    Call --> Entity["entity(DTO) → Kotlin Object"]
 ```
+
+Choosing the right entry point depends on whether you need a plain string, a typed DTO, or incremental token streaming:
 
 | API choice | Return type | Best fit | Trade-off |
 | :--- | :--- | :--- | :--- |
@@ -37,15 +39,15 @@ flowchart TD
 | **`ChatClient.stream().content()`** | `Flux<String>` | Interactive chat UIs | Harder to parse into a single DTO mid-stream |
 | **Raw `ChatModel`** | `ChatResponse` | Low-level metadata/token inspection | Verbose prompt assembly; bypasses `ChatClient` advisors |
 
-**When not to use synchronous `call()`**: Don't use blocking `call()` for user-facing chat interfaces where responses take 3–8 seconds. Holding a Servlet thread open while the user stares at a blank spinner hurts both perceived latency and thread-pool capacity—use SSE streaming instead.
+**When not to use synchronous `call()`**: Don't use blocking `call()` for user-facing chat interfaces where responses take several seconds to finish. Holding a Servlet worker thread open while the user stares at a blank spinner hurts both perceived latency and thread-pool capacity—switch to reactive SSE streaming instead (see [Streaming Gemini chat responses with Spring AI and SSE](/en/posts/spring-ai-gemini-streaming-chat-sse/)).
 
 ## Project setup and auto-configuration
 
-All snippets below come from the [generate-text module in spring-ai-examples](https://github.com/cmsong111/spring-ai-examples/tree/master/generate-text).
+All snippets below come from the [generate-text module in spring-ai-examples](https://github.com/cmsong111/spring-ai-examples/tree/master/generate-text). Using `spring-ai-starter-model-google-genai` wires up Google's official GenAI Java SDK directly instead of routing through Vertex AI or custom REST wrappers.
 
 ### 1. Gradle dependencies (`build.gradle.kts`)
 
-Import `spring-ai-bom:2.0.1` and add `spring-ai-starter-model-google-genai`:
+Import `spring-ai-bom:2.0.1` so all Spring AI transitive modules stay aligned, add `spring-ai-starter-model-google-genai`, and include `jackson-module-kotlin` plus `kotlin-reflect` so Kotlin data classes deserialize cleanly:
 
 ```kotlin
 plugins {
@@ -76,7 +78,7 @@ dependencies {
 
 ### 2. Model and API key configuration (`application.yaml`)
 
-Wire in the API key issued in [Setting up Google AI Studio keys with monthly developer credits](/en/posts/google-ai-studio-api-key-developer-credits/) via an environment variable, and set `gemini-3.5-flash-lite` as the default model:
+Wire in the API key issued in [Google AI Studio API key setup, free Gemini tier, and $10 credits](/en/posts/google-ai-studio-api-key-developer-credits/) through an environment variable, and set `gemini-3.5-flash-lite` as the default model. Setting `temperature: 0.7` gives balanced natural-language responses; if a service focuses purely on deterministic JSON extraction, you can override `temperature` lower per request or in a dedicated bean:
 
 ```yaml
 server:
@@ -95,14 +97,14 @@ spring:
             temperature: 0.7
 ```
 
-At startup, `GoogleGenAiAutoConfiguration` reads these properties and registers both `GoogleGenAiChatModel` and a prototype `ChatClient.Builder` bean:
+At startup, `GoogleGenAiAutoConfiguration` reads these properties and registers both `GoogleGenAiChatModel` and a prototype `ChatClient.Builder` bean. Because the builder is prototype-scoped, you can safely inject `ChatClient.Builder` into multiple `@Bean` methods to create distinct clients with different default prompts or advisors without state leaking between them:
 
 ![ChatClient Builder auto-configuration log](/assets/images/2026-03-12/spring-ai-chat-client-builder-debug.png)
 _Figure 1. Spring Boot startup log showing GoogleGenAiChatModel auto-configured with gemini-3.5-flash-lite._
 
 ## Registering a shared ChatClient bean
 
-`ChatClient` is immutable and thread-safe once built, so registering a shared bean with a default system prompt keeps your service classes concise:
+Once built, `ChatClient` is immutable and thread-safe across concurrent HTTP requests. Registering a shared bean with a `defaultSystem(...)` persona keeps service classes focused on business prompts. Calling `.system(...)` on an individual request overrides the default only for that call without mutating the shared bean:
 
 ```kotlin
 package io.github.cmsong111.generate_text
@@ -130,9 +132,11 @@ fun main(args: Array<String>) {
 
 ## Implementing text generation and structured output
 
-Next, I built a service covering three common patterns: a plain prompt, a per-request system prompt override, and structured DTO deserialization.
+Next, I built a service and REST controller covering three everyday backend patterns: a plain user prompt using the default system instruction, a per-request system prompt override, and structured DTO deserialization via `.entity()`.
 
 ### 1. Kotlin DTO for structured output
+
+Define a flat Kotlin `data class` with descriptive property names—`BeanOutputConverter` derives the JSON Schema keys directly from these field names and types:
 
 ```kotlin
 package io.github.cmsong111.generate_text.dto
@@ -193,7 +197,7 @@ class TextGenerationService(
 
 ### 3. REST controller (`TextGenerationController`)
 
-Expose all three service methods over HTTP:
+Expose all three service methods over HTTP. Notice that `/api/generate/book` guards against a nullable `BookRecommendation?` return value rather than letting a null payload bubble up silently, and `/api/generate/custom` falls back to the shared `defaultSystem` whenever `systemPrompt` is omitted:
 
 ```kotlin
 package io.github.cmsong111.generate_text.controller
@@ -311,11 +315,25 @@ _Figure 3. Live curl responses from /api/generate and /api/generate/book._
 
 ## Production caveats and checklist
 
-Synchronous `ChatClient` calls are easy to wire up, but keep these operational details in mind before shipping:
+Synchronous `ChatClient` calls are easy to wire up and test, but keep these operational traps in mind before shipping to production:
+
+> Synchronous LLM calls can stall for several seconds or longer when a model is under heavy load or generating long outputs. If you leave HTTP client timeouts unbounded on a Servlet stack, slow completions tie up Tomcat worker threads and can starve unrelated API endpoints on the same service.
+{: .prompt-warning }
 
 - **Guard live API tests in CI**: Annotate live `@SpringBootTest` classes with `@EnabledIfEnvironmentVariable(named = "SPRING_AI_GOOGLE_GENAI_API_KEY", matches = ".+")` or a dedicated JUnit tag so PR builds don't fail or burn credits unexpectedly.
-- **Handle JSON conversion failures**: Prompt-based `.entity()` conversion can still fail if a model wraps JSON in extra prose; for strict schemas, pair it with Gemini's native structured output mode.
-- **Set explicit timeouts and retries**: External LLM calls can stall for several seconds; configure HTTP client timeouts so slow completions don't exhaust your Tomcat thread pool.
+- **Handle JSON conversion failures**: Prompt-based `.entity()` conversion can still fail if a model wraps JSON in extra prose or markdown fences. For strict schemas, lower the temperature or pair it with Gemini's native structured output mode (see [Structured JSON Schema outputs with Spring AI](/en/posts/spring-ai-gemini-structured-output-json-schema/)).
+- **Set explicit timeouts and retries**: Configure HTTP client read timeouts and circuit breakers or fallbacks so transient upstream 5xx/429 errors degrade cleanly instead of hanging caller threads.
 - **Move interactive chat to SSE**: When users wait on multi-paragraph answers, switch from `.call()` to reactive streaming—see [Streaming Gemini chat responses with Spring AI and SSE](/en/posts/spring-ai-gemini-streaming-chat-sse/).
 
-> Full source code is available in [cmsong111/spring-ai-examples/generate-text](https://github.com/cmsong111/spring-ai-examples/tree/master/generate-text).
+### Pre-deploy checklist
+
+- [ ] Inject `SPRING_AI_GOOGLE_GENAI_API_KEY` via environment variables or a secret manager with no plaintext keys in `application.yaml`.
+- [ ] Confirm `jackson-module-kotlin` and `kotlin-reflect` are on the runtime classpath so `.entity()` binds Kotlin data classes without extra annotations.
+- [ ] Isolate live Gemini `@SpringBootTest` suites with JUnit tags or `@EnabledIfEnvironmentVariable` so CI runs stay deterministic and free of surprise charges.
+- [ ] Configure explicit HTTP read timeouts and error handling around synchronous `.call()` paths.
+
+Official documentation and full sample repository:
+
+{% linkpreview "https://docs.spring.io/spring-ai/reference/api/chatclient.html" %}
+
+{% linkpreview "https://github.com/cmsong111/spring-ai-examples/tree/master/generate-text" %}

@@ -31,7 +31,7 @@ Moving memory into Redis fixes the first two issues, while `MessageWindowChatMem
 flowchart TD
     User["Client request (conversationId)"] --> Client["Spring Boot ChatClient"]
     Client --> Advisor["MessageChatMemoryAdvisor"]
-    Advisor <--> Redis[("Redis 7 with RediSearch")]
+    Advisor -->|"Read / Write"| Redis[("Redis 7 with RediSearch")]
     Advisor --> Gemini["Google Gemini 3.5 Flash Lite"]
     Gemini --> Advisor
     Advisor --> Reply["JSON reply to client"]
@@ -125,7 +125,7 @@ Wiring up `RedisChatMemoryRepository` with Google Gemini hit a subtle failure in
 > `RedisChatMemoryRepository` indexes stored JSON documents through RediSearch. If you don't specify `metadataFields`, it defaults to indexing `$.metadata.*` as `TEXT`. Because Google Gemini `ASSISTANT` messages include non-string metadata values (such as nested objects or booleans for `finishReason` and `tokenUsage`), RediSearch rejects the document from the index. The key still exists in Redis, but `findByConversationId` returns an empty list.
 {: .prompt-warning }
 
-The fix is to register your own `RedisChatMemoryRepository` bean and restrict `metadataFields` to `messageType` as a `tag` field. That keeps RediSearch indexing clean without touching the rest of the message payload:
+The fix is to register your own `RedisChatMemoryRepository` bean and restrict `metadataFields` to `messageType` as a `tag` field. Because Spring AI's Redis chat-memory auto-configuration uses `@ConditionalOnMissingBean`, defining this bean cleanly replaces the default repository while still honoring `RedisChatMemoryRepositoryProperties` from `application.yaml`. When `initialize-schema: true` is set, the repository runs `FT.CREATE` on startup if the RediSearch index doesn't already exist:
 
 ```kotlin
 package io.github.cmsong111.chat_memory_redis.config
@@ -241,7 +241,7 @@ class ChatMemoryService(
 }
 ```
 
-Because `MessageChatMemoryAdvisor` handles both reading and writing, the service code stays free of manual prompt assembly.
+Because `MessageChatMemoryAdvisor` handles both reading and writing, the service code stays free of manual prompt assembly. Notice also how `getHistory` and `clearHistory` delegate directly to `ChatMemory`: exposing `clearHistory` gives users a clean "New conversation" reset without waiting for the 24-hour Redis TTL to expire, while `getHistory` lets the frontend rehydrate prior turns after a browser refresh.
 
 ---
 
@@ -336,4 +336,8 @@ A few operational details are easy to miss until traffic scales up:
 - [ ] Scope `chat_memory_conversation_id` by authenticated principal to prevent cross-session access.
 - [ ] Configure both `time-to-live` and `max-messages` so neither Redis memory nor Gemini token bills grow without bound.
 
-> The complete source code for this walkthrough is in [cmsong111/spring-ai-examples/chat-memory-redis](https://github.com/cmsong111/spring-ai-examples/tree/master/chat-memory-redis).
+Official documentation and full sample repository:
+
+{% linkpreview "https://docs.spring.io/spring-ai/reference/api/chat-memory.html" %}
+
+{% linkpreview "https://github.com/cmsong111/spring-ai-examples/tree/master/chat-memory-redis" %}

@@ -41,10 +41,10 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | **Fixed character length** | `String.length` slices | Quick ASCII prototypes | Breaks multi-byte characters and ignores token limits |
 | **Token-based (`TokenTextSplitter`)** | Tokenizer budget + punctuation hint | General PDFs, handbooks, mixed-language docs | No built-in overlap in Spring AI 2.0.1 |
-| **Markdown / heading-based** | Structural headers (`#`, `##`) | Clean technical docs and wikis | Oversized sections still exceed embedding limits |
+| **Semantic / heading-based** | Embedding similarity shifts or Markdown headers (`#`, `##`) | Clean technical docs, wikis, multi-topic long text | Semantic splits cost extra embedding calls; oversized sections still exceed token caps |
 | **No chunking (full context)** | Send whole file as-is | Static docs under ~50k–100k tokens queried repeatedly | High per-request cost without [Gemini Context Caching](/en/posts/spring-ai-gemini-context-caching/) |
 
-**When not to build a chunking ETL pipeline**: If your knowledge base is a single 40-page handbook that changes once a quarter, splitting it into chunks and managing a vector store adds unnecessary failure modes. Passing the full document with server-side context caching often yields higher accuracy with far less code.
+**When not to build a chunking ETL pipeline**: If your knowledge base is a single 40-page handbook that changes once a quarter, splitting it into chunks and managing a vector store adds unnecessary failure modes. Passing the full document with server-side context caching often yields higher accuracy with far less code. Once your corpus grows to hundreds of documents with department-level access rules and incremental updates, a dedicated ETL pipeline becomes necessary.
 
 ---
 
@@ -97,7 +97,7 @@ fun readDocuments(file: MultipartFile): List<Document> {
 }
 ```
 
-`PagePdfDocumentReader` emits one `Document` per PDF page and automatically populates `page_number` in its metadata map. Preserving that field early is what lets your RAG endpoint cite exact page numbers when answering user questions later.
+`PagePdfDocumentReader` emits one `Document` per PDF page and automatically populates `page_number` in its metadata map. Preserving that field early is what lets your RAG endpoint cite exact page numbers when answering user questions later. `MarkdownDocumentReader` splits along headings, code blocks, and horizontal rules, while `TextReader` handles plain text files—setting `customMetadata["file_name"]` explicitly on `TextReader` gives every downstream transformer a consistent file identifier for auditing and re-ingestion cleanup.
 
 ---
 
@@ -105,7 +105,7 @@ fun readDocuments(file: MultipartFile): List<Document> {
 
 ### Why token splitting beats character splitting
 
-Splitting on `String.length` works poorly as soon as documents mix English with CJK or Korean text. One English word averages ~1.3 tokens, whereas a single Korean syllable can take 2–3 tokens depending on the tokenizer. `TokenTextSplitter` uses an actual tokenizer (JTokkit / `cl100k_base` by default) to enforce consistent token budgets:
+Splitting on `String.length` works poorly as soon as documents mix English with CJK or Korean text. One English word averages ~1.3 tokens, whereas a single Korean syllable can take 2–3 tokens depending on the tokenizer. `TokenTextSplitter` uses JTokkit (`cl100k_base` by default) to slice text by actual token budgets, then scans past `minChunkSizeChars` for a sentence-ending punctuation mark (`.?!\n`) so chunks break cleanly when possible:
 
 ```kotlin
 val splitter = TokenTextSplitter.builder()
@@ -165,6 +165,8 @@ class ChunkOverlapTransformer(
 }
 ```
 
+By copying complete sentences rather than raw byte or token slices, the overlap prefix stays readable and avoids injecting broken multi-byte fragments at the start of chunk `N`. Recording `has_overlap` in each chunk's metadata also makes it straightforward to inspect overlap behavior in tests or strip duplicated prefixes during post-processing if needed.
+
 ![Debug log comparing chunks with sentence-level overlap enabled](/assets/images/2026-07-02/rag-etl-chunk-overlap-comparison.png)
 _Figure 1. Debug output showing `ChunkOverlapTransformer` carrying complete trailing sentences into the next chunk without breaking multi-byte characters._
 
@@ -172,7 +174,7 @@ _Figure 1. Debug output showing `ChunkOverlapTransformer` carrying complete trai
 
 ## Metadata enrichment for filtering and RBAC
 
-After chunking, attach business metadata to every `Document`. Copying `doc.metadata` into a new `HashMap` keeps the original `page_number` intact while adding fields you'll filter on later with `Filter.Expression` in [a pgvector store](/en/posts/spring-ai-rag-pgvector-gemini-embedding/):
+After chunking, attach business metadata to every `Document`. Copying `doc.metadata` into a new `HashMap` keeps the original `page_number` intact without mutating shared maps, while adding the fields you'll filter on later with `Filter.Expression` in [a pgvector store](/en/posts/spring-ai-rag-pgvector-gemini-embedding/). Storing `chunk_index` alongside `total_chunks` also helps when you want to fetch neighboring chunks or debug why a specific section ranked lower than expected:
 
 ```kotlin
 class SourceMetadataEnricher(
@@ -238,3 +240,5 @@ Before running this ingestion pipeline on production documents, double-check the
 - [ ] **Sentence-boundary overlap**: Chain `ChunkOverlapTransformer` after `TokenTextSplitter` so boundary facts and multi-byte words stay intact.
 - [ ] **Stable document IDs**: If you re-ingest an updated handbook, generate deterministic IDs (or delete old chunks by `file_name` metadata first) so stale policy versions don't linger in vector search.
 - [ ] **RBAC metadata at ingest time**: Populate `department`, `tenant_id`, or `access_level` during ETL—retrofitting access filters after embedding millions of rows is painful.
+
+{% linkpreview "https://docs.spring.io/spring-ai/reference/api/etl-pipeline.html" %}

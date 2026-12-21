@@ -21,6 +21,8 @@ alt_url: /en/posts/google-ai-studio-api-key-developer-credits/
 
 저라면 브라우저에서 답변만 확인할 때는 Chat에서 시작하고, 앱에 연동할 때 Free Tier 키로 첫 요청을 보냅니다. API 무료 등급에서는 지원 모델을 프로젝트별 한도 안에서 호출할 수 있습니다. 분당 요청 수(RPM), 분당 입력 토큰 수(TPM), 일일 요청 수(RPD)는 모델에 따라 달라집니다. 같은 프로젝트의 키를 추가해도 한도를 공유합니다. [AI Studio 결제 FAQ](https://aistudio.google.com/docs/billing#is-AI-Studio-free) · [Gemini API 사용량 한도](https://aistudio.google.com/docs/rate-limits)
 
+**Free Tier를 쓰지 말아야 하는 경우**: 고객 개인정보, 사내 기밀 문서, 비공개 소스 코드를 다루는 서비스나 일정 수준 이상의 동시 요청을 보장해야 하는 프로덕션 트래픽에는 Free Tier 키를 쓰지 않는 편이 안전합니다. 무료 등급은 제품 개선을 위한 데이터 활용 약관이 적용되며(EEA·스위스·영국 등 지역 예외 제외), 프로젝트 단위 RPM/RPD 한도에 걸리면 즉시 `429 RESOURCE_EXHAUSTED`로 차단됩니다.
+
 ## Free Tier API 키로 첫 요청 보내기
 
 1. AI Studio의 **프로젝트**에서 실습할 프로젝트가 `Free Tier`인지 확인합니다. 새 사용자라면 약관 동의 후 생성된 기본 프로젝트를 사용할 수 있습니다.
@@ -104,3 +106,27 @@ _그림 2. 실제 AI Studio에서 왼쪽 **결제** 메뉴를 열고 상단의 *
 ### 응답에 `serviceTier: standard`가 나오면 유료로 과금된 것인가요?
 
 아닙니다. `serviceTier: standard`는 기본 요청 처리 방식을 뜻하며 무료 등급과 유료 등급 가격표가 모두 Standard 항목을 사용합니다. 실제 유료 청구 여부나 크레딧 차감은 응답 필드가 아니라 AI Studio의 **결제** 화면 또는 Cloud Billing Reports에서 확인해야 합니다.
+
+## API 키 운영 주의사항 및 체크리스트
+
+로컬 테스트를 마치고 백엔드 서버나 CI 환경에 Gemini API 키를 연결할 때는 다음 운영 함정을 먼저 막아 두어야 합니다.
+
+> API 키를 브라우저 프런트엔드 코드, 모바일 앱 바이너리, 또는 Git 저장소 커밋 이력에 포함하면 유출 즉시 타인이 해당 키로 호출을 발생시킬 수 있습니다. 특히 결제가 연결된 프로젝트 키가 노출되면 무료 크레딧이 순식간에 소진되거나 선불 잔액·결제 수단으로 과금이 이어지므로, 키는 반드시 백엔드 환경 변수나 시크릿 매니저로만 주입하고 의심 시 AI Studio에서 즉시 폐기·재발급합니다.
+{: .prompt-warning }
+
+- **개발·운영 프로젝트 분리**: 로컬 실습용 `Free Tier` 프로젝트와 실제 서비스용 유료 프로젝트는 처음부터 분리해 둡니다. 같은 프로젝트에 결제를 연결하는 순간 그 프로젝트의 기존 키들도 유료 등급으로 전환됩니다.
+- **크레딧 적용 계정 사전 확인**: Google AI Pro 월간 크레딧은 한 번 Cloud Billing 계정에 적용하면 다른 계정으로 이전할 수 없습니다. 수령 전 프로젝트가 연결된 결제 계정 ID가 일치하는지 대조합니다.
+- **Prepay 잔액 0원 방어**: 선불 계정은 잔액이 0원이 되면 월간 프로모션 크레딧이 남아 있어도 `402 Payment Required`가 발생할 수 있으므로 최소 선불 잔액 유지 여부를 주기적으로 점검합니다.
+
+### 도입 전 체크리스트
+
+- [ ] API 키를 환경 변수(`GEMINI_API_KEY` 또는 `SPRING_AI_GOOGLE_GENAI_API_KEY`)로 주입하고 `.env`·설정 파일이 `.gitignore`에 포함되어 있는가?
+- [ ] 실습용 Free Tier 요청에 개인정보나 사내 기밀 데이터가 포함되지 않도록 더미 입력만 사용하고 있는가?
+- [ ] AI Studio의 **프로젝트**와 **결제** 화면에서 사용 중인 키가 의도한 프로젝트·결제 계정에 연결되어 있는지 확인했는가?
+- [ ] Prepay 계정을 쓰는 경우 선불 잔액이 0보다 크고, 필요 시 프로젝트 지출 한도와 알림을 설정했는가?
+
+공식 문서 참고:
+
+{% linkpreview "https://aistudio.google.com/docs/billing" %}
+
+{% linkpreview "https://aistudio.google.com/docs/rate-limits" %}

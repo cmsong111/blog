@@ -19,12 +19,12 @@ image:
 
 ## Why synchronous image endpoints fail under load
 
-Blocking an HTTP request while waiting on an image generation model creates two immediate production failures:
+Image generation models run multi-step diffusion inference, so response times are both much longer and far more variable than text chat completions. Exposing image generation through a synchronous `POST /api/images/generate` endpoint causes two immediate production failures:
 
-1. **Servlet thread pool exhaustion**: Holding Tomcat worker threads open for 10+ seconds per call starves unrelated fast endpoints under modest concurrency.
-2. **Client and gateway timeouts**: Mobile clients, browsers, and reverse proxies (Nginx, ALB, Cloudflare) commonly enforce 10–30 second read timeouts, turning slow generations into dropped connections and duplicate retries.
+1. **Servlet thread pool exhaustion**: Holding Tomcat worker threads open for 10+ seconds per call starves unrelated fast endpoints (such as authentication or list queries) under modest concurrency.
+2. **Client timeouts and duplicate billing**: Mobile clients, browsers, and reverse proxies (Nginx, ALB, Cloudflare) commonly enforce 10–30 second read timeouts. When the socket closes early, clients retry automatically and you end up paying twice for the same prompt.
 
-Splitting submission from execution solves both problems. The controller persists a `PENDING` job record and returns `202 Accepted` immediately, while an `@Async` worker calls Gemini, decodes the Base64 image bytes, writes them to storage, and updates the job status to `COMPLETED`.
+Splitting job submission from model execution fixes both issues. The controller saves a `PENDING` job record and returns `202 Accepted` right away, while a background `@Async` worker calls Gemini, decodes the Base64 bytes, writes the binary to storage, and updates the job status to `COMPLETED`.
 
 ```mermaid
 flowchart TD
@@ -37,13 +37,15 @@ flowchart TD
 
 ### Sync vs. `@Async` vs. external message broker
 
+Pick the execution model based on your concurrency profile and restart tolerance:
+
 | Approach | Servlet thread impact | Survives app restart | Operational complexity | Best fit |
 | :--- | :--- | :--- | :--- | :--- |
 | Synchronous HTTP call | High (blocks 5–15s) | No | Lowest | Internal tools, single-user prototypes |
-| Spring `@Async` + DB job table | Low (returns in <50ms) | Partial (in-flight jobs need recovery) | Low | Moderate traffic, single or few app instances |
+| Spring `@Async` + DB job table | Low (returns `202` immediately) | Partial (in-flight jobs need recovery) | Low | Moderate traffic, single or few app instances |
 | External queue (Kafka / SQS / Redis Streams) | Low | Yes (durable retries & DLQ) | Higher | High throughput, strict retry SLAs, multi-worker scaling |
 
-**When not to use `@Async` alone**: If you run auto-scaled pods that terminate frequently or need guaranteed retries after a JVM crash, an in-process `@Async` executor isn't enough. Move the worker trigger to SQS, Kafka, or a transactional outbox poller while keeping the same `ImageGenerationService` and `ImageStorage` interfaces.
+**When not to use `@Async` alone**: If you run auto-scaled pods that terminate frequently or need guaranteed retries after a JVM crash, an in-process `@Async` executor isn't enough. Move the worker trigger to SQS, Kafka, or a transactional outbox poller while keeping the same `ImageGenerationService` and `ImageStorage` interfaces intact.
 
 ---
 
@@ -51,7 +53,9 @@ flowchart TD
 
 The complete runnable module is in [spring-ai-examples (image-generation)](https://github.com/cmsong111/spring-ai-examples/tree/master/image-generation).
 
-### build.gradle.kts
+### `build.gradle.kts`
+
+Add Spring Data JPA and H2 for job state persistence alongside `spring-ai-starter-model-google-genai` for `ImageModel` auto-configuration:
 
 ```kotlin
 plugins {
@@ -72,7 +76,7 @@ dependencies {
 }
 ```
 
-### application.yaml
+### `application.yaml`
 
 Configure `gemini-2.5-flash-image`, a default `1:1` aspect ratio, an H2 database for job tracking, and a local base directory for generated images:
 
@@ -109,7 +113,7 @@ image:
 
 ## Calling `ImageModel` and decoding Base64 output
 
-Google GenAI's image model returns generated binaries as Base64-encoded strings (`b64Json`). `ImageGenerationService` builds `GoogleGenAiImageOptions`, invokes `ImageModel`, extracts the MIME type from `GoogleGenAiImageGenerationMetadata`, and decodes the bytes:
+Google GenAI's image model returns generated binaries as Base64-encoded strings (`b64Json`). `ImageGenerationService` builds per-request `GoogleGenAiImageOptions`, invokes `ImageModel`, extracts the MIME type from `GoogleGenAiImageGenerationMetadata`, and decodes the payload into raw bytes:
 
 ```kotlin
 package io.github.cmsong111.image_generation.service
@@ -152,17 +156,25 @@ class ImageGenerationService(
 }
 ```
 
-Checking `response.metadata.get<String>("text")` is useful for debugging: when the model declines a prompt or returns text instead of an image, that field explains why no `b64Json` payload came back.
+Reading `response.metadata.get<String>("text")` pays off quickly during debugging. When Gemini refuses a prompt or responds with text instead of an image, that field captures the model's explanation so you can record a concrete failure reason on the job row instead of logging an empty null error. Keep heap sizing in mind as well: decoding a 2–4 MB image means holding both the Base64 string and the decoded `ByteArray` in memory simultaneously until `ImageStorage.store()` flushes it to disk or object storage, which is another reason to cap worker concurrency.
 
 ---
 
 ## Persistent storage and the `@Async` worker
 
-Keeping storage behind an `ImageStorage` interface lets you develop against the local filesystem and swap in an S3 implementation for production without touching the worker.
+Storing generated binaries directly in database BLOB columns bloats backups and holds DB connections open during large reads. Putting persistence behind an `ImageStorage` interface lets you develop against the local filesystem and swap in S3 or GCS in production without touching the worker.
+
+### Choosing a storage and delivery strategy
+
+| Storage & delivery pattern | Multi-pod sharing | App server bandwidth load | Best fit |
+| :--- | :--- | :--- | :--- |
+| Local filesystem + MVC streaming | No (single node only) | High (JVM proxies bytes) | Local dev, single-instance internal tools |
+| S3 / GCS + presigned URL | Yes | Low (client downloads directly) | Multi-pod production APIs |
+| S3 / GCS + CDN (CloudFront, etc.) | Yes | Minimal (edge cached) | Public thumbnails, repeat reads |
 
 ### Date-partitioned local storage
 
-Partitioning files under `YYYY-MM-DD/<uuid>.<ext>` prevents a single directory from accumulating millions of files and simplifies retention cleanup:
+Partitioning files under `YYYY-MM-DD/<uuid>.<ext>` stops a single directory from accumulating hundreds of thousands of files and makes scheduled retention cleanup as simple as deleting expired date directories:
 
 ```kotlin
 package io.github.cmsong111.image_generation.storage
@@ -199,7 +211,7 @@ class LocalFileSystemImageStorage(
 
 ### Background job worker (`@Async`)
 
-The worker runs on a dedicated `imageJobExecutor` thread pool so image generation never competes with Spring's default task executor:
+The worker runs on a dedicated `imageJobExecutor` thread pool so slow image generation calls never compete with Spring's default `applicationTaskExecutor`. Persisting explicit state transitions (`PENDING` → `PROCESSING` → `COMPLETED` or `FAILED`) keeps client status polling idempotent and makes stuck jobs easy to spot:
 
 ```kotlin
 @Component
@@ -286,18 +298,25 @@ _Figure 3. Generated 16:9 image served directly from local storage via the downl
 
 ## Production caveats and checklist
 
-Before deploying this pattern to production, harden four areas:
+Before deploying this pattern to production, harden four operational areas:
+
+> **Trigger `@Async` only after the transaction commits**: If `ImageJobService.submit()` saves the `PENDING` row inside `@Transactional` and immediately calls `worker.process(jobId)`, the background thread can query the database before the commit is visible, get `null`, and exit silently. Dispatch the worker from a `TransactionSynchronization.afterCommit` callback or `@TransactionalEventListener(phase = AFTER_COMMIT)`.
+{: .prompt-warning }
 
 - **Guard against path traversal in `load(storedPath)`**: Always resolve `storedPath` against `root`, normalize it, and verify `resolved.startsWith(root)` before reading bytes from disk.
-- **Trigger `@Async` after transaction commit**: If `ImageJobService.submit()` saves the `PENDING` row inside `@Transactional` and immediately calls `worker.process(jobId)`, the background thread may query the database before the commit is visible. Dispatch the worker from a `TransactionSynchronization.afterCommit` callback or `TransactionalEventListener(phase = AFTER_COMMIT)`.
-- **Bound the `imageJobExecutor` pool and queue**: Set explicit `corePoolSize`, `maxPoolSize`, and `queueCapacity` with a rejection policy (`AbortPolicy` returning `429 Too Many Requests`) so traffic spikes don't OOM the JVM with queued Base64 buffers.
-- **Swap local disk for object storage in multi-pod deployments**: Local files aren't shared across pods. Replace `LocalFileSystemImageStorage` with S3 or GCS and return short-lived presigned URLs instead of streaming binaries through Spring MVC.
+- **Bound the `imageJobExecutor` pool and queue**: An unbounded queue lets traffic spikes pile Base64 buffers onto the JVM heap until OOM. Set explicit `corePoolSize`, `maxPoolSize`, and `queueCapacity` with `AbortPolicy` mapped to `429 Too Many Requests`.
+- **Swap local disk for object storage in multi-pod deployments**: Local files aren't shared across pods. Replace `LocalFileSystemImageStorage` with S3 or GCS and return short-lived presigned URLs instead of streaming binaries through Spring MVC. If your service also needs the reverse flow—reading user-uploaded images and audio—see [parsing receipts and audio meetings with Spring AI and Gemini](/en/posts/spring-ai-gemini-multimodal-vision-audio/).
 
 ### Pre-deploy checklist
 
-- [ ] Use a dedicated, bounded `ThreadPoolTaskExecutor` for `imageJobExecutor`.
-- [ ] Dispatch async workers only after the `PENDING` job transaction commits.
-- [ ] Omit `person-generation` unless running on Vertex AI.
-- [ ] Validate resolved storage paths against the root directory (or move to S3/GCS with presigned URLs).
+- [ ] Configure a dedicated, bounded `ThreadPoolTaskExecutor` with a rejection policy for `imageJobExecutor`.
+- [ ] Dispatch async workers only after the `PENDING` job transaction commits (`AFTER_COMMIT`).
+- [ ] Omit `person-generation` unless authenticating against Google Cloud Vertex AI.
+- [ ] Validate resolved storage paths against `root` (or switch to S3/GCS with presigned URLs).
+
+### References
+
+{% linkpreview "https://docs.spring.io/spring-ai/reference/api/imageclient.html" %}
+{% linkpreview "https://ai.google.dev/gemini-api/docs/image-generation" %}
 
 > The complete source code for this walkthrough is in [cmsong111/spring-ai-examples/image-generation](https://github.com/cmsong111/spring-ai-examples/tree/master/image-generation).

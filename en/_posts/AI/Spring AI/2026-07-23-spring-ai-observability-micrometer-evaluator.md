@@ -31,15 +31,17 @@ flowchart TD
     Eval["EvaluationService (Relevancy / FactCheck)"] -.->|"Pass / Fail Counters"| Meter
 ```
 
-### Choosing an evaluation strategy and when not to use LLM-as-a-Judge
+### Micrometer metrics vs. distributed traces vs. evaluators
 
-| Evaluation method | Speed & cost | Best for | Main weakness |
-| :--- | :--- | :--- | :--- |
-| **Deterministic assertions** | Instant, free | JSON schema validity, tool arguments, regex/format checks | Cannot judge semantic grounding or paraphrased answers |
-| **LLM-as-a-Judge (`RelevancyEvaluator`)** | 1 extra LLM call per check | RAG grounding, hallucination regression in CI, sampled prod audits | Non-deterministic; judge model can share biases with generator |
-| **Human review** | Slow, expensive | High-stakes legal/medical sign-off and golden dataset creation | Doesn't scale to every pull request |
+Wiring every telemetry layer at once without clear boundaries makes it harder to know which signal answers which incident. Each layer covers a distinct question and carries a different runtime cost:
 
-**When not to run `RelevancyEvaluator`**: Never invoke an LLM evaluator synchronously on the hot path of every production user request. Doing so doubles both your latency and your token bill. Run deterministic checks inline, run LLM evaluators asynchronously on a 1–5% traffic sample, and gate prompt or model upgrades with them in CI.
+| Layer | What it captures | Execution & cost | Questions it answers | Main weakness |
+| :--- | :--- | :--- | :--- | :--- |
+| **Micrometer metrics** | Token counters, `p95`/`p99` latency histograms, eval pass/fail rates | Synchronous on every request (negligible overhead) | Token burn rate per minute, latency drift, runaway-spend alerts | Cannot inspect individual prompt context or pinpoint which step stalled |
+| **Distributed traces** | Spans for `ChatClient`, advisors, `VectorStore`, and model calls | Asynchronous export at a configured sampling rate (5–10% in prod) | Whether a slow turn came from vector search or Gemini inference | Unsampled requests are invisible; logging payloads risks PII leakage |
+| **Evaluators (`RelevancyEvaluator`)** | Grounding and fact-checking scores against reference documents | 1 extra LLM call per evaluated response | Whether a prompt or model upgrade increased hallucinations | Non-deterministic scoring; self-confirmation bias if generator equals judge |
+
+**When not to run `RelevancyEvaluator`**: Never invoke an LLM evaluator synchronously on the hot path of every production user request. Doing so doubles both your latency and your token bill. Run deterministic checks (JSON schema validation, required fields, tool argument bounds) inline, run LLM evaluators asynchronously on a 1–5% traffic sample, and gate prompt or model upgrades with them in CI.
 
 ---
 
@@ -76,6 +78,8 @@ dependencies {
 ```
 
 ### Exposing metrics and tracing in `application.yaml`
+
+Enable the Prometheus Actuator endpoint and Zipkin span exporter. Setting `probability: 1.0` captures every trace during local development and staging, while production clusters should drop this to `0.05`–`0.1` to keep trace storage predictable:
 
 ```yaml
 server:
@@ -121,6 +125,8 @@ _Figure 1. `/actuator/prometheus` output exposing auto-instrumented token counte
 
 ### Ready-to-use Grafana PromQL queries
 
+Import these two queries into a Grafana panel backed by Prometheus to track token burn rate and inference tail latency side by side. Splitting `gen_ai_client_token_usage_total` by `gen_ai_token_type` makes it obvious when prompt bloat—such as oversized RAG chunks or growing chat history—drives up input costs faster than output generation:
+
 - **Tokens consumed per minute by type**:
   ```promql
   sum by (gen_ai_token_type) (rate(gen_ai_client_token_usage_total[1m])) * 60
@@ -134,7 +140,7 @@ _Figure 1. `/actuator/prometheus` output exposing auto-instrumented token counte
 
 ## Automating quality checks with `RelevancyEvaluator`
 
-To catch [hallucinations and ungrounded answers](/en/posts/llm-hallucination-ground-truth-verification/) automatically, I wire Spring AI's `RelevancyEvaluator` (does the answer address the question using the retrieved context?) and `FactCheckingEvaluator` (is a specific claim supported by the reference documents?) into `EvaluationService`, and export custom Micrometer counters for pass/fail rates:
+To catch [hallucinations and ungrounded answers](/en/posts/llm-hallucination-ground-truth-verification/) automatically, I wire Spring AI's `RelevancyEvaluator` (does the answer address the question using the retrieved context?) and `FactCheckingEvaluator` (is a specific claim supported by the reference documents?) into `EvaluationService`, and export custom Micrometer counters for pass/fail rates. Exporting `ai.evaluation.result` alongside standard token metrics lets you graph grounding pass rates directly next to deployments and model version rollouts in Grafana, so quality regressions show up on the same dashboard as latency and cost:
 
 ```kotlin
 @Service
@@ -198,7 +204,7 @@ _Figure 2. Evaluator JSON responses marking a grounded answer as `pass: true (1.
 
 ## CI/CD quality regression workflow
 
-Running evaluation integration tests on pull requests that touch prompts, advisors, or model versions catches quality regressions before they merge. Here is a minimal GitHub Actions workflow scoped to the `observability-evaluation` module:
+Running evaluation integration tests on pull requests that touch prompts, advisors, or model versions catches quality regressions before they merge. Scoping the trigger with `paths` ensures you only spend live judge-model tokens when the relevant module actually changes, while `if: always()` on the artifact upload step preserves the JUnit HTML report even when a quality assertion fails:
 
 {% raw %}
 ```yaml
@@ -255,9 +261,14 @@ _Figure 3. Passing unit and integration tests for Micrometer token counters, `Re
 > **Watch out for prompt logging and PII in traces**: Spring AI's observation config lets you enable `spring.ai.chat.client.observations.log-prompt=true` and `log-completion=true` for debugging. Leave both **disabled** in production unless your tracing backend is scrubbed for PII—otherwise raw user prompts and internal handbook excerpts end up in Zipkin or Grafana Tempo in plaintext. Also avoid using the exact same lightweight model to both generate and judge complex answers; pairing a fast generator with a stronger judge model in CI reduces self-confirmation bias.
 {: .prompt-warning }
 
+In CI pipelines, keep two practical guardrails in mind for LLM-as-a-Judge tests. First, LLM judges are non-deterministic even at low temperature, so gating a pull request on a single binary pass/fail check causes flaky builds—track a pass-rate threshold across your golden dataset (for example, failing the build only if relevancy drops below your baseline across at least 20–50 cases) rather than letting one borderline phrasing block a release. Second, separate your evaluation API key and budget alert from production traffic so a high-frequency PR loop never exhausts the quota serving live users.
+
 Before rolling out observability and evaluation in production, verify these four items:
 
 - [ ] **Cost alerts configured**: Alert on sudden spikes in `rate(gen_ai_client_token_usage_total[5m])` per model so a buggy retry loop can't drain your API budget overnight.
 - [ ] **Sampling tuned**: Drop `management.tracing.sampling.probability` from `1.0` to `0.05`–`0.1` in production and keep prompt/completion logging off by default.
 - [ ] **Evaluators off the critical path**: Run `RelevancyEvaluator` asynchronously on sampled traffic or inside CI pull-request gates, never blocking user responses.
 - [ ] **Stable golden dataset**: Keep a small, version-controlled set of 20–50 representative Q&A pairs (including known unanswerable questions) so CI regression scores stay comparable across model upgrades.
+
+{% linkpreview "https://docs.spring.io/spring-ai/reference/observability/index.html" %}
+{% linkpreview "https://docs.spring.io/spring-ai/reference/api/testing.html" %}

@@ -17,7 +17,7 @@ image:
 
 ---
 
-## How Google Search Grounding works under the hood
+## How Google Search Grounding works and when to choose it
 
 When you attach the `GoogleSearch` tool to a Gemini request, the model decides on its own whether parametric memory is enough or whether it needs fresh web results:
 
@@ -45,16 +45,19 @@ Along with the generated text, Gemini populates three structured fields inside `
 - **Grounding Supports (`groundingSupports`)**: Sentence-level mappings linking each generated text `segment` to `groundingChunkIndices` and `confidenceScores`.
 - **Search Entry Point (`searchEntryPoint`)**: Pre-rendered HTML containing Google search suggestion chips required by Google's display policy.
 
-### Search Grounding vs. custom RAG (and when not to use it)
+### Choosing between Search Grounding, custom RAG, and static prompts
 
-| Aspect | Google Search Grounding | Custom RAG (Crawler + Vector DB) |
-| :--- | :--- | :--- |
-| **Data scope** | Public web indexed by Google | Private internal docs, DBs, intranets |
-| **Infrastructure cost** | Zero crawler/index maintenance | Crawler, embedding pipeline, vector store |
-| **Freshness** | Near real-time | Limited by your sync schedule |
-| **Citation granularity** | Sentence-level chunk indices & scores | Depends on your chunking implementation |
+Before wiring external search into every endpoint, weigh freshness against privacy, latency, and infrastructure cost:
 
-Don't use Google Search Grounding for private corporate knowledge bases, PII-sensitive queries (since search queries leave your VPC to Google Search), or deterministic offline workflows that can't tolerate variable web results and per-search grounding charges.
+| Decision factor | Google Search Grounding | Custom RAG (Crawler + Vector DB) | Static Prompt (No Retrieval) |
+| :--- | :--- | :--- | :--- |
+| **Data scope** | Public web indexed by Google | Private internal docs, DBs, intranets | Model parametric memory up to training cutoff |
+| **Infrastructure cost** | Zero crawler or index maintenance | Crawler, embedding pipeline, vector store | No retrieval infrastructure |
+| **Freshness** | Near real-time | Bounded by your sync schedule | Frozen at training cutoff |
+| **Citation granularity** | Sentence-level chunk indices & confidence scores | Depends on your chunking metadata | No verifiable source links |
+| **Best fit** | Live news, FX rates, public docs, regulatory updates | Internal wikis, customer history, private policies | Formatting, translation, fixed-rule classification |
+
+**When not to use Google Search Grounding**: Skip it for private corporate knowledge bases or any request that contains PII or confidential identifiers, because generated search queries leave your VPC for Google Search. It's also a poor fit for deterministic offline batch pipelines that can't tolerate shifting web results, or tight-SLA APIs that can't absorb multi-second search round-trips and per-request grounding charges.
 
 ---
 
@@ -139,9 +142,9 @@ _Figure 1. Enabling `googleSearchRetrieval` in `GoogleGenAiChatOptions` and veri
 
 ---
 
-## Extracting full citation metadata with the GenAI SDK
+## Extracting full citation metadata and enforcing strict grounding
 
-If your UI needs clickable source links—which is also required to comply with Google's grounding guidelines—inject the `com.google.genai.Client` bean that `spring-ai-starter-model-google-genai` already auto-configures in the Spring context. (I compare this hybrid pattern in more detail in [Spring AI vs. Google GenAI SDK for grounding](/en/posts/spring-ai-vs-google-genai-sdk-grounding/).)
+If your UI needs clickable source links—which is also required to comply with Google's grounding guidelines—inject the `com.google.genai.Client` bean that `spring-ai-starter-model-google-genai` already auto-configures in the Spring context. Because you reuse the starter's managed client bean, you don't have to duplicate API keys, HTTP client pools, or timeout configuration across two separate SDK setups. (I compare this hybrid pattern in more detail in [Spring AI vs. Google GenAI SDK for grounding](/en/posts/spring-ai-vs-google-genai-sdk-grounding/).)
 
 ### `dto/GroundedAnswer.kt`
 
@@ -173,7 +176,7 @@ data class Citation(
 
 ### `service/GroundingMetadataMapper.kt`
 
-This mapper converts the raw `GenerateContentResponse` into our API DTO, handling missing `Optional` fields safely:
+This mapper converts the raw `GenerateContentResponse` into our API DTO, handling missing `Optional` fields safely. Because the Google GenAI Java SDK wraps nearly every nested metadata field (`candidates`, `groundingMetadata`, `groundingChunks`, `web`, `segment`) in Java `Optional`, chaining `.orElse(emptyList())` and `.flatMap(...)` prevents `NullPointerException` when Gemini answers without triggering search or returns partial chunk metadata. Notice that `grounded` is derived strictly from `sources.isNotEmpty()` rather than trusting a boolean flag from the model, and each `Citation` keeps `sourceIndices` aligned with `GroundingSource.index` so a frontend can render inline footnote badges directly against the answer text:
 
 ```kotlin
 package io.github.cmsong111.search_grounding.service
@@ -228,7 +231,7 @@ object GroundingMetadataMapper {
 
 ### Enforcing a strict anti-hallucination policy
 
-Even with the `GoogleSearch` tool attached, Gemini can skip web search and answer from stale training data if it thinks it already knows the answer. For freshness-critical endpoints, I added a `strict` flag in `SearchGroundingService`: when `strict` is enabled and `sources` is empty, the service suppresses the ungrounded response and returns a clear fallback message instead.
+Even with the `GoogleSearch` tool attached, Gemini can skip web search and answer from stale training data if it thinks it already knows the answer. For freshness-critical endpoints, I added a `strict` flag in `SearchGroundingService`: when `strict` is enabled and `sources` is empty, the service suppresses the ungrounded response and returns a clear fallback message instead. If your domain also requires verifying extracted identifiers against an authoritative database, pair this layer with deterministic server rules and API cross-checks (see [verifying LLM search outputs against public API ground truth](/en/posts/llm-hallucination-ground-truth-verification/)).
 
 ```kotlin
 package io.github.cmsong111.search_grounding.service
@@ -296,22 +299,25 @@ curl -s -G "http://localhost:8089/api/search/grounded" \
 ![JSON response with Google Search grounding sources and citation confidence scores](/assets/images/2026-05-21/search-grounding-curl-citations.png)
 _Figure 3. Grounded JSON response including source URLs, search queries, and per-sentence citation confidence scores._
 
-Each `sources[i].uri` is a Google redirect URL (`https://vertexaisearch.cloud.google.com/grounding-api-redirect/...`) that forwards users to the original article or documentation page.
+Each `sources[i].uri` is a Google redirect URL (`https://vertexaisearch.cloud.google.com/grounding-api-redirect/...`) that forwards users to the original article or documentation page. Don't try to pre-resolve or strip these redirect URLs in your backend—Google's grounding terms require preserving them intact, and scraping them server-side adds unnecessary latency and brittle failure modes.
 
 ---
 
-## Google branding requirements and production checklist
+## Google branding requirements, production caveats, and checklist
 
-> Google AI Studio's grounding terms require you to preserve the returned source links without rewriting or stripping them, and to render the `searchEntryPointHtml` search suggestion chips alongside grounded results in user-facing UIs.
+> **Operational pitfalls: Branding compliance, latency spikes, and billing**:
+> Google AI Studio's grounding terms require you to preserve the returned source links without rewriting or stripping them, and to render the `searchEntryPointHtml` search suggestion chips alongside grounded results in user-facing UIs. On the backend, grounded calls add an external web-search round-trip and separate per-request grounding charges—leaving grounding enabled on high-traffic endpoints without explicit HTTP timeouts and budget alerts can quietly inflate both p99 latency and monthly spend.
 {: .prompt-warning }
 
 Keep these operational checks in mind before rolling Search Grounding out to production:
 
 - [ ] Use the auto-configured `com.google.genai.Client` bean whenever your UI needs clickable citations or `searchEntryPointHtml`, since Spring AI 2.0.1 `ChatResponse` omits `groundingMetadata`.
 - [ ] Enable a `strict` fallback check (`sources.isEmpty()`) on time-sensitive endpoints so ungrounded parametric guesses never slip through.
-- [ ] Sanitize or isolate `searchEntryPointHtml` carefully in your frontend container without altering Google's required styling or links.
+- [ ] Isolate `searchEntryPointHtml` inside your frontend container so it complies with your CSP and XSS policies without altering Google's required styling or links.
 - [ ] Set an explicit HTTP timeout and budget alert—grounded calls add external search latency and separate grounding billing per request.
 
 ### References
-- {% linkpreview "https://ai.google.dev/gemini-api/docs/google-search" %}
-- {% linkpreview "https://docs.spring.io/spring-ai/reference/api/chat/google-genai-chat.html" %}
+
+{% linkpreview "https://ai.google.dev/gemini-api/docs/google-search" %}
+
+{% linkpreview "https://docs.spring.io/spring-ai/reference/api/chat/google-genai-chat.html" %}

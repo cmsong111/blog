@@ -7,13 +7,13 @@ alt_url: /posts/human-in-the-loop-hitl-and-agent-safety/
 mermaid: true
 ---
 
-> Autonomous agents can edit code, run shell commands, and call external APIs, which also means a single bad tool call can drop a database or leak credentials. This post lays out a three-tier tool permission model, a Kotlin human-in-the-loop (HITL) approval gate, sandbox boundaries, and log-masking guardrails.
+> Autonomous agents can edit code, run shell commands, and call external APIs, which also means a single bad tool call can drop a database or leak credentials. This post lays out a three-tier tool permission model, a Kotlin human-in-the-loop (HITL) approval gate, sandbox boundaries, and log-masking guardrails, along with the trade-offs around approval fatigue.
 
 ---
 
 ## The agent security threat model
 
-The moment an LLM can invoke tools against real infrastructure, it introduces failure modes that standard web security controls don't catch.
+The moment an LLM can invoke tools against real infrastructure, it introduces failure modes that standard web security controls—like perimeter firewalls or role-based HTTP auth—don't catch.
 
 ```text
 [Indirect Prompt Injection Flow]
@@ -28,17 +28,17 @@ Without an approval gate or sandbox, files are wiped or secrets exfiltrated
 
 Three risks matter most in practice:
 
-1. **Indirect prompt injection**: Untrusted content inside a web page, README, or Slack thread can hijack the model's next tool call even when the user's original prompt was completely benign.
-2. **Irreversible side effects**: A failed search costs nothing. Deleting files, running `DROP TABLE`, triggering a payment API, or pushing to a remote repository can't be undone cleanly.
-3. **Secret exfiltration**: An agent with shell or file-read access can accidentally—or through injection—read `.env`, `~/.ssh/id_rsa`, or cloud tokens and echo them into tool logs or outbound HTTP requests.
+1. **Indirect prompt injection**: Untrusted content inside a web page, README, or Slack thread can hijack the model's next tool call even when the user's original prompt was completely benign. Because the model processes instructions and external data in the same token stream, you can't rely on prompt wording alone to enforce security boundaries.
+2. **Irreversible side effects**: A failed search costs nothing beyond a few tokens. Deleting files, running `DROP TABLE`, triggering a payment API, sending customer emails, or pushing to a remote repository leaves permanent state changes that automated retries can't undo.
+3. **Secret exfiltration**: An agent with shell or file-read access can accidentally—or through injection—read `.env`, `~/.ssh/id_rsa`, or cloud access tokens and echo them into tool logs or outbound HTTP requests.
 
-Defending against these risks starts with **least privilege**: never give every tool the same execution policy.
+Defending against these risks starts with **least privilege**: never give every tool the same execution policy, and never assume the model will police itself.
 
 ---
 
-## Splitting tools by risk tier
+## Splitting tools by risk tier—and avoiding approval fatigue
 
-Classify every tool in your runtime into three tiers based on side effects and blast radius.
+Classify every tool in your runtime into three tiers based on reversibility and blast radius.
 
 | Tier | Category | Example tools | Approval policy |
 | :--- | :--- | :--- | :--- |
@@ -46,9 +46,17 @@ Classify every tool in your runtime into three tiers based on side effects and b
 | **Level 2** | **Isolated mutable** | `write_to_file`, `replace_file_content`, `create_dir` | **Conditional auto-approve**<br/>Allowed in an isolated workspace; prompts if touching the main tree |
 | **Level 3** | **Destructive / high-risk** | `run_command(bypassSandbox: true)`, `drop_table`, `send_email`, `git push` | **HITL required**<br/>Suspends execution until a human explicitly approves |
 
-### When not to add HITL gates
+### When to enforce HITL—and when to auto-approve
 
-Don't put a human approval prompt in front of Level 1 read-only calls or safe edits inside an isolated branch workspace. If a developer has to click "Approve" 40 times during a single refactor, approval fatigue sets in and they'll start blindly clicking yes—which defeats the entire gate. Reserve HITL interrupts strictly for irreversible, external, or sandbox-escaping actions.
+Putting a human approval prompt in front of every tool call feels safe on paper, yet it breaks down quickly in real engineering workflows. If a developer has to click "Approve" forty times during a single refactor for Level 1 reads or routine file edits inside an isolated branch workspace, **approval fatigue** sets in. People stop reading the arguments and start clicking yes by reflex—which turns the approval gate into security theater.
+
+Reserve HITL interrupts strictly for three categories:
+
+- **Irreversible mutations**: File deletion, schema drops, production deploys, and financial transactions.
+- **External side effects**: Outbound emails, webhook writes, third-party ticket updates, and `git push` to shared remotes.
+- **Sandbox escapes**: Any command that asks to touch host networks, credentials, or directories outside the active workspace.
+
+For reversible work like editing code or running local tests, rely on workspace isolation (such as Git worktrees) and automated verification instead of interrupting the operator.
 
 ---
 
@@ -58,37 +66,22 @@ An approval gate works as a **suspend-and-resume state machine**: it intercepts 
 
 ```mermaid
 flowchart TD
-    A["LLM emits Tool Call"] --> B["ToolExecutionInterceptor"]
-
-    B --> C{"Evaluate tool risk"}
-    C -->|"Level 1: Safe read-only"| D["Run immediately in sandbox"]
-    C -->|"Level 2: Isolated workspace write"| D
-    C -->|"Level 3: Destructive / external"| E["ApprovalGate (HITL)"]
-
-    subgraph HITL["Human-in-the-Loop Interrupt"]
-        E --> F["Suspend state machine"]
-        F --> G["Render Approval Request in UI"]
-        G --> H{"User decision"}
-        H -->|"Approve"| I["Emit approval signal"]
-        H -->|"Reject"| J["Cancel with rejection reason"]
-        H -->|"Timeout"| J
-    end
-
-    I --> K["Run with elevated permission"]
-    J --> L["Return error to agent loop (re-plan)"]
-    D --> M["Return masked output and continue"]
-    K --> M
+    Call["LLM emits Tool Call"] --> Gate["ToolExecutionInterceptor (Risk Check)"]
+    Gate -->|"Level 1–2 (Read / Isolated Write)"| Sand["Run in Standard Sandbox"]
+    Gate -->|"Level 3 (Destructive / External)"| Hitl["HITL Approval Gate (Suspended)"]
+    Hitl -->|"Approve"| Elev["Single-Call Elevated Execution"]
+    Hitl -->|"Reject / Timeout"| Replan["Return Error to Agent (Re-plan)"]
 ```
 
-Here's how the lifecycle behaves step by step:
+Here is how the lifecycle behaves step by step:
 
 1. **Interrupt**: When a Level 3 tool is requested, the interceptor blocks execution, issues a unique `approvalId`, and pauses the loop in a `WAITING_FOR_INPUT` state.
-2. **Structured review**: The UI displays the exact tool name, target files, and masked arguments so the human can verify what will actually run.
-3. **Rejection and timeout handling**: If the user clicks Reject—or doesn't respond within the timeout window—the interceptor returns a clear rejection error to the agent so it can pick a safer alternative instead of hanging indefinitely.
+2. **Structured review**: The UI displays the exact tool name, target files, and masked arguments so the human can verify what will actually run before approving.
+3. **Fail-closed rejection and timeout**: If the user clicks Reject—or doesn't respond within the timeout window—the interceptor cancels the call and returns a clear rejection error to the agent so it can pick a safer alternative instead of hanging indefinitely. Never default a timed-out request to auto-approve, even in staging or CI environments where nobody is watching the modal.
 
 ---
 
-## Sandbox boundaries
+## Sandbox boundaries and secret masking guardrails
 
 Approval gates protect high-risk actions, while the sandbox contains everything else by default:
 
@@ -99,17 +92,15 @@ Approval gates protect high-risk actions, while the sandbox contains everything 
 - Host environment secrets (AWS_SECRET_ACCESS_KEY, tokens) stripped from child processes
 ```
 
-Only when a user explicitly approves an elevated request should the runtime flip `bypassSandbox = true` for that single call—never for the rest of the session. Persisting an elevated flag across subsequent turns turns one approved `curl` or `git push` into an open backdoor for every tool call that follows.
+Only when a user explicitly approves an elevated request should the runtime flip `bypassSandbox = true` for that **single call**—never for the rest of the session. Persisting an elevated flag across subsequent turns turns one approved `curl` or `git push` into an open backdoor for every tool call that follows.
 
 In practice, I also bind each sandboxed process to a short execution timeout and a memory ceiling. Even a read-only command can starve the host if an agent accidentally runs an unbounded recursive search across `node_modules` or a multi-gigabyte log archive.
 
----
+### Deterministic secret masking (`SecretMasker`)
 
-## Guardrails for secret masking
+Even inside a sandbox, build logs, test fixtures, or `.env` files inside the repository can contain credentials. Place a deterministic masking filter on three boundaries—tool stdout/stderr, approval card summaries, and persistent audit logs—so secrets never enter the LLM context or telemetry store in plaintext.
 
-Even inside a sandbox, build logs, test fixtures, or `.env` files can contain credentials. Place a deterministic masking filter on three boundaries—tool stdout/stderr, approval card summaries, and persistent audit logs—so secrets never enter the LLM context or telemetry store in plaintext.
-
-Pattern-based masking isn't a replacement for stripping host environment variables, though. Think of it as defense in depth: the sandbox keeps secrets out of the process environment, and `SecretMasker` catches whatever still exists on disk inside the repository.
+Pattern-based masking isn't a replacement for stripping host environment variables, though. Think of it as defense in depth: the sandbox keeps host secrets out of the process environment, and `SecretMasker` catches whatever still exists on disk inside the repository.
 
 ```kotlin
 // src/main/kotlin/com/example/agent/security/guardrail/SecretMasker.kt
@@ -243,9 +234,9 @@ class ApprovalGateInterceptor(
 }
 ```
 
-### Externalizing security rules in YAML
+### Externalizing security rules and operational pitfalls
 
-Keep risk classification rules in a separate policy file so security teams can tighten command patterns without recompiling the runtime:
+Keep risk classification rules in a separate YAML policy file so security teams can tighten command patterns without recompiling the runtime:
 
 ```yaml
 # config/agent-security-policy.yml
@@ -280,6 +271,12 @@ guardrails:
   strict_sandbox_default: true
 ```
 
+Before deploying this interceptor into a shared backend, watch out for three production pitfalls:
+
+- **In-memory pending approvals vanish on restart**: Keeping `pendingRequests` in a local `ConcurrentHashMap` works on a single local process, yet any pod restart or multi-instance load balancer will drop or misroute the approval callback. In multi-node deployments, persist pending approval records in a database or Redis and deliver the decision through a message broker or pub/sub channel.
+- **Incomplete audit trails**: Log every intercepted call with `approvalId`, `riskLevel`, masked arguments, `ApprovalDecision`, the approving actor's identity, and wait duration. When an incident review happens later, you need a clean way to separate auto-approved reads, human-approved escalations, and timed-out requests.
+- **Regex filters are easy to bypass**: Pattern matching on command strings catches obvious accidents, not determined prompt injections.
+
 > Never rely on regex matching alone to block destructive shell commands—attackers can bypass string patterns with variable expansion, subshells, or encoded payloads. Treat regex rules as an extra tripwire on top of OS-level sandboxing and least-privilege credentials.
 {: .prompt-warning }
 
@@ -287,10 +284,14 @@ guardrails:
 
 ## Production safety checklist
 
-Shipping an autonomous agent safely comes down to three operational habits:
+Making an agent more capable is only half the job—building guardrails you can actually trust under failure is what makes it usable in production. Before shipping an autonomous agent workflow, check these five items:
 
-- **Default deny and least privilege**: Allow read-only inspection by default, confine writes to isolated workspaces, and strip host secrets from sandboxed child processes.
-- **Gate every irreversible action**: Put a suspend-and-resume HITL approval gate in front of deletes, deployments, payments, and outbound network mutations, with an automatic fail-closed timeout.
-- **Mask secrets on every boundary**: Run secret masking across tool outputs, approval cards, and audit logs so credentials never leak into model context.
+- [ ] Classify every tool into `Safe Read-Only`, `Isolated Mutable`, or `Destructive`, and auto-approve reversible work inside isolated workspaces to avoid approval fatigue.
+- [ ] Place a suspend-and-resume HITL gate with a fail-closed timeout in front of deletes, deploys, payments, and outbound network writes.
+- [ ] Scope any approved `bypassSandbox` flag strictly to that single tool call rather than persisting elevated privileges for the whole session.
+- [ ] Strip host environment secrets from sandboxed child processes and mask tool outputs, approval cards, and audit logs.
+- [ ] Back regex command rules with OS-level sandboxing, process timeouts, memory caps, and least-privilege service credentials.
 
-Making an agent more capable is only half the job—building guardrails you can actually trust under failure is what makes it usable in production.
+{% linkpreview "https://owasp.org/www-project-top-10-for-large-language-model-applications/" %}
+
+{% linkpreview "https://kotlinlang.org/api/kotlinx.coroutines/kotlinx-coroutines-core/kotlinx.coroutines/-completable-deferred/" %}

@@ -6,17 +6,33 @@ tags: [ai, storage, sse, concurrency]
 alt_url: /posts/vercel-ai-sdk-chat-history-persistence/
 ---
 
-> Reopening a chat should restore the last completed exchange. This AI SDK 7 example sends only the new user message and rebuilds the context from server history. An abort or error leaves the previous completed exchange in the store.
+> Reopening a chat should restore the last completed exchange. This AI SDK 7 example sends only the new user message and rebuilds the context from server history. An abort, stream error, or stale concurrent write leaves the previous completed exchange intact in the store.
 
-## Restore the chat from server history
+## Restore the chat from server history—and pick a storage model
 
-Store an array of `UIMessage` objects under each chat ID. Keep the message IDs and parts so a new chat instance can show the same conversation. When the user asks a follow-up, use `convertToModelMessages` to derive the model input from the stored UI messages and the new user message.
+Store an array of `UIMessage` objects under each chat ID. Keeping the message IDs and `parts` intact lets a new chat instance render the exact same conversation after a reload or on another device. Store the UI format as your source of truth, and call `convertToModelMessages` right before model invocation to build the LLM input.
 
-In the reproduction, the first user asks for a shipping date. The server saves the question and answer. When the user asks “Which day again?”, the client sends only that follow-up. The server puts the saved question and answer before it. A new `Chat` instance loaded with the same chat ID gets all four completed messages with their stored IDs.
+In the reproduction, the first user asks for a shipping date and the server saves the question and answer. When the user asks “Which day again?”, the client sends only that follow-up. The server prepends the saved question and answer before calling the model, so a new `Chat` instance loaded with the same chat ID gets all four completed messages with their original IDs.
+
+Before building a persistence layer, compare client-only storage, server-side database persistence, and a hybrid approach against your actual requirements:
+
+| Criterion | Client `localStorage` | Server DB persistence (source of truth) | Hybrid (client cache + server DB) |
+| :--- | :--- | :--- | :--- |
+| **Cross-device sync** | None (browser-scoped) | Full (restored by account/chat ID) | Full (instant cached paint, then server sync) |
+| **Tamper resistance** | Low (client can edit prior turns) | **High** (server rebuilds model context) | High (writes and model calls use server state) |
+| **POST payload size** | Full history sent every turn | Single new user message | Single new user message |
+| **Multi-tab concurrency** | Easy to overwrite silently | Supports revision CAS and turn leases | Needs revision CAS + cross-tab reload |
+| **Best fit** | Anonymous scratchpads, quick demos | Authenticated SaaS, audited workflows | Apps needing instant cold paint and offline drafts |
+
+### When not to build server-side history persistence
+
+If you're shipping an anonymous demo or a disposable helper where losing history on tab close is acceptable, adding a database table, ownership checks, and optimistic locking is unnecessary overhead. Client memory or `localStorage` is simpler and cheaper. Move history to the server once you need cross-device continuity, protection against client-tampered history, usage auditing, or safe multi-tab writes.
+
+---
 
 ## Make the next POST carry one user message
 
-The transport function below lives in `history.mjs`. `prepareSendMessagesRequest` customizes the POST body. The example appends text turns in order. To initialize a new chat instance, pass the messages loaded from the server as its starting state.
+The transport function below lives in `history.mjs`. `prepareSendMessagesRequest` trims the POST body down to the chat ID and the latest user message. This example appends text turns in order, and a new `Chat` instance starts from the `UIMessage[]` loaded from the server.
 
 ```javascript
 import {
@@ -40,13 +56,15 @@ export function historyTransport(fetch) {
 }
 ```
 
-On the server, Zod checks the request keys, the `user` role, and the single text part. Extra client history or an `assistant` role returns HTTP 400. A message ID the server has already stored returns HTTP 409. The test changes the earlier question in client memory before submitting the follow-up. The model still receives the original question because the server loads its own record.
+On the server, Zod (`z.strictObject`) validates the exact request keys (`id`, `message`), the `user` role, and the single text part. Extra client history or an `assistant` role returns HTTP 400, and a message ID the server has already stored returns HTTP 409. Even when the test mutates the earlier question in client memory before submitting the follow-up, the model still receives the original question because the server builds context from its own snapshot.
 
-This reduces the browser request body. The model still receives the previous conversation. If you need to limit its context, choose which messages to send in a separate step. [The official last-message example](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-message-persistence#sending-only-the-last-message)
+Keep one cost boundary in mind: sending only the last message shrinks the browser-to-server HTTP payload, not the prompt sent to the LLM. As a thread grows, the server still passes the entire stored history unless you add a separate sliding window, token-budget truncation, or summary compaction step before `convertToModelMessages`. Keep the full immutable transcript in your database for UI scrollback and trim only the slice bound for the model. When trimming, drop complete user-assistant turn pairs—and keep any tool-call and tool-result pairs together—so the trimmed slice remains a valid message sequence for the provider. [The official last-message example](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-message-persistence#sending-only-the-last-message)
 
-## Save a turn after a successful completion
+---
 
-Append this block to the transport setup to complete `history.mjs`. The route first validates the request and loads a history snapshot. `originalMessages` holds the stored `UIMessage[]` plus the new user message. The model request and the UI stream both use that sequence.
+## Save a turn only after a clean completion
+
+Append this block to the transport setup to complete `history.mjs`. The route validates the request, loads a history snapshot, and appends the new user message to build `originalMessages` for both the model call and the UI stream.
 
 ```javascript
 const submitSchema = z.strictObject({
@@ -117,13 +135,21 @@ export async function historyResponse({ request, store, model, onOutcome }) {
 }
 ```
 
-The save policy requires an error-free stream, a `completed` outcome, and the `stop` finish reason. A reply that reaches its generation limit can also report `completed` with `length`. The local test leaves that turn out of saved history. Another test sends a synthetic error chunk followed by a normal stop. The callback reports both `completed` and `stop`, so the flag recorded in the Core `onError` callback prevents that write. The [UI stream can carry an error after it begins](/en/posts/vercel-ai-sdk-openrouter-streaming/), even though its HTTP response started successfully.
+The save gate inside `onEnd` requires three conditions at once:
 
-The final store check compares the revision read at the beginning of the request with the current revision. It saves only if the two match. In the test, two streams start from the same revision and are read in sequence. The first saved response advances the revision. The store skips the second response because its revision is stale. That decision happens after the stream starts. The app needs a way to tell the user about the conflict if they can send turns from multiple tabs.
+1. No stream error occurred (`!streamErrored`)
+2. The stream completed cleanly (`outcome.status === 'completed'`)
+3. The model finished naturally (`finishReason === 'stop'`)
+
+A reply that hits its token ceiling can still report `completed` with `finishReason: 'length'`, so the policy skips saving that truncated turn. Another test injects a synthetic error chunk followed by a normal `stop`; the callback still reports `completed` and `stop`, so the `streamErrored` flag recorded in Core's `onError` callback blocks the write. Because a [UI stream can carry an error after it begins](/en/posts/vercel-ai-sdk-openrouter-streaming/) even after HTTP 200 headers are flushed, tracking both Core errors and final finish reasons is essential.
+
+`saveIfCurrent` adds optimistic concurrency control by comparing the revision read at request start against the store's current revision. When two streams start from the same revision and finish sequentially, the first advances the revision and commits, while the second sees a stale revision and skips overwriting it.
+
+---
 
 ## Verify which turn stays saved
 
-In a new directory, use Node.js 22 and save the implementation above as `history.mjs`. This test saves a normal turn and then sends a mock error followed by `stop`. A new `Chat` should still have the first question and answer. Save it as `history.test.mjs`.
+In a new directory with Node.js 22, save the implementation above as `history.mjs`. The test below (`history.test.mjs`) commits one valid turn and then streams a mock error followed by `stop`, confirming that a fresh `Chat` still restores only the first question and answer.
 
 ```javascript
 import assert from 'node:assert/strict'
@@ -189,7 +215,7 @@ npm install --save-exact ai@7.0.187 @ai-sdk/react@4.0.192 zod@4.6.7
 node --test history.test.mjs
 ```
 
-The full local experiment on December 3, 2026 produced the results below. Each case feeds fixed events to the SDK.
+The full local experiment on December 3, 2026 exercised eight cases using fixed stream events:
 
 ```text
 POST keys=id,message · model roles=user,assistant,user · restored messages=4
@@ -202,12 +228,25 @@ status=completed · finish=length · saved=false · restored messages=2
 same starting revision · saved=true,false · restored first result
 ```
 
-The abort test receives `Checking` before aborting the request signal. The error cases also emit that partial text. In each case the store still contains the original question and answer. Under this policy, the unfinished turn's question is also skipped. If users need to try it again, decide how to restore the draft or give them a retry action.
+In each failure test, the first completed exchange is already saved before the failing turn begins. Whether the client aborts after receiving `Checking` or the model emits an error or hits `length`, the store keeps the original two messages. Because this policy also drops the unfinished turn's user prompt from persisted history, restore the draft in the input box or offer an explicit retry action so users don't lose what they typed. When retrying, generate a fresh client message ID or reuse the same ID intentionally so your HTTP 409 duplicate-ID guard behaves predictably.
 
-## Choose how far restoration should go
+---
 
-- Scope history reads and writes to the authenticated owner. Apply the same ownership rule when loading a chat and accepting a message.
-- Use durable storage for history across restarts. Compare the revision and write the next turn in one operation. Decide how to communicate a stale turn and reload the newer record.
-- To reconnect to an active generation after a browser reload, add storage for the active stream and a reconnection route. The local test covers opening a new chat instance with completed history. [Resuming streams](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-resume-streams)
+## Production pitfalls and persistence checklist
+
+Moving from an in-memory `Map` to a shared production database introduces two operational edge cases you should handle up front.
+
+> Because `saveIfCurrent` checks the revision inside `onEnd`, two browser tabs submitting from the same revision will both invoke the model and consume tokens before the slower write is silently skipped. You cannot retroactively turn an already-open HTTP 200 stream into an HTTP 409 response—so if you need strict single-flight turns, acquire a per-chat active-turn lease before calling `streamText`, or surface a conflict notice and reload the newer revision once the stream closes.
+{: .prompt-warning }
+
+Before shipping server-side chat persistence, verify these five items:
+
+- [ ] Enforce the same authenticated ownership check on both history reads (`GET`) and message submissions (`POST`) so callers can never read or append to another user's `chatId`.
+- [ ] Replace the in-memory `Map` with durable storage that checks the revision and writes the next turn atomically (for example, `UPDATE ... WHERE id = ? AND revision = ?`).
+- [ ] Handle multi-tab revision conflicts explicitly by notifying the stale tab and reloading the latest server transcript instead of letting unsaved replies look committed.
+- [ ] Keep the full `UIMessage[]` transcript in storage for UI history while trimming or summarizing older turns against a token budget before calling `convertToModelMessages`.
+- [ ] If users must reconnect to an in-flight reply after a page reload, add active-stream storage and a dedicated [stream resumption route](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-resume-streams) alongside completed-turn persistence.
 
 {% linkpreview "https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-message-persistence" %}
+
+{% linkpreview "https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-resume-streams" %}

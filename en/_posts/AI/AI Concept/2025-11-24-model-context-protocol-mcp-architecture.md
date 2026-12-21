@@ -7,76 +7,53 @@ alt_url: /posts/model-context-protocol-mcp-architecture/
 mermaid: true
 ---
 
-> Connecting AI apps to external tools used to mean writing custom adapters for every client and data source—an $N \times M$ maintenance trap. Model Context Protocol (MCP) standardizes that boundary the same way LSP did for editors. This post covers MCP's Host-Client-Server architecture, `stdio` vs. SSE transports, and the JSON-RPC 2.0 initialization handshake.
+> Connecting AI apps to external tools used to mean writing custom adapters for every client and data source—an N × M maintenance trap. Model Context Protocol (MCP) standardizes that boundary the same way LSP did for editors. This post covers MCP's Host-Client-Server architecture, `stdio` vs. SSE transports, the JSON-RPC 2.0 initialization handshake, and when MCP is worth the extra layer.
 
-> **Specification version note (`2024-11-05` Legacy baseline)**: This post covers the original MCP `2024-11-05` specification (HTTP+SSE and the stateful `initialize` handshake). For the current stateless **`2026-07-28` Modern MCP** redesign that removes `initialize` and `Mcp-Session-Id`, see [Modern Stateless MCP 2026-07-28 architecture and spec evolution](/en/posts/mcp-2026-07-28-stateless-modern-architecture/).
+> **Specification version note (`2024-11-05` Legacy baseline)**: This post covers the original MCP `2024-11-05` specification (HTTP+SSE and the stateful `initialize` handshake). For the current stateless **`2026-07-28` Modern MCP** redesign that removes `initialize` and `Mcp-Session-Id`, see [Modern Stateless MCP 2026-07-28 architecture and spec evolution](/en/posts/mcp-2026-07-28-stateless-modern-architecture/), and for mandatory production compliance items, see the [MCP 2026-07-28 mandatory specification checklist](/en/posts/mcp-spec-mandatory-requirements-checklist/).
 {: .prompt-info }
 
 ---
 
-## Moving from N×M custom adapters to an N+M standard
+## 1. Moving from N×M custom adapters to an N+M standard
 
-When I built early LLM integrations, every provider (OpenAI, Anthropic, Google) and every host app expected its own tool wiring. That worked fine for a single chatbot, but it fell apart as soon as teams tried to share tools across environments:
+When I built early LLM integrations, every model provider (OpenAI, Anthropic, Google) and every host application expected its own tool wiring. That worked fine for a single chatbot, but it fell apart as soon as teams tried to share tools across environments:
 
-1. **Zero tool reuse**: A PostgreSQL lookup tool written for Claude Desktop couldn't run inside Cursor, VS Code, or a Spring Boot backend agent without rewriting the adapter layer.
-2. **Duplicated auth and security boundaries**: Credentials, token refresh, and authorization checks for $M$ external systems ended up copied across $N$ separate AI clients.
-3. **$N \times M$ integration overhead**: Supporting $N$ clients against $M$ data sources required maintaining $N \times M$ bespoke connectors.
+1. **Zero tool reuse**: A PostgreSQL lookup tool written for Claude Desktop couldn't run inside Cursor, VS Code, or a Spring Boot backend agent without rewriting the adapter layer each time.
+2. **Duplicated auth and security boundaries**: Credentials, token refresh, and authorization checks for M external systems ended up copied across N separate AI clients.
+3. **N × M integration overhead**: Supporting N clients against M data sources required maintaining N × M bespoke connectors.
+
+```text
+[Before MCP: N x M custom adapters]
+Claude Desktop / Cursor IDE / Spring AI App  <-- bespoke wiring per pair -->  PostgreSQL / GitHub / Slack
+
+[With MCP: N + M standard protocol]
+Any MCP Host  <-- single JSON-RPC protocol -->  Domain MCP Servers
+```
 
 ```mermaid
 flowchart TD
-    subgraph Legacy ["Before MCP: N x M Custom Adapters"]
-        C1["Claude Desktop"] --> T1["PostgreSQL Adapter"]
-        C1 --> T2["GitHub Adapter"]
-        C2["Cursor IDE"] --> T1
-        C2 --> T2
-        C3["Spring AI App"] --> T1
-        C3 --> T2
-    end
-
-    subgraph Standard ["With MCP: N + M Standard Protocol"]
-        MC1["Claude Desktop"] --> MCP["MCP Protocol Bus"]
-        MC2["Cursor IDE"] --> MCP
-        MC3["Spring AI App"] --> MCP
-        MCP --> MS1["MCP Server (PostgreSQL)"]
-        MCP --> MS2["MCP Server (GitHub)"]
-    end
+    C1["Claude Desktop"] --> BUS["MCP Standard Protocol"]
+    C2["Cursor IDE"] --> BUS
+    C3["Spring AI App"] --> BUS
+    BUS --> S1["MCP Server (PostgreSQL)"]
+    BUS --> S2["MCP Server (GitHub)"]
 ```
 
-Open-sourced by Anthropic in November 2024, **Model Context Protocol (MCP)** borrows the Language Server Protocol (LSP) playbook. Just as LSP decoupled IDEs from language analyzers, MCP isolates AI hosts from context providers behind a single JSON-RPC protocol, reducing integration complexity from $N \times M$ to **$N + M$**.
+Open-sourced by Anthropic in November 2024, **Model Context Protocol (MCP)** borrows the Language Server Protocol (LSP) playbook. Just as LSP decoupled IDEs from language analyzers, MCP isolates AI hosts from context providers behind one JSON-RPC protocol, reducing integration complexity from N × M to **N + M**.
 
 ---
 
-## Host, Client, and Server responsibilities
+## 2. Host, Client, and Server responsibilities
 
 MCP splits the runtime into three layers with strict boundaries: **Host**, **Client**, and **Server**.
 
 ```mermaid
 flowchart TD
-    subgraph HostLayer ["Host Environment"]
-        Host["Host App (IDE, Desktop, Spring Boot)"]
-        LLM["LLM Engine"]
-        Host <--> LLM
-    end
-
-    subgraph ClientLayer ["MCP Clients"]
-        ClientA["MCP Client 1"]
-        ClientB["MCP Client 2"]
-        Host --> ClientA
-        Host --> ClientB
-    end
-
-    subgraph TransportLayer ["Transport Layer"]
-        StdioPipe["Local Pipe (stdio: stdin/stdout)"]
-        HttpSSE["Network Stream (SSE / Streamable HTTP)"]
-    end
-
-    subgraph ServerLayer ["MCP Servers"]
-        ServerLocal["Local Server (Filesystem, SQLite)"]
-        ServerRemote["Remote Server (GitHub API, Order DB)"]
-    end
-
-    ClientA <--> StdioPipe <--> ServerLocal
-    ClientB <--> HttpSSE <--> ServerRemote
+    LLM["LLM Engine"] <--> Host["Host App (IDE / Desktop / Backend)"]
+    Host --> CA["MCP Client 1"]
+    Host --> CB["MCP Client 2"]
+    CA <-->|"stdio (stdin/stdout)"| SL["Local MCP Server (FS, SQLite)"]
+    CB <-->|"HTTP + SSE"| SR["Remote MCP Server (GitHub, Order DB)"]
 ```
 
 ### 1. Host
@@ -105,7 +82,7 @@ An MCP Server is a lightweight, isolated process exposing one domain or data sou
 
 ---
 
-## Choosing between stdio and SSE transports
+## 3. Choosing between stdio and SSE transports
 
 MCP decouples the JSON-RPC message layer from how bytes move across processes or networks. Two standard transports cover local and remote deployments:
 
@@ -126,9 +103,9 @@ When a client launches a local MCP server over `stdio`, it writes JSON-RPC reque
 
 ---
 
-## JSON-RPC 2.0 lifecycle and initialization handshake
+## 4. JSON-RPC 2.0 lifecycle and initialization handshake
 
-Every message between an MCP Client and Server follows **JSON-RPC 2.0**. Before any tool or resource request can run, both sides complete a strict three-step handshake to negotiate protocol versions and capabilities.
+Every message between an MCP Client and Server follows **JSON-RPC 2.0**. In the `2024-11-05` stateful lifecycle, both sides complete a strict three-step handshake to negotiate protocol versions and capabilities before any tool or resource request can run.
 
 ```mermaid
 sequenceDiagram
@@ -138,17 +115,17 @@ sequenceDiagram
 
     Note over Client, Server: 1. Open transport (stdio fork or HTTP/SSE)
 
-    Client->>Server: Request (method: "initialize")
+    Client->>Server: Request ("initialize")
     Note over Server: Check protocolVersion & capabilities
-    Server-->>Client: Response (protocolVersion, capabilities, serverInfo)
+    Server-->>Client: Response (protocolVersion, capabilities)
 
-    Client->>Server: Notification (method: "notifications/initialized")
+    Client->>Server: Notification ("notifications/initialized")
     Note over Client, Server: 2. Session ready
 
-    Client->>Server: Request (method: "tools/list")
+    Client->>Server: Request ("tools/list")
     Server-->>Client: Response (available tools + schemas)
 
-    Client->>Server: Request (method: "tools/call", name & arguments)
+    Client->>Server: Request ("tools/call", name & arguments)
     Server-->>Client: Response (content payload)
 ```
 
@@ -223,9 +200,9 @@ Only after this notification may the client call `tools/list` or `resources/list
 
 ---
 
-## Design trade-offs and when not to use MCP
+## 5. Design trade-offs and when not to use MCP
 
-MCP isn't free. It introduces process or network hops, JSON-RPC serialization, and lifecycle management.
+MCP isn't free. It introduces process or network hops, JSON-RPC serialization, and lifecycle management. Evaluate whether the decoupling pays off before adding an MCP layer:
 
 | Use case | Use MCP? | Why |
 | :--- | :--- | :--- |
@@ -242,12 +219,16 @@ When you do build an MCP server, three engineering rules prevent most production
 
 ---
 
-## Production checklist and references
+## 6. Summary and production checklist
 
-- Redirect all `stdio` server logs to `stderr` and turn off framework startup banners.
-- Verify the three-step `initialize` -> response -> `notifications/initialized` sequence before invoking `tools/list`.
-- Distinguish protocol errors (JSON-RPC `error`) from tool execution errors (`result.isError = true`).
-- Apply host-side allowlists and authentication headers (`Authorization`, mTLS) for remote HTTP/SSE MCP servers.
+MCP reduces AI integration overhead from N × M to N + M by placing a standard JSON-RPC boundary between Hosts, Clients, and Servers.
+
+Before deploying an MCP server or host integration, verify these checks:
+
+- [ ] Redirect all `stdio` server logs to `stderr` and turn off framework startup banners.
+- [ ] Enforce the three-step `initialize` -> response -> `notifications/initialized` sequence and reject premature calls with `-32600`.
+- [ ] Distinguish protocol errors (JSON-RPC `error`) from domain execution errors (`result.isError = true`).
+- [ ] Apply host-side tool allowlists, authentication headers (`Authorization`, mTLS), and HITL approval for state-changing remote tools.
 
 To see how an MCP server models actions, read-only data, and reusable templates over this transport, check out the breakdown of [MCP's three primitives: Tools, Resources, and Prompts](/en/posts/mcp-primitives-tools-resources-prompts/).
 

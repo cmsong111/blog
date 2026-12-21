@@ -21,6 +21,8 @@ alt_url: /posts/google-ai-studio-api-key-developer-credits/
 
 I start in Chat when all I need is a prompt result. When I need to wire Gemini into an application, I make the first request with a Free Tier key. The API's free allocation is governed by model and project limits. Those can include requests per minute, input tokens per minute, and requests per day. Two keys in the same project share its limits. Check the project and model in AI Studio to see the quota available to you. [Billing FAQ](https://aistudio.google.com/docs/billing#is-AI-Studio-free) · [Rate limits](https://aistudio.google.com/docs/rate-limits)
 
+**When not to use the Free Tier**: Don't use a Free Tier key for workloads containing customer PII, proprietary code, or internal documents, or for production traffic that needs predictable concurrency. Under unpaid terms, inputs and outputs may be used to improve Google products (outside regional exceptions such as the EEA, Switzerland, and the UK), and hitting project-level RPM/RPD caps immediately returns `429 RESOURCE_EXHAUSTED`.
+
 ## Making a Free Tier API call
 
 1. Open **Projects** in AI Studio and confirm the project you want to use shows `Free Tier`. New users can start with the default project AI Studio creates after they accept the terms.
@@ -104,3 +106,27 @@ Under the unpaid terms, Google may use Free Tier inputs and outputs to improve i
 ### Does `serviceTier: standard` in the response mean I was billed?
 
 No. `serviceTier: standard` only indicates the default request-processing tier, and both Free Tier and Paid Tier pricing tables list Standard rows. Confirm actual charges and credit consumption in AI Studio **Billing** or Cloud Billing Reports instead of inspecting response metadata.
+
+## API key security caveats, checklist, and references
+
+Before moving a Gemini API key from a local shell into a backend service or CI pipeline, guard against these common operational mistakes:
+
+> Never embed an API key in browser JavaScript, mobile app bundles, or Git commit history. If a key tied to a billed project leaks, unauthorized requests can drain your monthly credits and consume prepaid funds or trigger charges on your payment method. Inject keys strictly through server-side environment variables or a secret manager, and revoke and rotate the key in AI Studio immediately if you suspect exposure.
+{: .prompt-warning }
+
+- **Separate sandbox and production projects**: Keep a dedicated `Free Tier` project for local experiments and a separate billed project for production. Attaching billing to a project upgrades every existing key in that project to the Paid Tier.
+- **Verify the billing account before redeeming**: Once a monthly Google AI Pro Cloud credit is applied to a Cloud Billing account, it can't be transferred to another account. Match the billing account ID against your target project before accepting the grant.
+- **Watch for a zero Prepay balance**: On Prepay accounts, letting the prepaid balance hit zero halts promotional credit redemption and triggers `402 Payment Required` errors even when monthly credits remain.
+
+### Pre-integration checklist
+
+- [ ] Store the key in an environment variable (`GEMINI_API_KEY` or `SPRING_AI_GOOGLE_GENAI_API_KEY`) and confirm local `.env` files are listed in `.gitignore`.
+- [ ] Keep PII and proprietary inputs out of Free Tier requests; use public or dummy payloads for unpaid testing.
+- [ ] Confirm in AI Studio **Projects** and **Billing** that your key belongs to the intended project and billing account.
+- [ ] On Prepay accounts, verify the prepaid balance stays above zero and configure project spend caps or billing alerts where available.
+
+Official documentation references:
+
+{% linkpreview "https://aistudio.google.com/docs/billing" %}
+
+{% linkpreview "https://aistudio.google.com/docs/rate-limits" %}

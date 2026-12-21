@@ -19,39 +19,27 @@ image:
 
 ## MCP Client 아키텍처와 도구 라이프사이클
 
-Spring AI의 MCP Client는 외부 서버와 세션을 맺고 도구 목록을 조회하여 스프링의 표준 `ToolCallback` 인터페이스로 래핑합니다:
+단일 Spring Boot 서비스 안에 모든 도메인 도구를 `@Tool` 빈으로 직접 넣으면, 주문·결제·게시판처럼 소유 팀과 배포 주기가 다른 기능들이 하나의 코드베이스에 강하게 묶입니다. MCP(Model Context Protocol)는 이 경계를 JSON-RPC 프로토콜로 분리해, 호스트 애플리케이션이 원격 서버의 내부 구현 언어(Java, Go, Python, Node.js)나 도메인 라이브러리를 몰라도 도구를 소비할 수 있게 합니다. (프로토콜 기본 구조는 [MCP 아키텍처 개요 글](/posts/model-context-protocol-mcp-architecture/) 참고)
+
+애플리케이션이 기동하면 Spring AI의 자동 구성이 각 연결 설정마다 `McpSyncClient` 빈을 생성해 JSON-RPC `initialize` 핸드셰이크를 수행하고 서버 메타데이터(`serverInfo`)를 캐싱합니다. 이어서 `SyncMcpToolCallbackProvider`가 연결된 모든 세션에 `tools/list`를 호출해 도구 스키마를 수집하고, 등록된 `McpToolFilter`를 통과한 도구만 스프링 표준 `ToolCallback`으로 래핑해 `ChatClient`에 공급합니다.
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    participant Host as 스프링 부트 (mcp-client)
-    participant Filter as McpToolFilter (보안 허용 목록)
-    participant Client as SyncMcpToolCallbackProvider
-    participant Gemini as Google Gemini
-    participant OrderServer as order-server (HTTP: 8092)
-    participant ArticleServer as article-server (STDIO CLI)
-    Host->>OrderServer: HTTP POST /mcp (initialize 핸드셰이크)
-    Host->>ArticleServer: 자식 프로세스 stdin/stdout (initialize 핸드셰이크)
-    
-    OrderServer-->>Host: 도구 목록 반환 [get_order_status, cancel_order, ...]
-    ArticleServer-->>Host: 도구 목록 반환 [createArticle, deleteArticle, ...]
-    Host->>Filter: 수집된 원본 도구 전달
-    Note over Filter: 파괴적인 도구(deleteArticle, cancel_order) 제거
-    Filter-->>Client: 검증된 허용 목록 도구만 주입
-    Client->>Gemini: ChatClient 프롬프트에 허용 도구 스키마 전달
-    Note over Gemini: 질문 분석 결과 list_orders_by_customer 호출 요청
-    Gemini-->>Client: FunctionCall(name: "list_orders_by_customer")
-    Client->>OrderServer: JSON-RPC tools/call 전송 (Streamable HTTP)
-    OrderServer-->>Client: 주문 내역 JSON 반환
-    Client->>Gemini: 도구 결과 재전달 및 최종 답변 생성
+flowchart TD
+    S["MCP 서버 (Streamable HTTP / STDIO)"] -->|"initialize + tools/list"| C["McpSyncClient 세션"]
+    C -->|"원본 도구 목록"| F["McpToolFilter (Fail-Closed 허용 목록)"]
+    F -->|"승인 도구만 통과"| P["SyncMcpToolCallbackProvider"]
+    P -->|"ToolCallback 스키마 주입"| G["ChatClient + Google Gemini"]
+    G -->|"FunctionCall -> tools/call"| S
 ```
 
-- **느슨한 결합**: 클라이언트는 주문이나 게시글 도구의 내부 자바 코드를 알 필요가 없으며, 원격 서버의 언어(Java, Go, Python, Node.js)와 무관하게 도구를 소비합니다.
-- **보안 격리**: 외부 서버가 제공하는 전체 도구 중 사내 보안 정책상 허용된 도구만 화이트리스트(`McpToolFilter`)로 통과시킵니다.
+이 구조가 제공하는 핵심 이점은 두 가지입니다:
+
+- **느슨한 결합과 독립 배포**: AI 게이트웨이는 도메인 엔티티나 DB 스키마를 공유하지 않고 JSON-RPC 계약만으로 외부 마이크로서비스의 도구를 호출합니다.
+- **클라이언트 측 보안 경계**: 외부 MCP 서버가 업그레이드되면서 `deleteArticle`이나 `cancel_order` 같은 파괴적 도구를 새로 노출하더라도, `McpToolFilter`가 허용 목록에 없는 도구를 모델 입력 단계에서 차단합니다.
 
 ---
 
-## 프로젝트 환경 및 의존성 구성
+## 프로젝트 설정과 Streamable HTTP · STDIO 전송 구성
 
 본 실습 코드는 [spring-ai-examples (mcp-client)](https://github.com/cmsong111/spring-ai-examples/tree/master/mcp-client) 모듈을 기반으로 합니다.
 
@@ -76,15 +64,11 @@ dependencies {
 }
 ```
 
----
+### 두 가지 전송 프로토콜 연결 설정 (`application-http.yaml` & `application-stdio.yaml`)
 
-## 두 가지 전송 프로토콜 연결 설정 (HTTP & STDIO)
+Spring AI는 프로파일과 프로퍼티만으로 원격 HTTP 마이크로서비스와 로컬 CLI 자식 프로세스를 동시에 연결할 수 있습니다. (두 서버의 구현 방식은 [Spring Boot MCP Server(STDIO & WebMVC) 구축 글](/posts/spring-ai-mcp-server-stdio-webmvc/) 참고)
 
-Spring AI는 프로파일을 통해 대상 서버의 물리적 위치와 프로토콜에 따라 유연하게 클라이언트를 구성할 수 있습니다:
-
-### application-http.yaml (원격 HTTP 서버 연결)
-
-`mcp-server-webmvc` 마이크로서비스가 제공하는 표준 Streamable HTTP 엔드포인트(`http://localhost:8092/mcp`)에 연결합니다:
+`application-http.yaml`은 원격 `mcp-server-webmvc` 서비스의 Streamable HTTP 엔드포인트(`http://localhost:8092/mcp`)에 연결합니다:
 
 ```yaml
 spring:
@@ -100,9 +84,7 @@ spring:
               endpoint: /mcp
 ```
 
-### application-stdio.yaml (로컬 자식 프로세스 연결)
-
-`mcp-server-stdio`의 독립 실행형 jar 파일을 자식 프로세스로 직접 fork하여 표준 입출력(stdio) 파이프로 통신합니다:
+`application-stdio.yaml`은 `mcp-server-stdio` 실행형 JAR을 자식 프로세스로 직접 fork하여 표준 입출력(`stdin`/`stdout`) 파이프로 통신합니다:
 
 ```yaml
 spring:
@@ -120,11 +102,24 @@ spring:
                 - "../mcp-server-stdio/build/libs/mcp-server-stdio-0.1.0.jar"
 ```
 
+### STDIO vs Streamable HTTP MCP Client 선택 기준
+
+| 비교 항목 | Streamable HTTP | STDIO (자식 프로세스) |
+| :--- | :--- | :--- |
+| **배포 모델** | 독립 실행되는 원격 마이크로서비스 | 호스트 JVM이 직접 띄우는 로컬 자식 프로세스 |
+| **적합한 환경** | 여러 Pod·팀이 공유하는 프로덕션 백엔드 도구 | 로컬 개발 환경, CLI 유틸리티, 데스크톱 에이전트 |
+| **수평 확장성** | 로드밸런서 뒤에서 독립 오토스케일링 가능 | 호스트 프로세스 수명주기에 종속, 수평 확장 곤란 |
+| **보안·운영 부담** | TLS, 인증 헤더, 타임아웃, 재시도 정책 필요 | 프로세스 고아화 방지, 표준 출력(`stdout`) 로그 오염 차단 필요 |
+
+**언제 MCP Client를 쓰지 말아야 하는가**: 단일 Spring Boot 애플리케이션 내부에서 같은 팀이 관리하는 3~5개의 소규모 `@Tool` 빈만 호출한다면 MCP를 도입할 이유가 없습니다. 로컬 리포지토리 메서드를 JSON-RPC와 HTTP/STDIO 계층으로 감싸면 직렬화 비용, 네트워크 홉, 별도 배포 단위 관리 부담만 늘어납니다. MCP는 팀·언어·배포 경계를 넘는 도구를 여러 AI 호스트가 재사용할 때 가치가 있습니다.
+
 ---
 
-## 보안 허용 목록: McpToolFilter를 통한 파괴적 도구 차단
+## 보안 허용 목록: McpToolFilter로 파괴적 도구 차단하기
 
-외부 MCP 서버가 `deleteArticle`이나 `cancel_order`와 같은 파괴적인 쓰기/삭제 도구를 노출하고 있을 때, 모델이 이를 임의로 호출하지 못하도록 클라이언트 단에서 사전에 필터링해야 합니다.
+외부 MCP 서버가 `deleteArticle`이나 `cancel_order` 같은 쓰기·삭제 도구를 노출하고 있을 때, 모델이 사용자 프롬프트에 이끌려 이를 임의로 호출하지 못하도록 클라이언트 단에서 사전에 차단해야 합니다. `McpToolFilter`를 **기본 거부(Fail-Closed) 허용 목록**으로 등록하면, `initializeResult()?.serverInfo()?.name()`으로 식별된 서버와 명시적으로 매칭되는 도구만 `SyncMcpToolCallbackProvider`에 등록됩니다.
+
+또한 `ChatClient` 빈을 구성할 때 `ObjectProvider<SyncMcpToolCallbackProvider>`를 주입하면, 로컬 단위 테스트에서 MCP 자동 구성을 비활성화(`spring.ai.mcp.client.enabled=false`)해도 빈 주입 오류 없이 애플리케이션 컨텍스트가 깔끔하게 기동합니다.
 
 ### config/McpClientConfig.kt
 
@@ -184,7 +179,7 @@ _그림 1. 서버가 노출한 원본 도구 목록(/api/mcp/servers) 중 파괴
 
 ---
 
-## 실행 및 검증
+## 실행 및 검증: STDIO 테스트와 원격 도구 호출
 
 ### 단위 테스트 및 STDIO 통합 테스트 수행
 
@@ -216,8 +211,21 @@ _그림 3. Gemini가 원격 order-server의 list_orders_by_customer 도구를 �
 
 ---
 
-## 정리
+## 운영 함정과 프로덕션 체크리스트
 
-- **Model Context Protocol (MCP)**는 LLM 클라이언트와 도구 제공자 간의 통신을 JSON-RPC 기반으로 표준화하여 마이크로서비스 간의 도구 공유를 실현합니다.
-- Spring AI 2.0.1의 **`spring-ai-starter-mcp-client`**는 **Streamable HTTP**와 **STDIO** 전송 방식을 모두 지원하며, `McpSyncClient`를 통해 손쉽게 핸드셰이크를 수행합니다.
-- 외부 MCP 서버의 임의 도구 실행을 방지하기 위해 **`McpToolFilter`**를 등록하여 사내 보안 정책에 맞는 도구만 선택적으로 노출하는 화이트리스트 전략이 필수적입니다.
+> **운영 함정: Kubernetes 환경의 STDIO 자식 프로세스와 동기(`sync`) 타임아웃 고갈**  
+> 수평 확장되는 Kubernetes Pod 안에서 STDIO MCP 서버를 띄우면 Pod당 별도 자식 JVM이 생성되어 메모리 사용량이 급증하고, 종료 시그널 처리가 어긋나면 좀비 프로세스가 남을 수 있습니다. 다중 인스턴스 프로덕션에서는 **Streamable HTTP**를 기본으로 채택하고, `type: sync` 클라이언트 사용 시 원격 도구 지연이 Tomcat 워커 스레드를 점유하지 않도록 업스트림 SLA에 맞춘 `request-timeout`을 반드시 지정해야 합니다. 또한 `McpToolFilter`는 모델에게 스키마를 숨길 뿐이므로, 원격 MCP 서버 자체의 인증·인가 검증을 대체할 수 없습니다.
+{: .prompt-warning }
+
+프로덕션에 MCP Client를 배포하기 전에 아래 항목을 점검합니다:
+
+- [ ] `connectionInfo.initializeResult()?.serverInfo()?.name()` 기준의 기본 거부(Fail-Closed) `McpToolFilter`를 등록해 파괴적 도구(`delete*`, `cancel*`)를 차단했는가?
+- [ ] `spring.ai.mcp.client.request-timeout`(예: `30s`)을 업스트림 서비스 SLA에 맞춰 명시해 느린 원격 도구가 서블릿 스레드를 고갈시키지 않게 했는가?
+- [ ] `ChatClient` 구성 시 `ObjectProvider<SyncMcpToolCallbackProvider>`를 사용해 MCP가 꺼진 테스트 슬라이스에서도 정상 기동되는가?
+- [ ] 클라이언트 측 필터링과 별개로 원격 MCP 서버 엔드포인트에 인증·권한 검증을 함께 적용했는가?
+
+### 참고 자료
+
+{% linkpreview "https://docs.spring.io/spring-ai/reference/api/mcp/mcp-client-boot-starter-docs.html" %}
+
+{% linkpreview "https://modelcontextprotocol.io/specification/2025-03-26/basic/transports" %}

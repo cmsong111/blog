@@ -7,11 +7,11 @@ alt_url: /posts/react-pattern-agentic-reasoning-loop/
 mermaid: true
 ---
 
-> Single-turn function calling lets a host run one predetermined tool step, but real backend tasks rarely finish in one call. This post explains how the ReAct (Reasoning + Acting) pattern turns an LLM into a bounded, self-correcting agent loop, along with a Kotlin runner and the production bottlenecks I watch for.
+> Single-turn function calling lets a host run one predetermined tool step, but real backend tasks rarely finish in one call. This post explains how the ReAct (Reasoning + Acting) pattern turns an LLM into a bounded, self-correcting agent loop, along with a Kotlin runner, pattern selection criteria, and the production safeguards I enforce.
 
 ---
 
-## Single-turn tool calling vs. a ReAct loop
+## 1. Single-turn tool calling vs. a ReAct loop
 
 The structural difference between [single-turn function calling](/en/posts/llm-tool-use-and-function-calling-mechanisms/) and a multi-turn agent comes down to who decides the next step.
 
@@ -38,32 +38,31 @@ Each step's output becomes the next step's input. If a query returns empty resul
 
 ---
 
-## Inside the Thought, Action, and Observation cycle
+## 2. Inside the Thought, Action, and Observation cycle
 
-ReAct works best when you think of it as a state machine rather than a prompt trick.
+ReAct works best when you treat it as a bounded state machine rather than a prompt trick.
 
 ```mermaid
 flowchart TD
-    START["User goal input"] --> THOUGHT["1. Thought\nAssess state and plan next step"]
-    THOUGHT --> DECISION{"Goal met?"}
-    DECISION -->|"More work needed"| ACTION["2. Action\nSelect tool and arguments"]
-    ACTION --> OBSERVE["3. Observation\nCapture host tool output"]
-    OBSERVE --> THOUGHT
-    DECISION -->|"Done"| FINISH["Final Answer"]
-    FINISH --> DONE["Return result and exit loop"]
+    A["User goal input"] --> B["1. Thought: Assess state & plan"]
+    B --> C{"Goal met?"}
+    C -->|"No"| D["2. Action: Select tool & args"]
+    D --> E["3. Observation: Capture output"]
+    E --> B
+    C -->|"Yes"| F["Return Final Answer & exit"]
 ```
 
-Each phase serves a distinct role:
+Each phase owns a clear job inside the loop:
 
-1. **Thought (internal reasoning)**: Before invoking anything, the model summarizes what it knows so far and states what it needs next. Writing out the rationale acts as a brake against premature or irrelevant tool calls and reduces hallucination.
+1. **Thought (internal reasoning)**: Before invoking anything, the model summarizes what it knows so far and states what it still needs. Writing out the rationale acts as a brake against premature or irrelevant tool calls and lowers hallucination rates.
 2. **Action (tool invocation)**: Based on the thought, the model picks a concrete tool and generates structured arguments—for example, `lookup_user_logs(userId="VIP-8901", days=30)`.
 3. **Observation (environment feedback)**: The host runs the tool and feeds the raw output—or error message—back into the context window. That observation becomes ground truth for the next `Thought`.
 
 ---
 
-## Implementing a bounded ReAct runner in Kotlin
+## 3. Implementing a bounded ReAct runner and finish conditions
 
-Never let an agent loop run unbounded. I wrap the ReAct cycle in a runner that enforces a hard `maxIterations` ceiling and catches tool exceptions so the model can inspect failures rather than crashing the request thread.
+Never let an agent loop run unbounded. I wrap the ReAct cycle in a runner that enforces a hard `maxIterations` ceiling and catches tool exceptions so the model can inspect failures instead of crashing the request thread.
 
 ```kotlin
 // src/main/kotlin/com/example/ai/agent/ReActAgentRunner.kt
@@ -154,45 +153,33 @@ class ReActAgentRunner(
 }
 ```
 
----
-
-## Controlling finish conditions and preventing runaway loops
+### Controlling finish conditions
 
 Deciding *when* to stop is just as important as deciding which tool to call. Most production runners rely on one of two exit mechanisms:
 
 1. **Dedicated finish tool**: Register a virtual tool such as `finish(final_response="...")` alongside your real tools. Once the model has enough evidence, it calls `finish` and the runner exits cleanly.
-2. **Prefix or no-tool-call detection**: With native function calling APIs, the runner exits when `finish_reason` is `"stop"` (no `tool_calls` emitted). With text-based ReAct prompts, the parser watches for a `Final Answer:` prefix.
+2. **Native `finish_reason` or prefix detection**: With native function-calling APIs, the runner exits when `finish_reason` is `"stop"` and no `tool_calls` are emitted. With text-based ReAct prompts, the parser watches for a `Final Answer:` prefix.
 
-> Models occasionally get stuck calling the same tool with identical arguments when a downstream service keeps returning empty results. Always pair `maxIterations` with **cycle detection** in your runner: if the model repeats the exact `(toolName, arguments)` pair twice in a row, inject a warning observation or abort the loop.
-{: .prompt-danger }
+> **Defending against infinite loops**  
+> Models occasionally get stuck calling the same tool with identical arguments when a downstream service keeps returning empty results. Always pair `maxIterations` with **cycle detection** in your host runner: if the model repeats the exact `(toolName, arguments)` pair twice in a row, inject a warning observation telling it to try another path or abort the loop immediately.
+{: .prompt-warning }
 
 ---
 
-## Self-correction when tool calls fail
+## 4. Self-correction when tool calls fail
 
 The biggest advantage of ReAct over hardcoded orchestration scripts is recovery from predictable tool errors. In a static batch job, a `404 Not Found` or `400 Bad Request` kills the pipeline. In a ReAct loop, the error message becomes the `Observation`, giving the model a chance to fix its own input on the next turn.
 
 ```mermaid
 flowchart TD
-    subgraph Attempt1 ["Iteration 1 (Failed)"]
-        T1["Thought: Fetch recent invoices for user 1024"]
-        A1["Action: fetch_billings(userId='1024')"]
-        O1["Observation: Error 404 (Prefix 'USR-' required)"]
-        T1 --> A1 --> O1
-    end
-
-    subgraph Attempt2 ["Iteration 2 (Self-corrected)"]
-        T2["Thought: Missing 'USR-' prefix.\nRetry with 'USR-1024'."]
-        A2["Action: fetch_billings(userId='USR-1024')"]
-        O2["Observation: 200 OK (Invoice list returned)"]
-        T2 --> A2 --> O2
-    end
-
-    O1 -->|"Feed error back"| T2
-    O2 --> FIN["Final Answer: Summarize billing history"]
+    A["Attempt 1: fetch_billings(1024)"] --> B["Observation: 404 (Needs USR- prefix)"]
+    B --> C["Thought: Missing prefix detected"]
+    C --> D["Attempt 2: fetch_billings(USR-1024)"]
+    D --> E["Observation: 200 OK invoice list"]
+    E --> F["Synthesize Final Answer"]
 ```
 
-Here's what a real self-correction trace looks like when a contact search returns nothing and the agent switches tools:
+Here's what a self-correction trace looks like when a contact search returns nothing and the agent switches to another tool:
 
 ```text
 [Step 1]
@@ -210,32 +197,50 @@ Thought: Found EMP-9921 in Platform Engineering. I have everything needed to ans
 Final Answer: Alex Park (Platform Engineering) can be reached at 555-014-5678.
 ```
 
-Don't swallow exception details into generic `"Operation failed"` strings. Returning specific, actionable error messages (like missing ID prefixes or valid enum values) dramatically improves self-correction rates.
+Don't swallow exception details into generic `"Operation failed"` strings. Returning specific, actionable error messages—such as missing ID prefixes, valid enum values, or expected date formats—gives the model concrete signal to repair its next call instead of guessing blindly.
 
 ---
 
-## Production bottlenecks, trade-offs, and checklist
+## 5. Comparing agent patterns and when not to use ReAct
 
-Before putting a ReAct loop in front of real users, you have to account for two scaling costs—and know when a simpler design is better.
+ReAct isn't the default answer for every LLM feature. Pick between single-turn inference, a ReAct loop, and Plan-and-Execute based on how predictable the workflow is and how much latency you can afford:
 
-### Context bloat and cumulative latency
-
-- **Context bloat**: Every iteration appends another `Thought`, `Action`, and `Observation` to the prompt. If a single database tool dumps a 40 KB JSON array, input tokens explode by step 4. Apply **field projection** in the host dispatcher so only relevant fields enter the context, and summarize older observations when loops exceed 4–5 steps.
-- **Cumulative latency**: Each step adds a full LLM round-trip plus tool execution time, easily pushing total wall-clock time past 10–20 seconds. Combine independent lookups with [parallel tool calling](/en/posts/llm-tool-use-and-function-calling-mechanisms/) and stream intermediate `Thought`/`Action` status events to the UI over SSE so users know the request isn't hung.
+| Dimension | Single-turn inference | ReAct loop | Plan-and-Execute |
+| :--- | :--- | :--- | :--- |
+| **Control flow** | Prompt -> optional single tool call -> reply | Step-by-step branching driven by each Observation | Draft full plan upfront, then execute and replan |
+| **Latency** | Low (1–2 LLM calls) | Moderate to high (sequential round-trips per step) | High (separate planning, execution, and review passes) |
+| **Token cost** | Low | Grows with every appended step in history | Controllable by pairing a planner with a smaller executor |
+| **Best fit** | Direct lookups, summaries, single-tool tasks | Open-ended diagnostics where step 2 depends on step 1 | Long multi-step research or multi-file refactors |
+| **Primary risk** | Can't recover from mid-flow errors | Runaway loops and context bloat | Replanning overhead if early assumptions fail |
 
 ### When not to use a ReAct loop
 
-| Workflow shape | Better choice | Reason |
-| :--- | :--- | :--- |
-| Fixed 3-step ETL or approval pipeline | Standard code / workflow engine | Deterministic steps don't benefit from probabilistic routing |
-| Single lookup with clear intent | Single-turn function calling | Lower latency, lower token cost, simpler debugging |
-| High-stakes state mutation (refunds, deletes) | ReAct + [Human-in-the-Loop approval](/en/posts/human-in-the-loop-hitl-and-agent-safety/) | Autonomous loops shouldn't execute destructive writes unchecked |
-| Open-ended diagnostics across multiple APIs | Bounded ReAct loop | Excels when the next query depends on what the last one returned |
+- **Fixed deterministic pipelines**: A three-step ETL job or a fixed approval sequence doesn't benefit from probabilistic routing. Standard application code or a workflow engine is faster, cheaper, and easier to test.
+- **Single lookups with clear intent**: If one API call answers the user's question, stick to single-turn function calling to cut latency and token spend.
+- **Tight synchronous latency SLAs**: Each ReAct iteration adds a full LLM round-trip plus tool execution time, pushing wall-clock time past 10–20 seconds quickly. When you do use ReAct in user-facing apps, combine independent lookups with [parallel tool calling](/en/posts/llm-tool-use-and-function-calling-mechanisms/) and stream intermediate `Thought` and `Action` status updates over SSE so users know the request isn't hung.
+- **Unchecked destructive writes**: Never let an autonomous loop issue refunds, delete records, or mutate production configs on its own. Gate state-changing tools behind a [Human-in-the-Loop (HITL) approval step](/en/posts/human-in-the-loop-hitl-and-agent-safety/).
 
-### Production checklist
+> **Production pitfall: Context bloat and runaway token bills**  
+> Every ReAct iteration re-sends all prior `Thought`, `Action`, and `Observation` entries as input tokens. If a single database tool dumps a 40 KB JSON array into history, input tokens spike sharply by step 4 and the model starts dropping earlier constraints. Apply **field projection** and length truncation inside the host dispatcher, summarize older observations on longer runs, and enforce a per-run token budget alongside `maxIterations`.
+{: .prompt-warning }
 
-- Set both `maxIterations` (usually 5–10) and a wall-clock timeout per run.
-- Add duplicate `(toolName, arguments)` cycle detection in the host runner.
-- Return descriptive validation errors in `Observation` so the model can self-correct without guessing.
-- Filter and truncate large tool responses before appending them to conversation history.
-- Log every `AgentStep` with token counts and latency so you can debug looping or expensive prompts after deployment.
+---
+
+## 6. Summary and production checklist
+
+ReAct gives an LLM a structured way to reason over live tool outputs, branch dynamically, and recover from common input or lookup failures. In production, its reliability depends entirely on the deterministic guardrails you wrap around the loop.
+
+Before deploying a ReAct runner to production, verify these five checks:
+
+- [ ] Enforce `maxIterations` (typically 5–10), a per-run wall-clock timeout, and a cumulative token budget in the host runner.
+- [ ] Add cycle detection for repeated `(toolName, arguments)` pairs so empty responses can't trap the agent in an infinite loop.
+- [ ] Return specific, actionable validation errors in `Observation` so the model can self-correct without guessing.
+- [ ] Project and truncate large tool payloads in the host dispatcher before appending them to conversation history.
+- [ ] Log every `AgentStep` with tool name, latency, and input/output token counts so you can diagnose slow or looping runs after deployment.
+
+### References
+
+- ReAct: Synergizing Reasoning and Acting in Language Models (Yao et al., 2022):
+  {% linkpreview "https://arxiv.org/abs/2210.03629" %}
+- Anthropic Engineering — Building effective agents:
+  {% linkpreview "https://www.anthropic.com/engineering/building-effective-agents" %}

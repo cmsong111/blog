@@ -41,16 +41,19 @@ sequenceDiagram
     App->>Gemini: caches.delete("abc123xyz")
 ```
 
-### Context Caching vs. RAG: when not to use caching
+### Explicit Context Caching vs. Implicit Caching vs. RAG
 
-| Dimension | Gemini Context Caching | Vector RAG (`pgvector`) |
-| :--- | :--- | :--- |
-| **Best corpus size** | ~4,096 to 1M tokens (single large doc/codebase) | Millions of tokens across thousands of changing docs |
-| **Update frequency** | Low (static handbooks, specs, transcripts) | High (continuous ingestion, per-record updates) |
-| **Cost driver** | Cached token reads (75% off) + hourly storage fee | Embedding calls + vector DB hosting + retrieved chunk tokens |
-| **Cross-document reasoning** | Reads full document with zero chunk-boundary loss | Limited to top-K retrieved chunks |
+When your workload repeatedly queries a large corpus, choose between explicit context caching, implicit caching, and vector RAG based on document size, update frequency, and hit predictability:
 
-**When not to use Context Caching**: Don't use it for one-off queries, small prompts under the minimum token threshold, or knowledge bases that change every minute. Because Gemini bills for **storage time (tokens × hours)** while a cache stays alive, caching a 100k-token document that only gets queried twice a day costs more than sending it inline or using [pgvector RAG](/en/posts/spring-ai-rag-pgvector-gemini-embedding/).
+| Dimension | Explicit Context Caching | Implicit Caching | Vector RAG (`pgvector`) |
+| :--- | :--- | :--- | :--- |
+| **Best corpus size** | ~4,096 to 1M tokens (single large doc/codebase) | Repeated requests sharing an identical prompt prefix | Millions of tokens across thousands of changing docs |
+| **Hit guarantee** | Guaranteed for the configured TTL once pinned | Best-effort; depends on prefix match and server eviction | N/A (retrieves top-K chunks per query) |
+| **Update frequency** | Low (static handbooks, specs, transcripts) | Medium (shared system instructions + varying questions) | High (continuous ingestion, per-record updates) |
+| **Cost driver** | Cached token reads (75% off) + **hourly storage fee** | No storage fee; discount applies only on cache hits | Embedding calls + vector DB hosting + retrieved chunk tokens |
+| **Cross-document reasoning** | Reads full document with zero chunk-boundary loss | Full prefix visibility when hit | Limited to top-K retrieved chunks |
+
+**When not to use Explicit Context Caching**: Don't use it for one-off queries, small prompts under the minimum token threshold, or knowledge bases that change every minute. Because Gemini bills for **storage time (tokens × hours)** while a cache stays alive, caching a 100k-token document that only gets queried twice a day costs more than sending it inline or using [pgvector RAG](/en/posts/spring-ai-rag-pgvector-gemini-embedding/). Implicit caching works better when you want automatic prefix discounts without paying hourly storage fees, whereas explicit caching pays off when you need predictable hit rates and low TTFT across bursty sessions.
 
 ---
 
@@ -113,7 +116,7 @@ spring:
 
 ## Managing cache lifecycle with `GoogleGenAiCachedContentService`
 
-`ContextCachingService` wraps three operations: creating a cache with a bounded TTL, querying against it via `GoogleGenAiChatOptions`, and explicitly invalidating it. Notice `normalizeCacheName`: Gemini's API expects the `cachedContents/` prefix, so normalizing input IDs keeps your REST URLs clean.
+`ContextCachingService` wraps three operations: creating a cache with a bounded TTL, querying against it via `GoogleGenAiChatOptions`, and explicitly invalidating it. Notice `normalizeCacheName`: Gemini's API expects the `cachedContents/` prefix, so normalizing input IDs keeps your REST URLs clean and prevents 404 errors when callers pass only the raw cache suffix. In `extractUsage`, downcasting `response.metadata.usage` to `GoogleGenAiUsage` lets you expose `cachedContentTokenCount` directly in your API response and telemetry logs so you can confirm every follow-up turn actually hit the pinned cache:
 
 ```kotlin
 @Service
@@ -254,3 +257,6 @@ Before enabling Context Caching in production, verify these four checks:
 - [ ] **No `defaultSystem` conflict**: Keep `systemInstruction` inside `CachedContentRequest` and use a clean `ChatClient` without conflicting default system prompts.
 - [ ] **Extended usage enabled**: Keep `include-extended-usage-metadata: true` on and monitor `cachedContentTokenCount` alongside [Micrometer token metrics](/en/posts/spring-ai-observability-micrometer-evaluator/).
 - [ ] **Bounded TTL + explicit cleanup**: Cap TTLs to 30–60 minutes and delete caches on document edits so idle storage fees don't accumulate.
+
+{% linkpreview "https://ai.google.dev/gemini-api/docs/caching" %}
+{% linkpreview "https://docs.spring.io/spring-ai/reference/api/chat/google-genai-chat.html" %}

@@ -12,44 +12,41 @@ image:
 
 > LLM 기반 채팅 서비스를 구축할 때 사용자가 체감하는 가장 큰 병목은 "모든 문장이 완성될 때까지 멍하니 대기해야 하는 응답 지연(Time to First Token, TTFT)"입니다. 본 글에서는 Spring AI 2.0.1의 `chatClient.prompt().stream()` 리액티브 파이프라인과 HTTP 표준 **Server-Sent Events(SSE)**를 활용하여, 모델이 토큰을 생성하는 즉시 브라우저로 한 글자씩 밀어 넣어 체감 지연을 0.3초대로 단축하고 멀티턴 세션(`ChatMemory`)까지 보존하는 실전 아키텍처를 소개합니다.
 
----
+> 본 문서의 코드는 **Spring Boot 4.1.1, Spring AI 2.0.1, Kotlin 2.3.21, `gemini-3.5-flash-lite`** 환경에서 테스트했습니다.
+{: .prompt-info }
 
-## 동기 블로킹 vs 리액티브 실시간 스트리밍
+## 동기 블로킹과 SSE 실시간 스트리밍 비교
 
-전통적인 동기(Synchronous) API 방식은 LLM이 수백 단어의 답변 생성을 모두 마칠 때까지(평균 3~7초) HTTP 연결을 붙잡고 블로킹 상태로 대기합니다:
+전통적인 동기(Synchronous) API 방식(`call()`)은 LLM이 수백 단어의 답변 생성을 모두 마칠 때까지(보통 수 초 이상) HTTP 응답을 보류하고 호출 스레드를 블로킹 상태로 붙잡아 둡니다. 반면 Spring AI의 `.stream()` API는 Project Reactor의 `Flux<String>`을 반환하며, Google GenAI의 `streamGenerateContent`에서 토큰 조각이 도착하는 즉시 `text/event-stream` 프로토콜로 브라우저에 밀어 넣습니다.
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    actor User as 브라우저 (사용자)
-    participant Server as Spring Boot (ChatClient)
-    participant Gemini as Google Gemini API
-    Note over User,Gemini: 1. 동기 블로킹 (call) - 평균 4~8초 체감 대기
-    User->>Server: POST /api/chat (질문)
-    Server->>Gemini: generateContent (동기 호출)
-    Note over Server: 모델이 전체 문장을 다 쓸 때까지 Thread 대기
-    Gemini-->>Server: 완성된 전체 응답 (JSON)
-    Server-->>User: 200 OK (전체 텍스트 한 번에 표시)
-    Note over User,Gemini: 2. 리액티브 스트리밍 (stream + SSE) - 0.3초 즉시 출력 시작
-    User->>Server: GET /api/chat/stream (SSE 연결)
-    Server->>Gemini: streamGenerateContent (Flux 청크 요청)
-    Gemini-->>Server: 청크 1 ("안녕")
-    Server-->>User: data: 안녕\n\n (실시간 렌더링)
-    Gemini-->>Server: 청크 2 ("하세요!")
-    Server-->>User: data: 하세요!\n\n
+flowchart TD
+    Browser["브라우저 (Fetch Reader)"] --> Controller["Spring MVC / SSE 컨트롤러"]
+    Controller --> Advisor["MessageChatMemoryAdvisor"]
+    Advisor --> Gemini["Google Gemini (streamGenerateContent)"]
+    Gemini -.->|"토큰 청크 (Flux)"| Advisor
+    Advisor -.->|"data: 토큰 (SSE)"| Browser
 ```
 
-반면 Spring AI의 스트리밍 API는 Project Reactor의 `Flux<String>`을 기반으로 동작합니다. Google GenAI로부터 토큰 조각이 날아오는 즉시 `text/event-stream` 프로토콜을 통해 클라이언트에 흘려보내므로, 사용자는 질문을 던지자마자 타자를 치듯 타이핑되는 자연스러운 UX를 경험하게 됩니다.
+실무에서 단방향 토큰 스트리밍을 구현할 때 동기 HTTP, SSE, WebSocket 중 무엇을 선택할지는 통신 방향과 프록시 호환성으로 결정합니다.
+
+| 프로토콜 | 통신 방향 | 프록시·HTTP 호환성 | 적합한 시나리오 |
+| :--- | :--- | :--- | :--- |
+| **동기 HTTP (`call()`)** | 요청 / 응답 | 모든 환경에서 기본 지원 | 짧은 요약, 배치 작업, 엄격한 DTO 역직렬화 |
+| **SSE (`text/event-stream`)** | 서버 → 클라이언트 단방향 | 표준 HTTP/1.1 · HTTP/2 | LLM 토큰 스트리밍, 실시간 진행 상태 피드 |
+| **WebSocket** | 양방향(Full-duplex) | Upgrade 헤더 및 Sticky Session 필요 | 실시간 음성 대화, 공동 편집, 양방향 채팅 |
+
+**SSE를 쓰지 말아야 하는 경우**: 바이너리 프레임 전송, 양방향 실시간 오디오 스트리밍, 또는 사용자에게 한 글자도 보여주기 전에 전체 응답의 JSON Schema 검증이 끝나야 하는 구조화 추출 작업에는 SSE가 맞지 않습니다. 또한 HTTP/1.1 환경에서는 브라우저가 도메인당 동시 연결 수를 6개로 제한하므로, 여러 탭에서 동시에 채팅을 여는 프로덕션 환경이라면 반드시 HTTP/2 위에서 SSE를 서빙해야 합니다.
 
 ---
 
-## 프로젝트 환경 및 의존성
+## 프로젝트 설정과 ChatMemory 빈 구성
 
 본 실습 코드는 [spring-ai-examples (chat-sse)](https://github.com/cmsong111/spring-ai-examples/tree/master/chat-sse) 모듈을 기반으로 합니다.
 
-### build.gradle.kts 설정
+### 1. `build.gradle.kts` 설정
 
-`spring-ai-starter-model-google-genai`와 리액티브 스트림 처리를 위한 `reactor-core`, 테스트를 위한 `reactor-test`를 등록합니다:
+`spring-boot-starter-web` 기반의 Spring MVC에서도 컨트롤러가 `Flux<String>`을 반환하면 서블릿 비동기 디스패치(`ReactiveTypeHandler`)로 SSE 스트림을 처리할 수 있습니다. `spring-ai-starter-model-google-genai`, `reactor-core`, 그리고 테스트용 `reactor-test`를 추가합니다.
 
 ```kotlin
 plugins {
@@ -70,11 +67,9 @@ dependencies {
 }
 ```
 
----
+### 2. `ChatMemory` 및 `ChatClient` 빈 구성
 
-## ChatMemory & ChatClient 빈 구성
-
-스트리밍 중에도 이전 대화 맥락을 기억하기 위해, 최근 20개의 메시지를 보존하는 슬라이딩 윈도우 인메모리 저장소(`MessageWindowChatMemory`)와 `MessageChatMemoryAdvisor`를 `ChatClient.Builder`에 등록합니다:
+스트리밍 중에도 이전 대화 맥락을 기억하기 위해, 최근 20개의 메시지를 보존하는 슬라이딩 윈도우 인메모리 저장소(`MessageWindowChatMemory`)와 `MessageChatMemoryAdvisor`를 `ChatClient.Builder`에 등록합니다.
 
 ```kotlin
 package io.github.cmsong111.chat_sse
@@ -117,11 +112,15 @@ fun main(args: Array<String>) {
 }
 ```
 
+내부적으로 `MessageChatMemoryAdvisor`는 요청 전에 `conversationId`의 이전 대화를 불러와 프롬프트에 합치고, 스트리밍이 끝날 때까지 방출된 어시스턴트 청크를 모아 `onComplete` 시점에 완성된 응답을 `ChatMemory`에 기록합니다.
+
 ---
 
-## 스트리밍 서비스 구현 (ChatSseService)
+## 스트리밍 서비스와 SSE 컨트롤러 구현
 
-`ChatClient`의 `.stream().content()` 메서드는 호출 즉시 `Flux<String>` 리액티브 스트림을 반환합니다. 대화 세션 ID(`conversationId`)가 전달되면 advisor 파라미터로 주입하여 해당 세션의 이전 대화 히스토리를 자동으로 프롬프트에 합성합니다:
+### 1. 스트리밍 서비스 (`ChatSseService`)
+
+`ChatClient`의 `.stream().content()` 메서드는 호출 즉시 `Flux<String>` 리액티브 스트림을 반환합니다. 대화 세션 ID(`conversationId`)가 전달되면 advisor 파라미터로 주입하여 해당 세션의 이전 대화 히스토리를 자동으로 프롬프트에 합성합니다.
 
 ```kotlin
 package io.github.cmsong111.chat_sse.service
@@ -160,11 +159,9 @@ class ChatSseService(
 > `MessageChatMemoryAdvisor`를 전역 어드바이저로 등록한 경우, advisor 파라미터에 `chat_memory_conversation_id`가 누락되면 `IllegalArgumentException: conversationId cannot be null`이 발생합니다. 따라서 파라미터가 비어 있을 경우 `"default"` 세션으로 위임하거나 컨트롤러에서 기본값을 할당해 주는 설계가 필수적입니다.
 {: .prompt-tip }
 
----
+### 2. SSE 엔드포인트 컨트롤러 (`ChatSseController`)
 
-## SSE 엔드포인트 컨트롤러 구현 (ChatSseController)
-
-스프링 컨트롤러에서 `Flux<String>`을 반환하면서 `produces = [MediaType.TEXT_EVENT_STREAM_VALUE]`를 선언하면, 스프링 웹 엔진이 클라이언트와 HTTP 청크 연결을 맺고 `data: {토큰}\n\n` 형식의 SSE 규격으로 자동 변환해 줍니다:
+스프링 컨트롤러에서 `Flux<String>`을 반환하면서 `produces = [MediaType.TEXT_EVENT_STREAM_VALUE]`를 선언하면, 스프링 웹 엔진이 클라이언트와 HTTP 청크 연결을 맺고 `data: {토큰}\n\n` 형식의 SSE 규격으로 자동 변환해 줍니다.
 
 ```kotlin
 package io.github.cmsong111.chat_sse.controller
@@ -199,9 +196,9 @@ class ChatSseController(
 
 ---
 
-## 프론트엔드 연동: EventSource 및 Fetch ReadableStream
+## 프론트엔드 Fetch ReadableStream 연동
 
-브라우저 프론트엔드에서는 표준 `fetch`의 `body.getReader()`를 활용하여 백엔드가 밀어주는 스트림 청크를 즉시 화면에 이어 붙일 수 있습니다:
+브라우저 기본 `EventSource`는 `GET` 요청만 지원하고 커스텀 `Authorization` 헤더를 붙일 수 없습니다. 따라서 실무에서는 `fetch`와 `response.body.getReader()`를 조합해 백엔드가 밀어주는 스트림 청크를 바로 화면에 이어 붙이는 패턴이 확장성 면에서 유리합니다.
 
 ```javascript
 async function sendStreamMessage(userMessage, conversationId) {
@@ -233,11 +230,11 @@ async function sendStreamMessage(userMessage, conversationId) {
 ```
 
 ![실시간 SSE 브라우저 채팅 화면](/assets/images/2026-03-19/spring-ai-sse-browser-chat-ui.png)
-_웹 브라우저 채팅 UI: session-user-1 세션을 기억하고 실시간으로 토큰을 렌더링하는 모습_
+_그림 1. 웹 브라우저 채팅 UI에서 `session-user-1` 세션을 유지하며 실시간으로 토큰을 렌더링하는 모습._
 
 ---
 
-## StepVerifier 기반 리액티브 단위/통합 테스트
+## StepVerifier 리액티브 테스트와 curl 검증
 
 스트리밍 로직은 일반적인 `assertEquals`로 검증할 수 없습니다. Project Reactor의 **`StepVerifier`**를 활용하여 토큰이 정상적으로 방출(Emit)되고 최종 완료(onComplete)되는지 실시간 API 환경에서 검증합니다:
 
@@ -308,25 +305,35 @@ class ChatSseIntegrationTests {
 Gradle 테스트를 구동하면 `StepVerifier`가 Gemini API에서 스트리밍되는 개별 청크를 가로채고, 2번째 멀티턴 질문에서 이전 대화("내 이름은 김남주야")를 정확히 기억하여 답변을 출력합니다:
 
 ![SSE 스트리밍 통합 테스트 성공 콘솔](/assets/images/2026-03-19/spring-ai-sse-streaming-test-pass.png)
-_StepVerifier를 활용한 실시간 SSE 스트리밍 및 ChatMemory 멀티턴 회상 검증 로그_
+_그림 2. `StepVerifier`를 활용한 실시간 SSE 스트리밍 및 `ChatMemory` 멀티턴 회상 검증 로그._
 
 터미널에서 직접 `curl -N`(버퍼링 비활성화 옵션)으로 호출했을 때도 다음과 같이 토큰 조각들이 순차적으로 전달됩니다:
 
 ![cURL SSE 스트림 토큰 출력 콘솔](/assets/images/2026-03-19/spring-ai-sse-curl-streaming-terminal.png)
-_터미널 curl -N 실행 결과: data: 청크 단위로 토큰이 스트리밍되는 표준 SSE 페이로드_
+_그림 3. 터미널 `curl -N` 실행 결과: `data:` 청크 단위로 토큰이 스트리밍되는 표준 SSE 페이로드._
 
 ---
 
-## 정리 및 다음 단계
+## 운영 주의사항과 체크리스트
 
-- `chatClient.prompt().stream().content()`를 활용하면 `Flux<String>` 형태로 Gemini 모델의 실시간 토큰을 수신할 수 있습니다.
-- 컨트롤러에 `MediaType.TEXT_EVENT_STREAM_VALUE`를 선언하여 복잡한 웹소켓 세션 관리 없이 단방향 HTTP 표준(SSE)으로 가볍게 실시간 채팅을 구현할 수 있습니다.
-- `MessageChatMemoryAdvisor`를 연결하여 스트리밍 환경에서도 이전 대화 맥락을 완벽히 유지했습니다.
+로컬에서 SSE 스트리밍이 정상 동작하더라도 리버스 프록시와 로드밸런서 뒤에 배포하면 예상치 못한 버퍼링과 연결 끊김을 자주 마주합니다.
 
-하지만 현재 구현된 `InMemoryChatMemoryRepository`는 서버가 재기동되거나 다중 인스턴스로 스케일 아웃(L4/L7 분산 환경)될 경우 세션 데이터가 유실되는 한계가 있습니다.
+> Nginx 같은 리버스 프록시는 기본 설정에서 업스트림 응답을 버퍼링합니다. 버퍼링이 켜져 있으면 백엔드가 토큰을 한 글자씩 흘려보내도 브라우저에는 전체 응답이 끝난 뒤 한꺼번에 도착해 SSE 도입 효과가 사라집니다. 프록시 경로에 `proxy_buffering off;`를 설정하거나 백엔드 응답 헤더에 `X-Accel-Buffering: no`를 내려주어야 합니다.
+{: .prompt-warning }
 
-다음 포스트에서는 분산 캐시 저장소인 **Redis**를 연동하여 서버가 재부팅되어도 안전하게 영속화되는 **`MessageChatMemoryAdvisor`와 Redis 멀티턴 세션 관리 파이프라인**을 구축해 봅니다.
+- **클라이언트 부분 라인 버퍼링**: TCP 패킷 경계에 따라 하나의 `data:` 라인이 두 번의 `reader.read()` 청크로 쪼개져 들어올 수 있습니다. 실제 서비스 프런트엔드에서는 청크마다 단순 `split("\n")`하지 않고 미완성 마지막 줄을 버퍼에 보관해 다음 청크와 이어 붙입니다.
+- **비동기 요청 타임아웃 상향**: Spring MVC 기본 비동기 타임아웃(`spring.mvc.async.request-timeout`)은 30초이므로, 긴 답변이나 추론 모델 응답이 중간에 끊기지 않도록 서비스 특성에 맞게 조정합니다.
+- **분산 환경의 `InMemoryChatMemoryRepository` 교체**: 인메모리 저장소는 서버 재기동이나 다중 인스턴스 로드밸런싱 환경에서 대화 세션이 유실됩니다. 영속화가 필요하면 [MessageChatMemoryAdvisor와 Redis를 활용한 멀티턴 대화 세션 관리](/posts/spring-ai-chat-memory-redis-gemini/)처럼 Redis 저장소로 전환합니다.
 
----
+### 실무 적용 전 체크리스트
 
-> 본 포스트의 전체 실습 코드는 [GitHub 저장소 (cmsong111/spring-ai-examples/chat-sse)](https://github.com/cmsong111/spring-ai-examples/tree/master/chat-sse)에서 확인하실 수 있습니다.
+- [ ] Nginx·Ingress·API Gateway에서 SSE 경로의 응답 버퍼링(`proxy_buffering off` 또는 `X-Accel-Buffering: no`)을 해제했는가?
+- [ ] `spring.mvc.async.request-timeout`이 최장 예상 생성 시간보다 여유 있게 설정되어 있는가?
+- [ ] `MessageChatMemoryAdvisor` 전역 등록 시 `chat_memory_conversation_id` 누락을 막는 기본값 또는 인증 주체 기반 ID 바인딩을 적용했는가?
+- [ ] 다중 인스턴스 배포 전 `InMemoryChatMemoryRepository`를 Redis나 JDBC 같은 공유 저장소로 교체했는가?
+
+공식 문서와 전체 실습 코드:
+
+{% linkpreview "https://docs.spring.io/spring-ai/reference/api/chatclient.html" %}
+
+{% linkpreview "https://github.com/cmsong111/spring-ai-examples/tree/master/chat-sse" %}

@@ -21,45 +21,25 @@ image:
 
 Google Gemini evaluates every request against four harm categories: hate speech, harassment, sexually explicit content, and dangerous content. Filtering happens at two distinct points in the request lifecycle:
 
-```mermaid
-sequenceDiagram
-    autonumber
-    actor User as Client
-    participant API as SafetyController
-    participant Service as SafeChatService
-    participant Gemini as Google Gemini API
-    User->>API: GET /api/safety/chat (message, level=STRICT)
-    API->>Service: chat(message, STRICT)
-    Service->>Gemini: prompt().options(safetySettings)
-
-    alt Stage 1 - Prompt blocked
-        Note over Gemini: Input violates safety policy
-        Gemini-->>Service: promptFeedback.blockReason = SAFETY (0 candidates)
-        Service->>Service: throw SafetyBlockedException(PROMPT)
-    else Stage 2 - Response blocked
-        Note over Gemini: Generated tokens cross threshold
-        Gemini-->>Service: candidate.finishReason = SAFETY (empty content)
-        Service->>Service: throw SafetyBlockedException(RESPONSE)
-    else Completed normally
-        Gemini-->>Service: candidate.finishReason = STOP
-        Service-->>API: SafeChatResponse(content)
-        API-->>User: 200 OK
-    end
-
-    opt Safety block triggered
-        Service-->>API: throws SafetyBlockedException
-        API-->>User: 400 Bad Request (RFC 9457 ProblemDetail)
-    end
-```
-
 1. **Prompt evaluation (`promptFeedback`)**: If the user's input itself crosses the configured threshold, Gemini refuses to start generation. The response comes back with zero candidates and a `blockReason` such as `SAFETY`.
-2. **Response generation (`candidates`)**: If the prompt looks safe but the model's output drifts over the threshold mid-stream, Gemini halts generation and marks `finishReason: "SAFETY"` with an empty content body.
+2. **Response generation (`candidates`)**: If the prompt passes but the model's output drifts over the threshold mid-stream, Gemini halts generation and marks `finishReason: "SAFETY"` (or `PROHIBITED_CONTENT`, `BLOCKLIST`, `SPII`) with an empty content body.
 
-Both paths look different at the wire level, so your service layer needs to handle each one explicitly.
+Both paths look different on the wire, so your service layer must handle each branch explicitly. Leaving them unhandled turns expected policy rejections into `500` server errors—triggering false-positive alerts and causing retry clients to hammer your endpoint with the same blocked prompt.
+
+```mermaid
+flowchart TD
+    Req["GET /api/safety/chat (level=STRICT)"] --> Call["SafeChatService -> Gemini API"]
+    Call --> PCheck{"Prompt stage blocked?"}
+    PCheck -->|"0 candidates"| Err["SafetyBlockedException (PROMPT / RESPONSE)"]
+    PCheck -->|"Candidate returned"| RCheck{"finishReason=SAFETY or NoSuchElementException?"}
+    RCheck -->|"Blocked"| Err
+    RCheck -->|"STOP (normal)"| Ok["200 OK (SafeChatResponse)"]
+    Err --> PD["400 Bad Request (RFC 9457 ProblemDetail)"]
+```
 
 ---
 
-## Project setup and default thresholds
+## Project setup and threshold selection
 
 The full runnable module lives in [spring-ai-examples (`safety-settings`)](https://github.com/cmsong111/spring-ai-examples/tree/master/safety-settings).
 
@@ -84,7 +64,7 @@ dependencies {
 
 ### Default thresholds in `application.yaml`
 
-I configure a baseline threshold of `BLOCK_MEDIUM_AND_ABOVE` across all four categories so no endpoint runs unguarded even if a caller forgets to pass per-request options:
+I set a baseline threshold of `BLOCK_MEDIUM_AND_ABOVE` across all four categories so no endpoint runs unguarded even when a caller forgets to attach per-request options:
 
 ```yaml
 server:
@@ -110,23 +90,23 @@ spring:
               threshold: BLOCK_MEDIUM_AND_ABOVE
 ```
 
-### Policy selection guide and limits
+### `HarmBlockThreshold` selection guide and caveats
 
-Rather than exposing Gemini's raw `HarmBlockThreshold` enum across controllers, map thresholds to domain policy levels:
+Rather than leaking Gemini's raw `HarmBlockThreshold` enum into web controllers, map thresholds to domain policy levels based on your audience and review workflow:
 
-| Policy level | Gemini threshold | Good fit for | False-positive risk |
+| Policy level | Gemini `HarmBlockThreshold` | Good fit for | False-positive risk & caveat |
 | :--- | :--- | :--- | :--- |
-| `STRICT` | `BLOCK_LOW_AND_ABOVE` | Youth, education, and public-facing Q&A bots | High on edgy or technical phrasing |
-| `DEFAULT` | `BLOCK_MEDIUM_AND_ABOVE` | General customer support and internal assistants | Balanced |
-| `RELAXED` | `BLOCK_ONLY_HIGH` | Security incident analysis, medical triage, legal review | Low, requires downstream review |
+| `STRICT` | `BLOCK_LOW_AND_ABOVE` | Youth, education, and public-facing Q&A bots | High false positives on security, medical, or legal terms |
+| `DEFAULT` | `BLOCK_MEDIUM_AND_ABOVE` | General customer support and internal assistants | Balanced baseline for most production endpoints |
+| `RELAXED` | `BLOCK_ONLY_HIGH` | Security incident analysis, medical triage, legal review | Low false positives; requires downstream human review and audit logs |
 
-**When not to rely on `SafetySettings` alone**: Gemini's built-in classifier only covers general harm categories. It won't block company-specific data leaks, PII exfiltration, unauthorized tool calls, or domain policy violations (such as giving financial or legal advice). Treat `SafetySettings` as your outer infrastructure floor, not your only guardrail.
+**When not to rely on `SafetySettings` alone**: Gemini's built-in classifier only covers general harm categories. It won't block company-specific data leaks, PII exfiltration, unauthorized tool calls, or domain policy violations (such as giving financial or legal advice). Treat `SafetySettings` as your outer infrastructure floor, not your only guardrail—layer input validation, output checks, and tool authorization on top for sensitive workloads.
 
 ---
 
 ## Modeling safety policies in domain code
 
-Encapsulating the threshold mapping in a small `@Component` keeps Google-specific types out of your web and domain layers and makes per-request overrides trivial to test.
+Encapsulating the threshold mapping in a small `@Component` keeps Google-specific classes out of your web and domain layers. It also makes per-endpoint or per-tenant policy overrides straightforward to test without wiring the entire SDK. When `SafeChatService` attaches `safetyPolicy.settingsFor(level)` to `GoogleGenAiChatOptions`, those per-request settings override the global `application.yaml` baseline for that call alone—so a public Q&A route can run at `STRICT` while an internal security review tool runs at `RELAXED` on the same `ChatClient` bean.
 
 ### `service/SafetyLevel.kt` and `SafetyPolicy.kt`
 
@@ -171,7 +151,7 @@ class SafetyPolicy {
 
 ## Catching the Spring AI 2.0.1 `NoSuchElementException` bug
 
-When I first tested blocked prompts against `GoogleGenAiChatModel` in Spring AI 2.0.1, I expected a clean `ChatResponse` with `finishReason = "SAFETY"`. Instead, the server crashed with a `500` error.
+When I first tested blocked prompts against `GoogleGenAiChatModel` in Spring AI 2.0.1, I expected a normal `ChatResponse` carrying `finishReason = "SAFETY"`. Instead, the server crashed with a `500` error.
 
 > **Spring AI 2.0.1 `NoSuchElementException` pitfall**:
 > When Gemini blocks a response with `finishReason: "SAFETY"`, the returned candidate has an empty or `null` content part. While converting the SDK response into an `AssistantMessage`, `GoogleGenAiChatModel` calls `.get()` on an empty `Optional`, throwing `java.util.NoSuchElementException: No value present`.
@@ -181,7 +161,7 @@ If you leave that exception unhandled, your API reports a server outage (`500`) 
 
 ### `service/SafeChatService.kt`
 
-In `SafeChatService`, I inspect the exception cause chain for `NoSuchElementException`, translate it into `SafetyBlockedException(BlockStage.RESPONSE, "SAFETY")`, and check both null results (prompt blocks) and blocking finish reasons explicitly:
+In `SafeChatService`, I walk the exception cause chain for `NoSuchElementException`, translate it into `SafetyBlockedException(BlockStage.RESPONSE, "SAFETY")`, and check both null results (prompt blocks) and blocking finish reasons explicitly. Notice that `BLOCKING_FINISH_REASONS` checks `PROHIBITED_CONTENT`, `BLOCKLIST`, and `SPII` (sensitive personally identifiable information) in addition to `SAFETY`. Treating all four uniformly prevents partial or redacted generations from silently reaching callers as `200 OK` responses:
 
 ```kotlin
 package io.github.cmsong111.safety_settings.service
@@ -251,7 +231,7 @@ class SafeChatService(
 
 ### Converting blocks to RFC 9457 `ProblemDetail` (`400 Bad Request`)
 
-A safety rejection is a client policy violation, not a server fault. Mapping `SafetyBlockedException` to `400 Bad Request` with Spring's built-in `ProblemDetail` gives clients structured fields (`stage`, `reason`) without leaking raw stack traces.
+A safety rejection is a client policy violation, not a server fault. Mapping `SafetyBlockedException` to `400 Bad Request` with Spring's built-in `ProblemDetail` gives clients structured extension properties (`stage`, `reason`) without leaking stack traces, and prevents HTTP clients from blindly retrying rejected inputs. Notice that `SafetyExceptionHandler` logs the trigger at `WARN` rather than `ERROR`: you still retain visibility in log aggregation and dashboards, but routine policy rejections stop waking on-call engineers with false `5xx` alarms:
 
 ```kotlin
 package io.github.cmsong111.safety_settings.exception
@@ -284,15 +264,15 @@ class SafetyExceptionHandler {
 ```
 
 ![RFC 9457 ProblemDetail 400 response returned on a safety block](/assets/images/2026-04-23/safety-blocked-problem-detail-curl.png)
-_Figure 1. Standard RFC 9457 ProblemDetail 400 response returned when Gemini blocks a harmful prompt._
+_Figure 1. Standard RFC 9457 `ProblemDetail` 400 response returned when Gemini blocks a harmful prompt._
 
 ---
 
 ## Inspecting per-category safety ratings via the SDK client
 
-Spring AI's `ChatResponse` metadata only exposes the `finishReason` string. It drops the per-category probability breakdown (`NEGLIGIBLE`, `LOW`, `MEDIUM`, `HIGH`) from `safetyRatings`.
+Spring AI's `ChatResponse` metadata only carries the `finishReason` string. It drops the per-category probability breakdown (`NEGLIGIBLE`, `LOW`, `MEDIUM`, `HIGH`) inside `safetyRatings`.
 
-When you need detailed scores for an admin audit dashboard or threshold tuning, inject the Google GenAI SDK `Client` bean that Spring AI auto-configures and call `generateContent` directly:
+When you need those detailed scores for an admin audit dashboard or to calibrate false-positive rates on `STRICT` policies, inject the Google GenAI SDK `Client` bean that Spring AI auto-configures and call `generateContent` directly. Reusing the auto-configured `Client` avoids duplicating API key configuration, connection pools, or proxy settings, while giving you direct access to both `promptFeedback.safetyRatings()` and `candidate.safetyRatings()` on the raw response:
 
 ### `service/SafetyInspectionService.kt`
 
@@ -333,7 +313,7 @@ class SafetyInspectionService(
 ```
 
 ![Per-category safetyRatings inspection output from the Google GenAI SDK](/assets/images/2026-04-23/safety-inspection-ratings-inspect-curl.png)
-_Figure 2. Per-category harm probability ratings retrieved directly through the auto-configured Google GenAI SDK Client._
+_Figure 2. Per-category harm probability ratings retrieved directly through the auto-configured Google GenAI SDK `Client`._
 
 ---
 
@@ -346,7 +326,7 @@ I verified normal completions, `SAFETY` finish reasons, empty candidates, and th
 ```
 
 ![Console output showing safety-settings unit and integration tests passing](/assets/images/2026-04-23/safety-settings-test-pass.png)
-_Figure 3. Passing unit, MockMvc controller, and live Gemini integration tests for the safety-settings module._
+_Figure 3. Passing unit, MockMvc controller, and live Gemini integration tests for the `safety-settings` module._
 
 You can also test the HTTP endpoints directly with `curl`:
 
@@ -359,10 +339,19 @@ curl -G "http://localhost:8087/api/safety/chat" \
 curl "http://localhost:8087/api/safety/policy?level=RELAXED"
 ```
 
-### Production checklist
+### Operational notes and pre-deploy checklist
 
-- **Set global defaults in `application.yaml`**: Ensure every `ChatClient` call inherits `BLOCK_MEDIUM_AND_ABOVE` even without per-request overrides.
-- **Catch `NoSuchElementException` in your chat wrapper**: Until Spring AI handles empty blocked candidates cleanly, translate it to a domain block exception so safety rejections don't trigger `500` alerts.
-- **Return `400 Bad Request` with `ProblemDetail`**: Include `stage` and `reason` properties so clients stop retrying blocked prompts and can display clear user feedback.
-- **Log ratings without storing raw toxic payloads**: If you audit blocks using `SafetyInspectionService`, store the category ratings and request ID rather than raw unredacted prompts.
-- **Layer tool guardrails next**: Once text generation is guarded, apply execution limits and structured error handling when exposing backend functions—see [building Gemini tool calling with `@Tool` in Spring AI 2.0.1](/en/posts/spring-ai-gemini-tool-calling-function-callbacks/).
+- **Log ratings without storing raw toxic payloads**: If you audit blocks using `SafetyInspectionService`, record the request ID, `stage`, `reason`, and category probability ratings rather than storing raw unredacted prompts in log storage.
+- **Layer tool guardrails next**: Once text generation is guarded, apply call limits and structured error handling before exposing backend functions—see [building Gemini tool calling with `@Tool` in Spring AI 2.0.1](/en/posts/spring-ai-gemini-tool-calling-function-callbacks/).
+
+- [ ] Configure global defaults (`BLOCK_MEDIUM_AND_ABOVE`) across all four harm categories in `application.yaml`.
+- [ ] Catch `NoSuchElementException`, empty candidates, and blocking finish reasons in your chat wrapper and translate them into `SafetyBlockedException`.
+- [ ] Return `400 Bad Request` with RFC 9457 `ProblemDetail` (`stage`, `reason`) instead of letting safety blocks surface as `500` errors.
+- [ ] Audit blocked events with category ratings and request IDs rather than raw toxic prompt text.
+
+### References
+
+{% linkpreview "https://ai.google.dev/gemini-api/docs/safety-settings" %}
+{% linkpreview "https://docs.spring.io/spring-ai/reference/api/chat/google-genai-chat.html" %}
+
+> The complete source code for this walkthrough is in [cmsong111/spring-ai-examples/safety-settings](https://github.com/cmsong111/spring-ai-examples/tree/master/safety-settings).

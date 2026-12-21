@@ -19,7 +19,9 @@ image:
 
 ## Dedicated OCR/STT pipelines vs. native multimodal
 
-Traditional document and audio extraction pipelines flatten raw media into plain text before the LLM ever sees it. With receipts, flattening loses the visual row alignment between item names, quantities, and unit prices. With audio, flattening drops speaker cadence and pauses.
+Traditional document and audio extraction pipelines flatten raw media into plain text before the LLM ever sees it. With receipts, flattening loses the visual row alignment between item names, quantities, and unit prices. With audio, flattening drops speaker cadence, emphasis, and conversational turns. Once an upstream OCR or STT engine misreads a digit or proper noun, the downstream LLM has no way to recover the original signal, so errors compound silently into your database.
+
+Google Gemini's native multimodal models ingest image and audio binaries directly into attention. Once you normalize the inbound MIME type in a small wrapper, a single `generateContent` call parses the raw file straight into a strongly typed Kotlin DTO.
 
 ```mermaid
 flowchart TD
@@ -39,7 +41,7 @@ flowchart TD
 | High-volume unit cost | Lower at massive scale with self-hosted models | Higher per-minute audio or high-res image |
 | Payload size limit | Flexible streaming / chunking | 20 MB inline limit (File API needed above that) |
 
-**When not to use inline native multimodal**: Don't push multi-hour recordings or 4K video inline through Spring MVC—they exceed Gemini's 20 MB inline payload cap and tie up servlet memory. Also skip multimodal LLMs when you only need exact word-level timestamps with strict deterministic billing at millions of audio minutes per month; a dedicated streaming STT engine is cheaper and more predictable there.
+**When not to use inline native multimodal**: Don't push multi-hour recordings or 4K video inline through Spring MVC—they exceed Gemini's 20 MB inline payload cap and tie up servlet heap memory. Also skip multimodal LLMs when you only need exact word-level timestamps with strict deterministic billing at millions of audio minutes per month; a dedicated streaming STT engine is cheaper and more predictable there.
 
 ---
 
@@ -47,7 +49,9 @@ flowchart TD
 
 The complete runnable module is in [spring-ai-examples (multimodal)](https://github.com/cmsong111/spring-ai-examples/tree/master/multimodal).
 
-### build.gradle.kts
+### `build.gradle.kts`
+
+Add Spring Web, `spring-ai-starter-model-google-genai`, and `tools.jackson.module:jackson-module-kotlin` for Kotlin data class binding:
 
 ```kotlin
 plugins {
@@ -67,9 +71,9 @@ dependencies {
 }
 ```
 
-### application.yaml
+### `application.yaml`
 
-Gemini caps inline Base64 requests at 20 MB. Because Base64 inflates binary size by roughly 33%, a 15 MB raw upload expands right up to that 20 MB ceiling. Cap Spring's multipart upload limit at 15 MB so oversized files fail fast at the HTTP boundary:
+Gemini caps inline Base64 requests at 20 MB. Because Base64 inflates binary size by roughly 33%, a 15 MB raw upload expands right up to that 20 MB ceiling. Capping Spring's multipart upload limit at 15 MB forces oversized files to fail fast at the HTTP boundary before wasting bandwidth or heap memory on a doomed upstream request:
 
 ```yaml
 server:
@@ -95,14 +99,14 @@ spring:
 
 ## Normalizing MIME types with `MediaFile`
 
-Spring AI's `org.springframework.ai.content.Media` lets you attach binary payloads directly to a user message. In practice, browsers, curl, and mobile SDKs send non-canonical `Content-Type` headers that Gemini rejects with `400 INVALID_ARGUMENT: Unsupported MIME type`:
+Spring AI's `org.springframework.ai.content.Media` lets you attach binary payloads directly to a user message. In practice, browsers, `curl`, and mobile SDKs send non-canonical `Content-Type` headers that Gemini rejects with `400 INVALID_ARGUMENT: Unsupported MIME type`:
 
 - MP3 audio arrives as `audio/mpeg`, while Gemini expects `audio/mp3`.
 - WAV audio arrives as `audio/x-wav`, `audio/wave`, or `audio/vnd.wave`, while Gemini expects `audio/wav`.
 - JPEG images sometimes arrive as `image/jpg` instead of `image/jpeg`.
 - Generic clients send `application/octet-stream`, requiring fallback inference from the file extension.
 
-I wrapped validation and alias normalization inside a small `MediaFile` helper before constructing Spring AI's `Media`:
+I wrapped format validation and alias normalization inside a small `MediaFile` helper before constructing Spring AI's `Media`. That keeps MIME hygiene out of controllers and ensures invalid uploads never consume an outbound API call:
 
 ```kotlin
 package io.github.cmsong111.multimodal.support
@@ -184,11 +188,11 @@ _Figure 1. Inbound MIME normalization (`audio/mpeg` → `audio/mp3`) and `415 Un
 
 ## Receipt vision analysis and audio meeting summaries
 
-With `MediaFile` handling format hygiene, both vision and audio extraction follow the same `ChatClient` pattern: attach `.media(file.toMedia())` inside `.user { ... }` and bind the output with `.entity(...)` (or pair it with the native schema approach from [enforcing Gemini JSON output with Spring AI BeanOutputConverter](/en/posts/spring-ai-gemini-structured-output-json-schema/)).
+With `MediaFile` handling format hygiene, both vision and audio extraction follow the same `ChatClient` pattern: attach `.media(file.toMedia())` inside `.user { ... }` and bind the output with `.entity(...)` (or pair it with the provider-native schema approach from [enforcing Gemini JSON output with Spring AI BeanOutputConverter](/en/posts/spring-ai-gemini-structured-output-json-schema/) when you need strict enum and nested-object guarantees).
 
 ### Receipt DTO and service method
 
-`@JsonPropertyDescription` gives the model clear field-level hints for nullable timestamps and integer currency values:
+Adding `@field:JsonPropertyDescription` gives the model clear field-level hints for nullable timestamps and plain integer monetary amounts, reducing formatting drift:
 
 ```kotlin
 package io.github.cmsong111.multimodal.dto
@@ -247,7 +251,7 @@ fun analyzeReceipt(image: MediaFile): Receipt {
 
 ### Meeting audio DTO and service method
 
-For recorded meetings, Gemini processes the audio stream directly and returns structured summaries, decisions, and action items in one round trip:
+For recorded meetings, Gemini processes the audio stream directly—skipping separate transcription and chunking—and returns structured summaries, decisions, and action items in one round trip:
 
 ```kotlin
 package io.github.cmsong111.multimodal.dto
@@ -302,7 +306,7 @@ fun summarizeMeeting(audio: MediaFile): MeetingMinutes {
 
 ### Multipart controller
 
-Expose the endpoints with `@RequestPart` and map `UnsupportedMediaException` to `415 Unsupported Media Type`:
+Expose the endpoints with `@RequestPart` and map `UnsupportedMediaException` to `415 Unsupported Media Type` so clients get an actionable status code instead of a generic `500`:
 
 ```kotlin
 package io.github.cmsong111.multimodal.controller
@@ -362,7 +366,7 @@ I verified the module with mock unit tests (`FakeChatModel`) and live integratio
 ![Console output showing Spring AI Gemini multimodal receipt and audio tests passing](/assets/images/2026-04-16/multimodal-receipt-structured-output-pass.png)
 _Figure 2. Integration test console output confirming receipt image parsing and meeting audio summarization._
 
-Testing the `/api/multimodal/meeting` endpoint directly with `curl`:
+Testing the `/api/multimodal/meeting` endpoint directly with `curl` confirms the structured JSON contract end to end:
 
 ```bash
 curl -s -X POST -F "file=@multimodal/src/test/resources/samples/meeting.wav" \
@@ -374,22 +378,37 @@ _Figure 3. Structured `MeetingMinutes` JSON returned directly from an uploaded W
 
 ---
 
-## Payload sizing, cost control, and checklist
+## Payload sizing, input strategy, and checklist
 
-Sending raw binaries inline is fast to build, but production media uploads need three guardrails:
+Sending raw binaries inline is quick to wire up, but production media uploads need a clear boundary between inline attachments and the File API.
+
+### Choosing between inline `Media` and the Google AI File API
+
+| Criterion | Inline `Media` (Base64 `inlineData`) | Google AI File API (URI reference) |
+| :--- | :--- | :--- |
+| Request size limit | 20 MB total payload (~15 MB raw ceiling) | Large audio, video, and document files |
+| Base64 & heap overhead | ~33% size inflation held in JVM memory | Uploaded once; prompt sends only a short URI |
+| Multi-turn reuse | Must resend bytes on every follow-up call | Reuse the same file URI across prompts |
+| Integration complexity | Minimal (single `ChatClient` call) | Extra upload, polling, and cleanup lifecycle |
+| Best fit | Receipts, single photos, short voice memos | Long meetings, high-bitrate video, repeated Q&A |
 
 > Inline `Media` attachments are Base64-encoded into Gemini's `inlineData` field, adding ~33% overhead. Any raw upload larger than 15 MB risks hitting the 20 MB API limit and failing with `400 INVALID_ARGUMENT`. For long recordings or high-bitrate video, upload through the Google AI File API and pass the file URI instead.
 {: .prompt-warning }
 
-- **Downscale smartphone photos before sending**: A raw 4000×3000 receipt photo (~8 MB) doesn't read any better than a 1200–1600 px resized copy, but resizing cuts upload time and image token spend by more than 70%.
+- **Downscale smartphone photos before sending**: A raw 4000×3000 receipt photo (~8 MB) doesn't read any better than a 1200–1600 px resized copy, but resizing cuts upload time and image token spend substantially.
 - **Transcode audio to 16 kHz mono**: Speech understanding doesn't benefit from 48 kHz stereo WAV files. Converting to 16 kHz mono MP3 or Opus fits a full hour of audio under 10 MB so it stays within inline limits.
-- **Sanitize untrusted user uploads**: Validate actual MIME types (and consider magic-byte checks for public endpoints), and pair public multimodal endpoints with [Gemini safety settings and guardrails](/en/posts/spring-ai-gemini-safety-settings-guardrails/).
+- **Sanitize untrusted user uploads**: Validate actual MIME types (and add magic-byte checks for public endpoints), and pair public multimodal endpoints with [Gemini safety settings and guardrails](/en/posts/spring-ai-gemini-safety-settings-guardrails/).
 
 ### Pre-deploy checklist
 
 - [ ] Cap `spring.servlet.multipart.max-file-size` at 15 MB for inline Gemini `Media` calls.
 - [ ] Normalize browser and OS MIME aliases (`audio/mpeg` → `audio/mp3`, `image/jpg` → `image/jpeg`) before calling Gemini.
 - [ ] Resize large receipt images (1200–1600 px longest edge) and downsample audio to 16 kHz mono to cut latency and tokens.
-- [ ] Switch to the Google AI File API whenever raw files can exceed 15 MB.
+- [ ] Return `415 Unsupported Media Type` on unsupported formats and route files over 15 MB to the Google AI File API.
+
+### References
+
+{% linkpreview "https://docs.spring.io/spring-ai/reference/api/multimodality.html" %}
+{% linkpreview "https://ai.google.dev/gemini-api/docs/audio" %}
 
 > The complete source code for this walkthrough is in [cmsong111/spring-ai-examples/multimodal](https://github.com/cmsong111/spring-ai-examples/tree/master/multimodal).

@@ -6,7 +6,7 @@ tags: [spring-boot, spring-ai, mcp, ai]
 alt_url: /posts/spring-ai-mcp/
 ---
 
-> For a newer guide covering both STDIO and Streamable HTTP transports, see [Building a Spring Boot MCP server with STDIO and Streamable HTTP](/en/posts/spring-ai-mcp-server-stdio-webmvc/).
+> For Spring AI 2.0.1's `@McpTool`/`@McpResource` annotations across STDIO and Streamable HTTP, see [Building a Spring Boot MCP server with STDIO and Streamable HTTP](/en/posts/spring-ai-mcp-server-stdio-webmvc/). For the newer **MCP 2026-07-28 specification and Spring AI 2.1 Session API / Stateless MCP changes**, see [Migrating to Spring AI 2.1 Session API and Stateless MCP](/en/posts/spring-ai-2-1-session-api-stateless-mcp-migration/).
 {: .prompt-info }
 
 > I built a small Spring AI Model Context Protocol (MCP) server over STDIO to expose article CRUD operations as callable LLM tools. This post walks through the Kotlin tool registration, STDIO configuration, JAR packaging, and verification from an MCP client.
@@ -25,7 +25,7 @@ STDIO works well for local developer tools because the MCP host spawns your Spri
 
 **When not to use STDIO**: Skip STDIO if multiple users need to share one server instance, if the server must run inside a remote Kubernetes cluster, or if JVM cold-start latency (1–3 seconds per spawned process) hurts your workflow. In those cases, run a persistent HTTP MCP server instead.
 
-## Prerequisites and project setup
+## Prerequisites and how Spring AI wires @Tool
 
 To follow along, you need:
 
@@ -33,7 +33,7 @@ To follow along, you need:
 - Spring AI MCP server dependencies on the classpath (providing `ToolCallbackProvider`, `MethodToolCallbackProvider`, and `@Tool`)
 - A local MCP-compatible host (such as Claude Desktop or an IDE client) that can launch a STDIO server from a JSON config file
 
-Under the hood, Spring AI scans any `ToolCallbackProvider` bean at startup, inspects methods annotated with `@Tool`, generates JSON Schema definitions for their parameters via Jackson, and registers them in the MCP `tools/list` response. When the model decides to call a tool, the MCP server deserializes the JSON arguments, invokes your Spring bean method, and serializes the return value back over `stdout`.
+Under the hood, Spring AI's MCP auto-configuration scans every `ToolCallbackProvider` bean at startup, inspects methods annotated with `@Tool`, generates JSON Schema definitions for their parameters via Jackson, and registers them in the MCP `tools/list` response. When the model decides to call a tool, the MCP server reads the JSON-RPC request from `stdin`, deserializes the arguments into your method's parameter types, invokes the Spring bean method, and writes the serialized result back over `stdout`. In this walkthrough, we expose five article CRUD operations as callable tools.
 
 ## Exposing tools with ToolCallbackProvider and @Tool
 
@@ -137,7 +137,7 @@ data class ArticleCreateForm(
 )
 ```
 
-Using `@field:JsonPropertyDescription` also enriches the generated JSON Schema, which helps the LLM pass well-formatted arguments on the first try.
+Using `@field:JsonPropertyDescription` also enriches the generated JSON Schema, which helps the LLM pass well-formatted arguments on the first try. Adding `@JsonIgnoreProperties(ignoreUnknown = true)` prevents deserialization failures if a model includes an extra key that isn't declared on your DTO.
 
 ## Configuring STDIO transport and building the JAR
 
@@ -186,7 +186,7 @@ Then register the JAR in your MCP client configuration file (for example, `mcp-c
 }
 ```
 
-With this config in place, the MCP host spawns the JAR as a child process and communicates over standard input and output.
+With this config in place, the MCP host spawns the JAR as a child process and communicates over standard input and output. If your host runs from a different working directory than your project root, replace the relative `./spring-mcp-example-0.0.1-SNAPSHOT.jar` path with an absolute path so the `java -jar` invocation always finds the artifact.
 
 ## Verifying tool calls from an MCP client
 
@@ -210,15 +210,26 @@ Finally, listing articles again confirmed the record was removed:
 ![Confirming article deletion via MCP](/assets/images/2025-11-03/screenshot_3.png)
 _Figure 4. Confirming deletion by calling listArticles after deleteArticle._
 
-## Production caveats and references
+## Upgrading to Spring AI 2.x, caveats, and checklist
 
-Before turning a local STDIO prototype into a daily tool, run through this quick checklist:
+When extending this early Spring AI 1.x STDIO prototype to **Spring AI 2.0.1** or **Spring AI 2.1 (MCP 2026-07-28)**, keep these architecture changes and operational guardrails in mind:
 
-- **Keep `stdout` clean**: Set `spring.main.banner-mode: off` and disable console logging, or redirect logs to `stderr`/files so JSON-RPC frames stay valid.
-- **Provide default values on Kotlin DTOs**: Give every `@Tool` input field a default value (or verify `jackson-module-kotlin` is active on the MCP `ObjectMapper`) to prevent deserialization errors.
-- **Guard destructive tools**: `deleteArticle` executes immediately once approved; add confirmation prompts or soft-delete logic if the database holds real data.
-- **Use absolute JAR paths in client configs**: Relative paths like `./spring-mcp-example-0.0.1-SNAPSHOT.jar` break when the host launches from a different working directory.
-- **Upgrading to Spring AI 2.0.1**: Newer releases split transports into `spring-ai-starter-mcp-server` (STDIO) and `spring-ai-starter-mcp-server-webmvc` (Streamable HTTP) and introduce `@McpTool` and `@McpResource`. See [Building a Spring Boot MCP server with STDIO and Streamable HTTP](/en/posts/spring-ai-mcp-server-stdio-webmvc/) and [Spring AI MCP client architecture](/en/posts/spring-ai-mcp-client-architecture/).
+- **Dedicated transport starters and `@McpTool`**: Spring AI 2.0.1 splits transports into `spring-ai-starter-mcp-server` (STDIO) and `spring-ai-starter-mcp-server-webmvc` (Streamable HTTP) and introduces `@McpTool` and `@McpResource` annotations.
+- **MCP 2026-07-28 and Stateless MCP**: Spring AI 2.1 updates session handling and Stateless MCP transport behavior. If you're deploying shared HTTP MCP endpoints, follow [Migrating to Spring AI 2.1 Session API and Stateless MCP](/en/posts/spring-ai-2-1-session-api-stateless-mcp-migration/).
+- **Keep `stdout` strictly for JSON-RPC**: Set `spring.main.banner-mode: off` and disable console logging, or route logs to `stderr`/files. Even one stray `println()` breaks framing and drops the client connection.
+- **Guard destructive tools**: `deleteArticle` executes immediately once the user approves the tool call. Back real databases with soft deletes, role checks, or explicit confirmation arguments.
+
+### Pre-deploy checklist
+
+- [ ] Verify `spring.main.banner-mode: off` and Logback/console settings keep `stdout` completely free of non-JSON-RPC logs.
+- [ ] Give every Kotlin `@Tool` DTO property a default value (or confirm `jackson-module-kotlin` is active on the MCP `ObjectMapper`) to avoid deserialization failures.
+- [ ] Use an absolute JAR path in `mcp-config.json` and confirm the `java` binary on `PATH` matches your target JDK version.
+- [ ] Protect destructive methods (`delete*`, `update*`) with soft deletes, authorization checks, or audit logging before pointing at real data.
+
+Related follow-up guides:
+- [Building a Spring Boot MCP server with STDIO and Streamable HTTP](/en/posts/spring-ai-mcp-server-stdio-webmvc/)
+- [Spring AI MCP client architecture](/en/posts/spring-ai-mcp-client-architecture/)
+- [Migrating to Spring AI 2.1 Session API and Stateless MCP](/en/posts/spring-ai-2-1-session-api-stateless-mcp-migration/)
 
 Official docs and the full sample repository:
 

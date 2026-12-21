@@ -37,49 +37,34 @@ In a legal data service, publishing even one fabricated ruling destroys trust. I
 
 ---
 
-## Two-stage ground truth architecture
+## Two-stage ground truth architecture and layer trade-offs
 
 The pipeline separates **Stage 1 (deterministic server normalization)** from **Stage 2 (exact 3-tuple cross-check against the official public Open API)**:
 
 ```mermaid
 flowchart TD
-    A["Gemini search + JSON structuring"] --> B["Stage 1: Server rules (DiscoveryRules)"]
-
-    subgraph S1["Stage 1: Deterministic normalization"]
-        B --> B1{"Source in groundingChunks?"}
-        B1 -->|"Unverified URL"| R1["Drop source / reject candidate"]
-        B1 -->|"Verified"| B2{"Case number bounded in text?"}
-        B2 -->|"Missing in text"| R2["Set caseNumber = null"]
-        B2 -->|"Present"| B3["Normalize court alias & branch"]
-        B3 --> B4["Verify ruling date & build dedup key"]
-    end
-
-    B4 --> C[("DB: JudgmentDiscovery (NEW / AWAITING_SOURCE)")]
-    C --> D["Stage 2: Public API verifier (DiscoveryVerifier)"]
-
-    subgraph S2["Stage 2: Official API cross-check"]
-        D --> D1["LawPrecedentClient.list(caseNumber)"]
-        D1 --> D2{"Exact 3-tuple match?"}
-        D2 -->|"1 exact match"| D3{"Supported JSON source?"}
-        D3 -->|"Supported"| V["Transition to VERIFIED (lock precSerial)"]
-        D3 -->|"HTML-only source"| RV["Transition to NEEDS_REVIEW"]
-        D2 -->|"0 matches"| AW["AWAITING_SOURCE (retry 14 days)"]
-        D2 -->|"Mismatch or >1 match"| RV
-    end
-
-    V --> H["Admin review & approval (HITL)"]
-    H --> IMP["Import official full text into raw_judgments"]
+    A["Gemini web search + JSON extraction"] --> B["Stage 1: Server rules (DiscoveryRules)"]
+    B --> C[("Staging DB (NEW / AWAITING_SOURCE)")]
+    C --> D["Stage 2: Public API 3-tuple check (DiscoveryVerifier)"]
+    D -->|"1 exact match"| E["VERIFIED + Admin approval (HITL)"]
+    D -->|"0 matches / mismatch"| F["AWAITING_SOURCE (14d retry) or NEEDS_REVIEW"]
+    E --> G["Import official full text (raw_judgments)"]
 ```
 
-### Core design rules and trade-offs
+### Verification layers, coverage, and limits
 
-| Matching strategy | Precision | Recall | Right for legal ground truth? |
+No single guardrail catches every failure mode. Splitting the pipeline into explicit layers makes it clear what each check blocks and what still leaks through:
+
+| Verification layer | Failure modes blocked | Remaining limits | Production role |
 | :--- | :--- | :--- | :--- |
-| Embedding / cosine similarity | Low | High | No — confuses 1st-instance, appeal, and Supreme Court rulings |
-| Case number only | Medium | High | No — docket prefixes can collide across courts or partial queries |
-| Exact 3-tuple (case number + court + ruling date) | 100% | Controlled via 14-day retry | Yes — isolates the exact official record |
+| **Search Grounding alone** | Outdated training-cutoff gaps on recent rulings | Still invents case numbers, mixes report vs. ruling dates, and fabricates URLs | Untrusted lead discovery only |
+| **Stage 1: Server rules (`DiscoveryRules`)** | Unverified URLs, case numbers/dates absent from text, court-name aliases | Cannot catch typos or factual errors written in the news article itself | Mandatory pre-persistence filter |
+| **Stage 2: Public API 3-tuple check** | Court-level confusion, nonexistent rulings, substring collisions, HTML-only feeds | Official portal lag (days to 2 weeks); pagination cap on broad queries | Authoritative ground-truth gate |
+| **HITL (Admin review & edit)** | Article typos, duplicate candidates, records still missing after 14 days | Requires operator bandwidth; slightly lower full-auto rate | Essential safety net for high-trust data |
 
-**When not to enforce strict 3-tuple blocking**: If you're building an exploratory research assistant or internal news digest where approximate matches are acceptable, strict 3-tuple rejection will feel overly rigid. Use it only when your system writes into a canonical, authoritative datastore where a false positive costs far more than a delayed import.
+### When not to enforce strict 3-tuple blocking
+
+If you're building an exploratory research assistant or internal news digest where approximate matches are acceptable, strict 3-tuple rejection will feel overly rigid. Use it only when your system writes into a canonical, authoritative datastore where a single false positive costs far more than a delayed import.
 
 ---
 
@@ -406,7 +391,7 @@ _Figure 3. Candidate detail screen in VERIFIED state after passing the 3-tuple A
 
 ---
 
-## Unit tests and production checklist
+## Unit tests, production pitfalls, and checklist
 
 Because Stage 1 is pure Kotlin with no external dependencies, every boundary edge case runs in milliseconds under JUnit 5:
 
@@ -457,9 +442,19 @@ class DiscoveryRulesTest {
 }
 ```
 
+> **Operational pitfall: Substring pagination and duplicate candidate races**:
+> The public precedent API treats the case-number query parameter as a substring match. Short docket numbers (like `2026CR1`) can return hundreds of rows where the exact match sits past page 1, so you must paginate up to a hard `MAX_PAGES` cap and route overflows to `NEEDS_REVIEW`. Likewise, two different news articles can converge on the same official `precSerial`; always check for existing `VERIFIED` or `IMPORTED` rows before transitioning a candidate.
+{: .prompt-warning }
+
 ### Production checklist
 
-- **Split discovery from verification**: Let the LLM read unstructured news and propose candidates, but validate every identifier with deterministic regexes and official APIs.
-- **Quarantine candidates in a staging table**: Never write LLM-extracted rows directly into your public table (`judgments`). Stage them in `judgment_discoveries` until ground truth confirms them.
-- **Account for publication lag**: Build an `AWAITING_SOURCE` retry state with a clear expiry window instead of discarding leads that haven't hit the upstream API yet.
-- **Route the ambiguous 1% to humans**: Trying to auto-resolve every typo, duplicate, or HTML-only source in code creates fragile heuristics. A simple `NEEDS_REVIEW` queue with a manual edit button keeps data quality at 100%.
+- [ ] **Split discovery from verification**: Let the LLM read unstructured news and propose candidates, but validate every identifier with deterministic regexes and official APIs.
+- [ ] **Quarantine candidates in a staging table**: Never write LLM-extracted rows directly into your public table (`judgments`). Stage them in `judgment_discoveries` until ground truth confirms them.
+- [ ] **Account for publication lag**: Build an `AWAITING_SOURCE` retry state with a clear expiry window instead of discarding leads that haven't hit the upstream API yet.
+- [ ] **Route the ambiguous 1% to humans**: Trying to auto-resolve every typo, duplicate, or HTML-only source in code creates fragile heuristics. A simple `NEEDS_REVIEW` queue with a manual edit button keeps data quality clean.
+
+### References
+
+{% linkpreview "https://ai.google.dev/gemini-api/docs/google-search" %}
+
+{% linkpreview "https://ai.google.dev/gemini-api/docs/structured-output" %}

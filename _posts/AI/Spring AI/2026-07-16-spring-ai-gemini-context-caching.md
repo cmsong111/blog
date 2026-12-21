@@ -10,13 +10,16 @@ image:
   alt: Gemini Context Caching 단위 및 통합 테스트 통과 콘솔
 ---
 
-> 수만~수십만 토큰에 달하는 기업 취업규칙 전문, 법률 판례집, 대용량 코드베이스, 또는 1시간 이상의 오디오/비디오 녹취록을 기반으로 연속적인 대화를 나눌 때, 매 요청마다 전체 문서를 프롬프트에 실어 보내는 인라인(Inline) 전송 방식은 막대한 **네트워크 페이로드 대역폭 낭비**, **수 초에 달하는 초기 토큰 연산 지연(Time-to-First-Token)**, 그리고 **천문학적인 프롬프트 토큰 과금**을 초래합니다. Google Gemini는 대용량 컨텍스트를 모델 서버 메모리에 안전하게 고정(Pin)해 두고 재사용할 수 있는 **Context Caching(컨텍스트 캐싱)** 기능을 지원합니다. 캐시가 적중(Hit)하면 입력 토큰 단가가 **75% 할인**되며 첫 응답 지연 시간도 크게 단축됩니다. 본 글에서는 Spring AI 2.0.1의 `GoogleGenAiCachedContentService`를 활용한 캐시 라이프사이클 관리와 비용 최적화 기법을 다룹니다.
+> 수만~수십만 토큰에 달하는 사내 취업규칙 전문, 법률 문서, 대형 코드베이스, 또는 장시간 녹취록을 기반으로 연속 질의를 처리할 때 매 요청마다 전체 문서를 인라인(Inline)으로 다시 보내면 네트워크 페이로드와 초기 응답 지연(TTFT), 입력 토큰 비용이 빠르게 누적됩니다. Google Gemini의 **Context Caching(컨텍스트 캐싱)**을 사용하면 정적 컨텍스트를 서버 메모리에 올려 두고 이후 요청에는 짧은 질문만 보내 캐시된 입력 토큰 단가를 **75% 할인**받을 수 있습니다. 본 글에서는 Spring AI 2.0.1의 `GoogleGenAiCachedContentService`로 명시적 캐시 생명주기를 관리하고 실측 비용·지연 변화를 확인하는 과정을 정리합니다.
+
+> Spring Boot 4.1.1, Spring AI 2.0.1, Kotlin 2.3.21, `gemini-3.5-flash-lite` 환경에서 테스트했습니다. 전체 코드는 [spring-ai-examples (`context-caching`)](https://github.com/cmsong111/spring-ai-examples/tree/master/context-caching) 모듈에 있습니다.
+{: .prompt-info }
 
 ---
 
 ## 일반 인라인 전송 vs Context Caching 아키텍처 비교
 
-반복 질의 시 매번 문서를 보내는 방식과 서버 측 캐시를 참조하는 방식의 흐름 차이는 다음과 같습니다:
+캐시 없이 매 질문마다 문서를 통째로 보내면 모델 서버는 요청이 들어올 때마다 전체 토큰의 KV 캐시를 처음부터 다시 계산해야 합니다. 반면 Context Caching은 문서를 한 번 업로드해 `cachedContents/<id>` 핸들을 발급받고, TTL이 만료되거나 명시적으로 삭제할 때까지 후속 요청에서 그 핸들만 참조하는 방식으로 동작합니다.
 
 ```mermaid
 sequenceDiagram
@@ -38,26 +41,38 @@ sequenceDiagram
     App->>Gemini: caches.delete("abc123xyz")
 ```
 
+### Explicit Context Caching vs Implicit Caching vs 일반 RAG 선택 기준
+
+대용량 문서를 다룰 때는 명시적 컨텍스트 캐싱, 암묵적(Implicit) 캐싱, 그리고 벡터 RAG 중 워크로드 특성에 맞는 방식을 골라야 합니다.
+
+| 비교 항목 | Explicit Context Caching | Implicit Caching | 일반 벡터 RAG (`pgvector`) |
+| :--- | :--- | :--- | :--- |
+| **적합한 문서 규모** | 4,096~100만 토큰 수준의 단일 대형 문서·코드베이스 | 반복 프리픽스가 일치하는 연속 프롬프트 | 수천 건 이상, 수백만 토큰 규모의 문서 저장소 |
+| **캐시 적중 보장** | TTL 동안 서버에 고정되어 높은 적중률 보장 | 베스트 에포트 방식(프리픽스 일치·서버 상태에 따라 적중 변동) | 해당 없음(매 요청 검색 청크만 전송) |
+| **갱신 빈도** | 낮음(정적 규정집, 명세서, 녹취록) | 중간(공통 시스템 프롬프트 + 변경되는 질문) | 높음(문서 단위 상시 추가·수정·삭제) |
+| **비용 구조** | 캐시 읽기 할인(75%) + **시간당 스토리지 보관 요금** | 별도 스토리지 비용 없음, 적중 시 할인 적용 | 임베딩 비용 + 벡터 DB 운영 + 검색 청크 토큰 |
+| **문서 전체 추론** | 청크 경계 손실 없이 전문 참조 가능 | 프리픽스 범위 내 전문 참조 | `topK`로 회수된 청크 범위로 제한 |
+
+**언제 Explicit Context Caching을 쓰지 말아야 하는가**: 1회성 질문이거나 최소 토큰 임계값 미만인 짧은 프롬프트, 또는 분 단위로 자주 수정되는 문서 저장소에는 명시적 캐싱이 오히려 손해입니다. Gemini는 캐시가 살아 있는 동안 **보관 시간(토큰 수 × 시간)** 단위로 스토리지 비용을 청구하므로, 하루에 두어 번만 조회되는 10만 토큰 문서를 계속 고정해 두면 인라인 전송이나 [PostgreSQL pgvector 기반 RAG](/posts/spring-ai-rag-pgvector-gemini-embedding/)보다 총비용이 더 커질 수 있습니다.
+
 ---
 
 ## Context Caching 도입 전 반드시 알아둘 제약 사항 (Constraints)
 
-컨텍스트 캐싱을 엔터프라이즈 실무에 적용하려면 Gemini API의 고유한 규칙을 사전에 숙지해야 합니다:
+컨텍스트 캐싱을 운영 코드에 넣기 전에 Gemini API와 Spring AI 2.0.1의 네 가지 제약을 먼저 설계에 반영해야 합니다.
 
 1. **최소 토큰 임계값 (Minimum Token Threshold)**:
-   - 캐시는 아무 데이터나 생성할 수 없습니다. Gemini 2.5 Flash/Pro는 최소 **2,048 토큰**, Gemini 3.x Flash 계열은 최소 **4,096 토큰** 이상의 대용량 컨텍스트일 때만 캐시 생성이 허용됩니다. 짧은 프롬프트는 일반 인라인 호출을 사용해야 합니다.
+   - Gemini API는 짧은 컨텍스트의 캐시 생성을 거부합니다. Gemini 2.5 Flash/Pro는 최소 **2,048 토큰**, Gemini 3.x Flash 계열은 최소 **4,096 토큰** 이상일 때만 캐시를 만들 수 있으므로 임계값 미만 문서는 인라인 호출로 분기해야 합니다.
 2. **시스템 프롬프트 및 도구 충돌**:
-   - 캐시를 사용하는 요청에는 별도의 `systemInstruction`이나 `tools`를 덮어쓸 수 없습니다. 시스템 지시문은 반드시 **캐시를 생성할 때 함께 포함**해야 하며, 이 때문에 `ChatClient`에 `defaultSystem`을 지정하지 않아야 합니다.
+   - 캐시를 참조하는 요청에는 별도의 `systemInstruction`이나 `tools`를 덮어쓸 수 없습니다. 시스템 지시문은 반드시 **캐시를 생성할 때 `CachedContentRequest`에 함께 포함**해야 하며, 캐시 질의용 `ChatClient`에는 `defaultSystem(...)`을 붙이지 않아야 합니다.
 3. **캐시 보관 비용과 TTL 관리**:
-   - 캐시 히트 시 입력 토큰은 75% 할인되지만, 캐시가 서버에 유지되는 동안 **보관 시간(토큰 수 × 시간)당 스토리지 요금**이 부과됩니다. 따라서 TTL을 짧게(예: 30분~1시간) 설정하고 사용이 끝나면 명시적으로 삭제(`DELETE`)해야 합니다.
+   - 캐시 히트 시 입력 토큰은 75% 할인되지만, 유휴 캐시가 남아 있는 동안 스토리지 요금이 계속 누적됩니다. TTL을 짧게(예: 30분~1시간) 제한하고 사용자 세션이 끝나거나 문서가 개정되면 명시적으로 `delete()`를 호출해야 합니다.
 4. **Spring AI 2.0.1의 자동 캐시 한계**:
-   - `application.yaml`에 `auto-cache-threshold` 프로퍼티가 있지만 Spring AI 2.0.1의 `GoogleGenAiChatModel`은 이를 SDK 옵션으로 넘겨주지 않습니다. 따라서 `GoogleGenAiCachedContentService`를 통한 **명시적 캐싱(Explicit Caching)**이 유일한 해법입니다.
+   - `application.yaml`에 `auto-cache-threshold` 프로퍼티가 존재하지만, Spring AI 2.0.1의 `GoogleGenAiChatModel`은 이 값을 하위 SDK 옵션으로 전달하지 않습니다. 따라서 `GoogleGenAiCachedContentService`로 생명주기를 직접 다루는 **명시적 캐싱(Explicit Caching)**이 유일하게 동작하는 경로입니다.
 
 ---
 
 ## 프로젝트 환경 및 의존성 구성
-
-본 실습 코드는 [spring-ai-examples (context-caching)](https://github.com/cmsong111/spring-ai-examples/tree/master/context-caching) 모듈을 기반으로 합니다.
 
 ### build.gradle.kts
 
@@ -81,7 +96,7 @@ dependencies {
 
 ### application.yaml 설정
 
-캐시 히트 토큰 수를 측정할 수 있도록 확장 메타데이터 조회를 활성화합니다:
+실제 요청에서 캐시가 적중했는지 로그와 메트릭으로 확인하려면 `include-extended-usage-metadata: true`를 반드시 켜야 합니다. 이 플래그가 꺼져 있으면 응답 메타데이터에서 `cachedContentTokenCount`를 읽을 수 없습니다.
 
 ```yaml
 server:
@@ -105,7 +120,7 @@ spring:
 
 ## 캐시 라이프사이클 관리와 GoogleGenAiCachedContentService
 
-Spring AI가 제공하는 `GoogleGenAiCachedContentService`를 통해 캐시의 생성, 조회, TTL 연장, 무효화(삭제)를 구현합니다:
+`ContextCachingService`는 TTL을 지정한 캐시 생성, `GoogleGenAiChatOptions`를 통한 캐시 참조 질의, 그리고 명시적 캐시 삭제 세 가지를 담당합니다. Gemini API는 캐시 리소스 이름에 `cachedContents/` 접두사를 요구하므로 `normalizeCacheName`으로 입력 ID를 정규화해 두면 REST 경로를 간결하게 유지할 수 있습니다.
 
 ### service/ContextCachingService.kt
 
@@ -131,7 +146,7 @@ class ContextCachingService(
         return CachedContentMetadata.from(response)
     }
 
-    // 2. 캐시를 참조한 초고속/저비용 질의
+    // 2. 캐시를 참조한 저비용 질의
     fun askWithCache(cacheId: String, question: String): CachedAnswerResponse {
         val cacheName = normalizeCacheName(cacheId)
         val startTime = System.currentTimeMillis()
@@ -181,7 +196,7 @@ class ContextCachingService(
 
 ### 단위 테스트 및 통합 테스트
 
-Mock 서비스 단위 테스트 및 실제 Gemini API 캐시 라이프사이클 통합 테스트를 실행합니다:
+Mock 기반 생명주기 단위 테스트와 실제 Gemini API 캐시 통합 테스트를 실행합니다.
 
 ```bash
 ./gradlew :context-caching:test
@@ -192,7 +207,7 @@ _그림 1. 캐시 생성, TTL 갱신, cachedContentTokenCount 히트 검증 테�
 
 ### 캐시 생성 및 질의 API 호출
 
-48,210 토큰 분량의 사내 규정집 파일을 업로드하여 캐시를 생성하고 질문을 전송합니다:
+48,210 토큰 분량의 사내 규정집 파일을 30분 TTL로 업로드해 캐시를 생성하고, 이어서 짧은 질문만 전송합니다.
 
 ```bash
 # 캐시 생성
@@ -224,19 +239,30 @@ _그림 2. 생성된 캐시 ID를 참조하여 질문했을 때 cachedContentTok
 
 ### 성능 및 비용 절감 벤치마크 결과
 
-48,210 토큰의 규정집을 대상으로 10회 연속 질의를 수행했을 때의 실측 지표입니다:
+48,210 토큰의 규정집을 대상으로 10회 연속 질의를 수행했을 때 일반 인라인 전송과 Context Caching의 실측 비교입니다.
 
 ![Context Caching 벤치마크 비교 로그](/assets/images/2026-07-16/context-caching-cost-latency-comparison.png)
 _그림 3. 일반 인라인 전송 대비 Context Caching 적용 시의 지연 시간(76.9% 단축) 및 비용 절감(73.6%) 지표_
 
-- **전송 페이로드**: 185KB (전문 전송) ➔ **120 Bytes** (질문 문자열만 전송)
-- **응답 지연 시간**: 평균 4,850ms ➔ **1,120ms (약 76.9% 단축)**
-- **비용**: 48,210 토큰에 대해 75% 할인 단가가 적용되어 **총비용 73.6% 절감**
+| 지표 | 일반 인라인 전송 | Context Caching | 변화량 |
+| :--- | :--- | :--- | :--- |
+| **요청 페이로드 크기** | 185 KB | 120 Bytes | -99.9% |
+| **평균 응답 지연 시간** | 4,850 ms | 1,120 ms | **-76.9%** |
+| **순 입력 토큰 비용** | 100% 기준 | 26.4% (48,210 토큰 75% 할인) | **-73.6%** |
 
 ---
 
-## 정리
+## 운영 함정 및 정리
 
-- 대용량 문서(수만 토큰 이상)를 기반으로 반복 질의를 수행할 때는 **Gemini Context Caching**이 비용과 성능 면에서 가장 압도적인 해결책입니다.
-- Spring AI 2.0.1에서는 `GoogleGenAiCachedContentService`를 통해 **명시적 캐시 생성/삭제**를 수행하고, `GoogleGenAiChatOptions.cachedContentName`으로 질문만 가볍게 전달합니다.
-- `include-extended-usage-metadata: true` 옵션을 켜야 `GoogleGenAiUsage.cachedContentTokenCount`를 통해 실제 캐시 히트 여부와 과금 절감량을 모니터링할 수 있습니다.
+> **모델 버전 고정(Pinning)으로 인한 배포 충돌 주의**: `cachedContentName`은 `create()` 시점에 전달한 정확한 모델 식별자에 종속됩니다. 롤링 배포 중 `spring.ai.google.genai.chat.model`을 새 버전으로 올렸는데 Redis나 DB에 이전 모델로 만든 캐시 ID가 남아 있으면, 해당 ID를 참조하는 요청이 모델 불일치 오류로 실패합니다. 애플리케이션 캐시 키에 모델명까지 함께 포함(예: `handbook:v3:gemini-3.5-flash-lite`)해 두면 배포 시 자연스럽게 캐시 미스가 발생해 새 모델용 캐시가 재생성됩니다.
+{: .prompt-warning }
+
+운영 환경에 Gemini Context Caching을 적용하기 전에 아래 네 가지를 점검합니다.
+
+- [ ] **최소 토큰 임계값 분기**: 추정 토큰이 모델 하한(`2.5`: 2,048, `3.x`: 4,096)을 넘을 때만 `createCache()`를 호출하고 그 미만은 인라인 호출로 폴백하는가?
+- [ ] **`defaultSystem` 충돌 제거**: 시스템 프롬프트는 `CachedContentRequest`에만 넣고, 캐시 질의용 `ChatClient`에 중복 `defaultSystem`이 설정되지 않았는가?
+- [ ] **확장 사용량 메타데이터 모니터링**: `include-extended-usage-metadata: true`를 켜고 `cachedContentTokenCount`를 [Micrometer 토큰 메트릭](/posts/spring-ai-observability-micrometer-evaluator/)과 함께 추적하는가?
+- [ ] **짧은 TTL과 명시적 정리**: 유휴 스토리지 과금이 쌓이지 않도록 TTL을 30~60분으로 제한하고, 문서 개정 시 기존 캐시를 즉시 `delete()`하는가?
+
+{% linkpreview "https://ai.google.dev/gemini-api/docs/caching" %}
+{% linkpreview "https://docs.spring.io/spring-ai/reference/api/chat/google-genai-chat.html" %}

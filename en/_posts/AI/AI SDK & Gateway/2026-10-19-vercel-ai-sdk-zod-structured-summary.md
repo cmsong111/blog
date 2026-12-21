@@ -10,29 +10,48 @@ alt_url: /posts/vercel-ai-sdk-zod-structured-summary/
 
 ## Decide when a classification can be saved
 
-A support dashboard asks the model to classify one ticket. The result carries a `ticketId` and a `category`. The allowed categories are `billing` and `technical`. Staff can see a preview while generation proceeds. The app saves the classification after it checks the completed response.
+A support dashboard asks the model to classify one ticket. The result carries a `ticketId` and a `category`, where the allowed categories are `billing` and `technical`. Staff can see a preview while generation proceeds, and the app saves the classification only after it verifies the completed response.
 
-Consider a preview whose category is `bil`. Showing those characters tells the operator something is arriving. Assigning the ticket to a team at that point gives an unfinished string operational meaning. Even a completed response can point at the wrong ticket. If the app submitted `T-42` and got `T-99` back, both IDs fit the same format. The application needs enough context to decide whether the response belongs to the request.
+What you can safely show in a live preview is different from what you can commit to a database. Consider a preview whose category is `bil`. Showing those characters tells the operator that output is arriving, yet routing the ticket based on an unfinished string sends a billing inquiry down the wrong queue. Even a completed, schema-valid response can point at the wrong record: if the app submitted `T-42` and the model returned `T-99`, both IDs match the same regex pattern. Your application code still needs to check that the response belongs to the original request.
 
-Those decisions happen at three points in the example.
+Those checks happen at three distinct boundaries in the example:
 
-| Stage | What it can establish | Next action |
-| --- | --- | --- |
-| `partialOutputStream` | A value can be recovered from the JSON so far | Update the preview |
-| `await result.output` | The complete response parses and passes the Zod schema | Hand the object to the application's check |
-| Application check | The returned ticket matches the source ticket | Save the classification |
+| Stage | What it establishes | Next action on pass | Behavior on failure |
+| :--- | :--- | :--- | :--- |
+| `partialOutputStream` | A value can be recovered from the JSON received so far | Update the live preview | Never write; wait for final output |
+| `await result.output` | The complete response parses and passes the Zod schema | Hand the object to the domain check | Reject with `NoObjectGeneratedError` |
+| Application check | The returned `ticketId` matches the source ticket | Save the classification | Throw `TicketMismatchError` and skip write |
+
+### When not to stream structured objects
+
+You don't need `streamText` and `partialOutputStream` for every structured-output workflow. In background batch jobs, webhook handlers, or queue workers where no human watches the output arrive, streaming partial objects adds state-management complexity with zero UX benefit. Use a single non-streaming call (`generateText` with `Output.object`) so retries, logging, and error handling stay straightforward. Reserve structured streaming for interactive screens where perceived latency matters—and only when the UI clearly separates a live preview from a committed result.
+
+| Approach | Perceived latency | UI state complexity | Best fit |
+| :--- | :--- | :--- | :--- |
+| `streamText` + `Output.object` | Fast first preview | Higher (must separate draft vs saved) | Interactive triage dashboards and live editors |
+| `generateText` + `Output.object` | Waits for full JSON | Low (single resolved object or error) | Batch jobs, webhooks, background queue workers |
+| Unstructured text + regex parsing | Fast token stream | Medium (fragile extraction) | Prototyping only; avoid for database writes |
+
+In the local reproduction below, `maxRetries: 0` is set intentionally so each malformed or truncated fixture surfaces immediately without hiding behind SDK retry loops. In production, keep transport retries enabled for transient 5xx responses while handling schema or truncation errors explicitly.
+
+---
 
 ## Follow the two JSON parsing paths
 
-The example passes `Output.object({ schema })` to `streamText`. As the text accumulates, the partial-output parser tries to recover a JSON value from it. It can yield a value before the model closes the current string or object. The final-output parser expects complete JSON. It parses the final string, then validates the resulting value against the schema. A failure in either part rejects `result.output`. [Parsing implementation in AI SDK 7.0.187](https://github.com/vercel/ai/blob/2052b77ab22e6a6f86389752557e260db939d152/packages/ai/src/generate-text/output.ts)
+Passing `Output.object({ schema })` to `streamText` activates two separate parsing paths inside AI SDK:
 
-Providers that support structured generation can use a schema to guide the generation itself. The [Gemini JSON Schema example](/en/posts/gemini-structured-output-json-schema/) shows that provider boundary. For the local test here, the model substitutes exactly the chunks the test supplies. This makes it possible to test what the application does when it receives a bad output, even if a particular provider would usually prevent that output.
+- **Partial-output path (`partialOutputStream`)**: As text chunks accumulate, an optimistic partial JSON parser tries to recover readable fields even before the model closes the current string or object. That keeps the UI responsive while tokens arrive.
+- **Final-output path (`result.output`)**: Once the stream ends, the SDK parses the complete string as strict JSON and validates the resulting object against the Zod schema. If syntax is truncated or a field violates the schema, `result.output` rejects with `NoObjectGeneratedError`. [Parsing implementation in AI SDK 7.0.187](https://github.com/vercel/ai/blob/2052b77ab22e6a6f86389752557e260db939d152/packages/ai/src/generate-text/output.ts)
 
-Wait for the final output before the UI marks the result as ready. Counting fields in the preview can give a misleading signal because a truncated response can appear to contain every required field. The third case below exercises that condition.
+Providers that support structured generation can also use a schema to constrain token generation itself. The [Gemini JSON Schema example](/en/posts/gemini-structured-output-json-schema/) shows that provider boundary. Even with provider-side schema constraints, output-token limits, dropped connections, and cross-record ID mix-ups still happen in production. In the local test here, a mock model emits fixed chunks so you can verify how the application behaves when bad output arrives, independent of any one provider's accuracy.
+
+Wait for `await result.output` before the UI marks a classification as ready. Counting populated keys in `partialOutputStream` is a trap because a truncated JSON payload can appear to contain every required field while still missing its closing brace. The third test case below exercises that exact condition.
+
+---
 
 ## Check the result against the original ticket
 
-The complete `structured.mjs` below uses Zod to check the ID's format and the allowed categories. `ticket.id` comes from the caller and identifies the ticket being processed. The call to `save` follows both the schema check and the ID check.
+The complete `structured.mjs` below uses Zod to validate the ticket ID format (`^T-\d+$`) and allowed categories (`billing`, `technical`). `ticket.id` comes from the caller and identifies the record being processed. The call to `save` runs only after both the schema check and the source-ID comparison pass.
 
 ```javascript
 import { Output, streamText } from 'ai'
@@ -72,11 +91,13 @@ export async function triageTicket({ model, ticket, onPreview, save }) {
 }
 ```
 
-If the server already knows which row it will update, the output schema can omit `ticketId`. The server can supply the original ID directly to the save function. If you send a batch and need identifiers in the response, check that they belong to the submitted batch and decide how to handle duplicates. This reproduction checks one reply for one ticket.
+If the server already knows which single row it will update, omitting `ticketId` from the model schema and binding the caller's ID directly inside `save` removes an entire class of mismatch bugs. When you classify a batch in one prompt and need identifiers in the response, verify that every returned ID belongs to the submitted batch and define explicit rules for duplicate or missing entries. This reproduction focuses on the single-ticket boundary.
+
+---
 
 ## Test whether each response reaches the save function
 
-In a new directory, use Node.js 22 and save the implementation above as `structured.mjs`. This test omits the closing brace. It checks that the preview yields a category and the save callback stays untouched. Save it as `structured.test.mjs`.
+In a new directory with Node.js 22, save the implementation above as `structured.mjs`. The test below (`structured.test.mjs`) omits the closing brace to confirm that `partialOutputStream` still yields a `billing` preview while `result.output` rejects with `NoObjectGeneratedError` and leaves `save` untouched.
 
 ```javascript
 import assert from 'node:assert/strict'
@@ -119,7 +140,7 @@ npm install --save-exact ai@7.0.187 zod@4.6.7
 node --test structured.test.mjs
 ```
 
-The full local experiment on December 3, 2026 produced the results below. Each case feeds fixed events to the SDK.
+The full local experiment on December 3, 2026 exercised four cases using fixed stream events:
 
 ```text
 preview={"ticketId":"T-42","category":"bil"} · saved={"ticketId":"T-42","category":"billing"}
@@ -128,14 +149,30 @@ preview=billing · error=AI_NoObjectGeneratedError · saved=0
 schema=valid · returned=T-99 · source=T-42 · saved=0
 ```
 
-The first test splits a valid response inside the word `billing`. The app sees `bil` in the first preview and saves a complete `billing` classification. The second test sends syntactically valid JSON with `shipping`. Zod rejects the category. The third case omits the last brace. The preview shows `billing`, and final JSON parsing fails. Both failures match `NoObjectGeneratedError.isInstance(error)` and leave the save array empty.
+Each line confirms a specific write boundary:
 
-The fourth result passes `triageSchema.safeParse` with `T-99`. Comparing it with the source ticket `T-42` raises `TicketMismatchError` before saving. Checking the save call matters here. An error that occurs after a write would leave a different outcome for the operator, even if the request ultimately rejected.
+1. **Split valid response**: The word `billing` arrives across chunks, so the first preview shows `bil`, and only the completed `billing` object reaches `save`.
+2. **Disallowed enum value (`shipping`)**: The JSON syntax is valid, yet Zod rejects the category against `z.enum(['billing', 'technical'])`, raising `NoObjectGeneratedError` with zero writes.
+3. **Truncated JSON without a closing brace**: The partial parser yields `billing` to the preview callback, while strict final parsing fails with `NoObjectGeneratedError` and leaves the `records` array empty.
+4. **Format-valid wrong ID (`T-99`)**: The payload passes `triageSchema.safeParse`, yet comparing it against the source ticket `T-42` throws `TicketMismatchError` before `save` runs. Asserting that `save` was never called is essential—an error thrown after a write still leaves dirty state behind.
 
-## Connect the result to the support workflow
+---
 
-- Give the preview a generating state. Update the saved classification and enable actions that depend on it after the final checks and save.
-- Keep final-output errors, ticket mismatches, and write errors distinguishable in the caller. If the UI keeps a failed preview visible, label it so staff can tell it apart from a saved classification.
-- Evaluate whether the model assigns the right category before using the result to route tickets automatically. A `billing` value can pass Zod and belong to the right ticket while still being a poor classification. The four local cases exercise the write conditions with fixed responses. Use labeled support examples to evaluate categorization.
+## Production pitfalls and support workflow checklist
+
+Before wiring structured streaming into a live support dashboard, plan for how validation failures and truncated outputs behave under load.
+
+> Never trigger database writes, ticket routing, or outbound webhooks inside `for await (const draft of result.partialOutputStream)`. Also avoid blindly increasing `maxRetries` when `NoObjectGeneratedError` stems from hitting an output token ceiling or an overly narrow regex—repeating the same request with identical limits burns tokens and adds latency without fixing the root cause.
+{: .prompt-warning }
+
+Before shipping a structured-stream workflow, check these five items:
+
+- [ ] Label the live preview with an explicit generating state, and enable saved badges or downstream workflow buttons only after `await result.output` and domain checks succeed.
+- [ ] Keep `NoObjectGeneratedError` (truncated JSON or schema mismatch), domain mismatches (`TicketMismatchError`), and database write errors distinguishable in both logs and UI state.
+- [ ] Bind server-known identifiers directly on single-record updates instead of trusting echoed IDs, and validate membership, duplicates, and missing rows on batch responses.
+- [ ] Separate transient transport retries from deterministic truncation or schema failures so `maxOutputTokens` exhaustion routes to a fallback instead of a blind retry loop.
+- [ ] Evaluate classification accuracy against labeled support tickets separately—a `billing` payload can pass Zod and match `ticket.id` while still routing the customer to the wrong team.
 
 {% linkpreview "https://ai-sdk.dev/docs/ai-sdk-core/generating-structured-data" %}
+
+{% linkpreview "https://zod.dev/" %}

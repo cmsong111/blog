@@ -12,7 +12,7 @@ image:
 
 > Exposing internal Spring Boot services—order workflows, admin boards, or ERP queries—to AI agents doesn't require writing custom glue code for every client. With Spring AI 2.0.1, I can turn existing Spring beans into standard MCP servers over either STDIO (`spring-ai-starter-mcp-server`) for local tools or Streamable HTTP (`spring-ai-starter-mcp-server-webmvc`) for shared production services.
 
-> Tested with Spring Boot 4.1.1, Spring AI 2.0.1, Kotlin 2.3.21, and Java 25 (Legacy MCP `2025-06-18`). Your `@McpTool` and `@McpResource` beans carry over unchanged to **Spring AI 2.1.1**; for switching to the stateless **`2026-07-28` (`protocol: MODERN`)** server and recent CVE fixes, see [Migrating to Spring AI 2.1 Session API and Stateless MCP](/en/posts/spring-ai-2-1-session-api-stateless-mcp-migration/).
+> Tested with Spring Boot 4.1.1, Spring AI 2.0.1, Kotlin 2.3.21, and Java 25 (Legacy MCP `2025-06-18`). Your `@McpTool` and `@McpResource` beans carry over unchanged to **Spring AI 2.1.1**; for migrating to Spring AI 2.1's `protocol: MODERN` server, see [Migrating to Spring AI 2.1 Session API and Stateless MCP](/en/posts/spring-ai-2-1-session-api-stateless-mcp-migration/), and for the mandatory requirements of **Stateless MCP `2026-07-28`**, see [MCP 2026-07-28 spec mandatory requirements checklist](/en/posts/mcp-spec-mandatory-requirements-checklist/).
 {: .prompt-info }
 
 ---
@@ -93,11 +93,11 @@ spring:
           mcp-endpoint: /mcp
 ```
 
-Under the hood, `spring-ai-starter-mcp-server-webmvc` registers a `RouterFunction` bound to `/mcp`. On `POST /mcp` with `"method": "initialize"`, the transport creates a session entry, returns a UUID in the `Mcp-Session-Id` response header, and negotiates protocol capabilities (`tools`, `resources`, `prompts`). Subsequent `tools/list`, `tools/call`, and `resources/read` calls carry that same header so the server correlates state per client session.
+Under the hood, `spring-ai-starter-mcp-server-webmvc` registers a `RouterFunction` bound to `/mcp`. On `POST /mcp` with `"method": "initialize"`, the transport creates a session entry, returns a UUID in the `Mcp-Session-Id` response header, and negotiates protocol capabilities (`tools`, `resources`, `prompts`). Subsequent `tools/list`, `tools/call`, and `resources/read` calls carry that same header so the server correlates state per client session. Notice the three `protocol` options in Spring AI 2.0.1: `streamable` (the unified stateful endpoint shown here), `sse` (legacy split GET/POST Server-Sent Events for older clients), and `stateless` (no in-memory session table, ideal when every tool call is self-contained and you want plain round-robin load balancing across pods).
 
 ### Exposing tools and resources with `@McpTool` and `@McpResource`
 
-You don't need to hand-write JSON Schemas or wire manual `ToolCallbackProvider` beans for basic endpoints. Annotating methods on any Spring `@Component` with `@McpTool` and `@McpResource` lets Spring AI's annotation scanner register them at startup:
+You don't need to hand-write JSON Schemas or wire manual `ToolCallbackProvider` beans for basic endpoints. Annotating methods on any Spring `@Component` with `@McpTool` and `@McpResource` lets Spring AI's annotation scanner register them at startup, derive input schemas from your Kotlin parameter types and `@McpToolParam` metadata, and serialize return objects into MCP text content blocks automatically. In the STDIO example below, notice that Spring AI's standard `@Tool` annotation also works when you don't need MCP-specific `McpAnnotations` hints or URI-template resources:
 
 ```kotlin
 package io.github.cmsong111.mcp_server_webmvc.tools
@@ -187,7 +187,7 @@ class ArticleService(
 
 A STDIO server uses `stdout` exclusively for JSON-RPC frames. Any stray Spring Boot banner or `INFO` log written to `stdout` will corrupt the JSON stream and cause the client to drop the connection immediately. Disable the Spring banner (`spring.main.banner-mode=off`) and route all logs to `stderr` or a rolling log file.
 
-Build the executable JAR with `./gradlew :mcp-server-stdio:bootJar`, then register it in `claude_desktop_config.json`:
+Build the executable JAR with `./gradlew :mcp-server-stdio:bootJar`, then register it in `claude_desktop_config.json`. Always specify an absolute path to both the `java` binary and the fat JAR because desktop GUI hosts like Claude Desktop often launch subprocesses with a minimal `PATH` that omits SDKMAN or Homebrew JDKs:
 
 ```json
 {
@@ -220,7 +220,7 @@ _Figure 1. Passing protocol and unit tests for both `mcp-server-stdio` and `mcp-
 
 ### Testing the Streamable HTTP handshake with `curl`
 
-You don't need an LLM client to verify the HTTP transport. Sending a raw `initialize` request confirms the server responds with HTTP 200 and issues a `Mcp-Session-Id` header. Note that the `Accept` header must include both `application/json` and `text/event-stream` as required by the Streamable HTTP spec:
+You don't need an LLM client to verify the HTTP transport. Sending a raw `initialize` request confirms the server responds with HTTP 200 and issues a `Mcp-Session-Id` header. Note that the `Accept` header must include both `application/json` and `text/event-stream` as required by the Streamable HTTP spec—omitting either media type causes Spring AI's transport handler to reject the request with `406 Not Acceptable` before it ever reaches your tool beans:
 
 ```bash
 curl -i -X POST http://localhost:8092/mcp \
@@ -294,3 +294,9 @@ Before shipping a Spring Boot MCP server to production, verify these four items:
 - [ ] **Safety annotations + real auth**: Destructive mutations carry `destructiveHint = true`, and HTTP endpoints enforce server-side authentication and RBAC via Spring Security.
 - [ ] **Clear parameter descriptions**: Every `@McpToolParam` includes concrete format examples (like `ORD-1002`) so models don't guess argument shapes.
 - [ ] **Session topology**: Multi-instance deployments either route `Mcp-Session-Id` stickily or run in `stateless` mode.
+
+### References
+
+{% linkpreview "https://docs.spring.io/spring-ai/reference/api/mcp/mcp-server-boot-starter-docs.html" %}
+
+{% linkpreview "https://modelcontextprotocol.io/specification/2025-03-26/basic/transports" %}

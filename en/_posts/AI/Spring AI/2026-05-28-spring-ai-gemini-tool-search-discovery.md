@@ -19,7 +19,7 @@ image:
 
 ## Why static tool registration breaks down at scale
 
-Even 20 business tools easily add 1,500–2,000 tokens of JSON Schema to a single request. In a multi-turn conversation or multi-step tool loop, you pay that full schema tax on every single LLM round-trip. Worse, crowding the prompt with dozens of loosely related tools increases misrouting—the model picks a similar-sounding tool or hallucinates arguments.
+Even 20 business tools easily add 1,500–2,000 tokens of JSON Schema to a single request. In a multi-turn conversation or multi-step tool loop, you pay that full schema tax on every single LLM round-trip, not just once at session start. Worse, crowding the prompt with dozens of loosely related tools increases misrouting—the model picks a similar-sounding tool, mixes up overlapping parameter names, or wastes tokens deciding between irrelevant options.
 
 `ToolSearchToolCallingAdvisor` replaces static upfront registration with a two-phase discovery loop:
 
@@ -27,33 +27,34 @@ Even 20 business tools easily add 1,500–2,000 tokens of JSON Schema to a singl
 sequenceDiagram
     autonumber
     actor User as User
-    participant App as ChatClient & ToolSearchAdvisor
+    participant App as ChatClient + LuceneToolIndex
     participant Gemini as Google Gemini
-    participant Index as LuceneToolIndex (20 tools)
-    participant Tool as CommerceTools (trackParcel)
+    participant Tool as CommerceTools
     User->>App: "Where is parcel 4021-5678-0002?"
-    App->>Index: Index tool signatures at startup (BM25)
-
-    Note over App,Gemini: Iteration 1: expose only toolSearchTool
-    App->>Gemini: Prompt + [toolSearchTool schema]
-    Gemini-->>App: toolSearchTool(query: "parcel tracking delivery")
-
-    App->>Index: search("parcel tracking delivery")
-    Index-->>App: Top match: [trackParcel]
-
-    Note over App,Gemini: Iteration 2: inject toolSearchTool + trackParcel
-    App->>Gemini: Prompt + [toolSearchTool, trackParcel schemas]
-    Gemini-->>App: trackParcel(trackingNumber: "4021-5678-0002")
-
-    App->>Tool: Execute trackParcel -> "In transit at Daejeon Hub"
-    App->>Gemini: Return tool result JSON
-    Gemini-->>App: Final user response
-    App-->>User: 200 OK ("Your parcel is at Daejeon Hub.")
+    App->>Gemini: Iter 1: expose [toolSearchTool] only
+    Gemini-->>App: toolSearchTool("parcel tracking delivery")
+    Note over App: BM25 lookup -> [trackParcel]
+    App->>Gemini: Iter 2: inject [toolSearchTool, trackParcel]
+    Gemini-->>App: trackParcel("4021-5678-0002")
+    App->>Tool: Execute trackParcel
+    Tool-->>App: "In transit at Daejeon Hub"
+    App->>Gemini: Return result -> final answer
+    App-->>User: 200 OK
 ```
 
-1. **Minimal initial surface**: On the first turn, the model sees only one meta-tool (`toolSearchTool`).
-2. **On-demand lookup**: The model generates a search query from the user's intent, and `LuceneToolIndex` scores all registered tools using BM25 to return the top 2–3 matches.
-3. **Targeted injection**: Only those matched schemas get injected on the next iteration, keeping the context window focused on the exact tool needed.
+1. **Minimal initial surface**: On the first turn, the model sees only one meta-tool (`toolSearchTool`), keeping the initial prompt compact.
+2. **On-demand lookup**: The model generates a search query from the user's intent, and `LuceneToolIndex` scores all registered tool descriptions in-memory with BM25 to return the top `maxResults` (for example, 3) matches.
+3. **Targeted injection and session reuse**: Only those matched schemas get injected on the next iteration, and discovered tools stay cached for the active session so follow-up turns don't repeat the same lookup.
+
+### Static tool injection vs. dynamic tool search
+
+| Decision factor | Static upfront injection | Dynamic discovery (`ToolSearchToolCallingAdvisor`) |
+| :--- | :--- | :--- |
+| **Sweet-spot catalog size** | Small catalogs (5–10 tools) | Medium-to-large catalogs (15–20+ tools or multi-MCP gateways) |
+| **Prompt tokens per turn** | Scales linearly with total tool count on every round-trip | Fixed `toolSearchTool` + only the matched subset |
+| **First-turn latency (round-trips)** | Minimum 2 round-trips (tool call -> final answer) | Minimum 3 round-trips (adds 1 discovery call) |
+| **Tool misrouting risk** | Rises sharply as similar tools accumulate | Lower—model chooses from 2–3 relevant candidates |
+| **Context caching synergy** | Pairs well with static prefix caching | Dynamic tool sets reduce prefix cache hit rates |
 
 ---
 
@@ -89,7 +90,7 @@ dependencies {
 
 ### `application.yaml`
 
-Always cap per-tool and total tool calls so a confused model can't loop forever on `toolSearchTool`:
+Always cap per-tool and total tool calls so a confused model can't loop forever on `toolSearchTool` when a query fails to match any tool. Setting `on-limit-exceeded: return-error-response` together with `throw-exception-on-error: false` lets Spring AI feed a structured limit error back to Gemini so the model can explain what went wrong instead of failing the HTTP request with a 500:
 
 ```yaml
 server:
@@ -132,7 +133,7 @@ Dynamic discovery adds one extra LLM round-trip on the first turn (to call `tool
 
 ### `config/ChatClientConfig.kt`
 
-Pair `LuceneToolIndex` with a `CompositeEvictionStrategy` (LRU + TTL) so per-session discovered tool caches don't grow without bound in long-running services:
+Pair `LuceneToolIndex` with a `CompositeEvictionStrategy` (LRU + TTL) so per-session discovered tool caches don't grow without bound in long-running services. At startup, `LuceneToolIndex` indexes each registered `@Tool` method's name and description into an in-memory Lucene directory with zero external network hops. Passing a minimum score threshold like `0.25f` filters out weak lexical noise, while `maxResults(3)` bounds the schema budget injected per search call so a broad query cannot pull half the catalog back into the prompt:
 
 ```kotlin
 package io.github.cmsong111.tool_search.config
@@ -248,7 +249,7 @@ data class IterationTrace(
 )
 ```
 
-Setting `getOrder()` to `ToolCallingAdvisor.DEFAULT_ORDER + 1` is what makes this work: the advisor wraps each inner model call rather than running only once at the outer `ChatClient` boundary.
+Setting `getOrder()` to `ToolCallingAdvisor.DEFAULT_ORDER + 1` is what makes this work: in Spring AI's advisor chain, higher order values sit closer to the underlying `ChatModel` call. Because `ToolSearchToolCallingAdvisor` loops internally at `ToolCallingAdvisor.DEFAULT_ORDER`, placing `ToolTraceAdvisor` right after it lets you inspect the exact `ToolCallingChatOptions.toolCallbacks` and `usage.promptTokens` on every individual LLM iteration rather than only once at the outer `ChatClient` boundary. The caller passes a per-request `ToolTrace` object through `chatClientRequest.context()[TRACE_KEY]`, making it straightforward to assert exact iteration counts and injected tool names inside JUnit tests.
 
 ![ToolTraceAdvisor iteration trace showing minimal tool injection](/assets/images/2026-05-28/tool-search-advisor-iteration-trace.png)
 _Figure 1. `ToolTraceAdvisor` log showing Iteration 1 (`toolSearchTool` only) followed by Iteration 2 (`toolSearchTool` + `trackParcel`)._
@@ -301,7 +302,8 @@ _Figure 3. Prompt token comparison on a 20-tool catalog: 3,420 tokens (static) v
 
 ## Production caveats and checklist
 
-> `LuceneToolIndex` relies on BM25 lexical matching against each tool's name and `@Tool(description = ...)` text. Vague descriptions like `"Handles orders"` will miss user queries—include domain synonyms (e.g., `"parcel, shipment, tracking number, delivery status"`) directly in the tool description.
+> **Operational pitfalls: BM25 lexical gaps and runaway search loops**:
+> `LuceneToolIndex` relies on BM25 lexical matching against each tool's name and `@Tool(description = ...)` text. Vague descriptions like `"Handles orders"` will miss user queries when terms don't overlap—include domain synonyms (e.g., `"parcel, shipment, tracking number, delivery status"`) directly in the tool description, and always bound `toolSearchTool` retries with `spring.ai.tools.limits` so a failed search can't spin in a loop.
 {: .prompt-warning }
 
 Before enabling dynamic tool search in production, verify these four items:
@@ -310,3 +312,9 @@ Before enabling dynamic tool search in production, verify these four items:
 - [ ] Attach `CompositeEvictionStrategy` (LRU + TTL) so per-session discovered tool caches cannot leak heap memory.
 - [ ] Write keyword-rich `@Tool` descriptions and tune the `LuceneToolIndex` minimum score threshold (`0.25f` is a practical starting point) against real user queries.
 - [ ] Benchmark latency alongside tokens—the extra discovery iteration adds one round-trip, so reserve dynamic search for catalogs with 15+ tools (or combine with external [MCP tool servers](/en/posts/spring-ai-mcp-client-architecture/)).
+
+### References
+
+{% linkpreview "https://docs.spring.io/spring-ai/reference/api/tools.html" %}
+
+{% linkpreview "https://docs.spring.io/spring-ai/reference/api/advisors.html" %}

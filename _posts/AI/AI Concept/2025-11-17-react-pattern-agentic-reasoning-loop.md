@@ -1,80 +1,66 @@
 ---
 title: "ReAct 패턴 기반 AI 에이전트 추론 루프와 실행 흐름"
-description: 단순 1회성 함수 호출을 넘어 모델이 스스로 생각(Thought), 행동(Action), 관찰(Observation)을 반복하며 복합 문제를 해결하는 ReAct 패턴의 아키텍처와 자기 교정 메커니즘을 상세히 다룹니다.
+description: "단순 1회성 함수 호출을 넘어 모델이 스스로 생각(Thought), 행동(Action), 관찰(Observation)을 반복하며 복합 문제를 해결하는 ReAct 패턴의 아키텍처와 자기 교정 메커니즘, 선택 기준을 분석합니다."
 date: 2025-11-17 12:00:00 +0900
 tags: [ai, llm, ai-agent]
 alt_url: /en/posts/react-pattern-agentic-reasoning-loop/
 mermaid: true
 ---
 
-> 앞선 글에서 살펴본 Function Calling이 "호스트가 정해준 1회성 도구 실행"이라면, 진정한 AI 에이전트(Agent)의 시작은 **"복잡한 목표를 달성할 때까지 스스로 계획을 세우고 도구를 반복 호출하는 자율 추론 루프"**에 있습니다. Yao et al.(2022)의 논문에서 제안된 **ReAct(Reasoning + Acting)** 패턴은 LLM의 내부 추론(Thought)과 환경과의 상호작용(Action/Observation)을 하나로 결합하여 환각을 억제하고 동적인 문제 해결 능력을 비약적으로 끌어올렸습니다.  
-> 이 글에서는 1회성 도구 호출과 자율 에이전트의 구조적 차이점, ReAct 사이클의 3단계 흐름, 목표 완수 판별(Finish Condition), 그리고 도구 호출 실패 시의 자기 교정(Self-Correction) 전략을 엔지니어링 관점에서 깊이 있게 다룹니다.
+> [1회성 Function Calling](/posts/llm-tool-use-and-function-calling-mechanisms/)이 호스트가 정해준 단일 도구 호출에 초점을 맞춘다면, AI 에이전트는 중간 결과를 관찰해 다음 행동을 동적으로 결정하는 추론 루프에서 시작합니다. 이 글에서는 Yao et al.(2022)이 제안한 **ReAct(Reasoning + Acting)** 패턴의 상태 전이, Kotlin 기반 제한 루프(Runner) 구현, 도구 실패 시 자기 교정(Self-Correction), 그리고 실무 도입 시 선택 기준과 방어 장치를 정리합니다.
 
 ---
 
-## 1. Single-turn 도구 호출과 ReAct 에이전트의 결정적 차이
+## 1. Single-turn 도구 호출과 ReAct 에이전트의 구조적 차이
 
-단순한 Function Calling(Single-turn)과 자율 에이전트(Multi-turn Agentic Loop)의 차이는 **"다음에 취할 행동을 누가 결정하는가"**에 있습니다.
+단순한 Function Calling(Single-turn)과 자율 에이전트(Multi-turn Agentic Loop)의 차이는 **"다음에 어떤 도구를 호출할지 누가 결정하는가"**에 있습니다.
 
-```
+```text
 [Single-turn Function Calling]
-사용자 질문 ➔ 도구 호출 1회 ➔ 결과 반환 ➔ 답변 종료
-(흐름이 결정론적이며, 선행 작업 결과에 따라 새로운 도구를 탐색하는 분기 처리가 불가능함)
+사용자 질문 -> 도구 호출 1회 -> 결과 반환 -> 답변 종료
+(흐름이 고정되어 있으며, 선행 작업 결과에 따라 새로운 도구를 탐색하는 분기가 불가능함)
 
 [Agentic ReAct Loop]
-사용자 질문 ➔ [생각 ➔ 행동 ➔ 관찰] ➔ [생각 ➔ 행동 ➔ 관찰] ... ➔ 최종 목표 달성 판별 ➔ 종료
+사용자 질문 -> [Thought -> Action -> Observation] x N -> 종료 조건 충족 -> 최종 답변
 (이전 도구 실행 결과(Observation)를 보고 다음 행동을 모델 스스로 동적으로 결정함)
 ```
 
-예를 들어 `"지난달 VIP 고객 중 이탈 징후가 있는 사용자를 조회해서, 최근 결제 실패 원인을 로그에서 확인한 뒤 담당 매니저에게 슬랙 알림을 보내줘"`라는 요청이 있다고 가정해 보겠습니다.
+예를 들어 `"지난달 VIP 고객 중 이탈 징후가 있는 사용자를 조회해서, 최근 결제 실패 원인을 로그에서 확인한 뒤 담당 매니저에게 슬랙 알림을 보내줘"`라는 요청은 단일 API 호출로 처리할 수 없습니다.
 
-이 작업은 한 번의 API 호출로 해결할 수 없습니다:
-1. CRM API를 호출해 VIP 고객 목록을 가져옵니다.
-2. 결과 데이터를 보고 이탈 징후 조건을 검사합니다.
-3. 해당 고객의 ID를 추출하여 로그 서버 API를 호출합니다.
-4. 로그 분석 결과를 바탕으로 슬랙 메시지 템플릿을 생성해 알림 API를 호출합니다.
+1. CRM API를 호출해 VIP 고객 목록을 조회합니다.
+2. 반환 데이터에서 이탈 징후 조건을 만족하는 고객을 추려냅니다.
+3. 추출한 고객 ID로 결제 로그 서버 API를 호출합니다.
+4. 로그 분석 결과를 요약해 슬랙 웹훅 API로 알림을 전송합니다.
 
-선행 단계의 결과물이 후행 단계의 입력 인자로 체인처럼 연결되어야 하며, 도중에 데이터가 비어 있거나 오류가 발생하면 계획을 유연하게 틀어야 합니다. 이를 가능하게 하는 설계 양식이 바로 **ReAct 패턴**입니다.
+앞 단계의 출력이 다음 단계의 입력 인자로 이어져야 하며, 중간에 데이터가 비어 있거나 `400`/`404` 오류가 나면 경로를 바꿔야 합니다. **ReAct 패턴**은 LLM의 내부 추론(Thought)과 외부 도구 실행(Action/Observation)을 하나의 루프로 엮어 이런 동적 분기를 처리합니다.
 
 ---
 
-## 2. ReAct 패턴의 핵심 구조: Thought ➔ Action ➔ Observation
+## 2. ReAct 패턴의 핵심 구조: Thought → Action → Observation
 
-ReAct는 단순한 프롬프트 기법이 아니라, **인간의 인지적 문제 해결 과정**을 모방한 상태 머신(State Machine)입니다.
+ReAct는 단순한 프롬프트 요령이 아니라, 상태를 누적하며 종료 조건에 수렴하는 **상태 머신(State Machine)**으로 이해하는 편이 정확합니다.
 
 ```mermaid
 flowchart TD
-    START["사용자 목표 입력 (User Goal)"] --> THOUGHT["1. Thought (추론)\n현 상태 평가 및 다음 하위 목표 수립"]
-    
-    THOUGHT --> DECISION{"종료 조건 충족 여부?"}
-    
-    DECISION -->|"추가 작업 필요"| ACTION["2. Action (행동)\n도구 선택 및 인자 생성"]
-    ACTION --> OBSERVE["3. Observation (관찰)\n도구 실행 결과 피드백 획득"]
-    OBSERVE --> THOUGHT
-    
-    DECISION -->|"목표 달성 완료"| FINISH["Final Answer (최종 답변 도출)"]
-    FINISH --> DONE["결과 반환 및 루프 종료"]
+    A["사용자 목표 입력"] --> B["1. Thought: 상태 평가 및 계획"]
+    B --> C{"종료 조건 충족?"}
+    C -->|"아니오"| D["2. Action: 도구 선택 및 호출"]
+    D --> E["3. Observation: 실행 결과 수집"]
+    E --> B
+    C -->|"예"| F["Final Answer 반환 및 종료"]
 ```
 
-### 각 단계의 핵심 역할
+각 단계는 명확한 역할을 나눕니다.
 
-1. **Thought (생각 / 내부 추론)**
-   - 모델이 즉각적으로 도구를 호출하기 전에, **현재까지 모인 정보가 무엇인지 평가**하고 **다음에 어떤 행동을 취해야 할지 스스로에게 텍스트로 설명**합니다.
-   - 이 과정은 모델의 환각(Hallucination)을 극적으로 줄여주며, 불필요한 도구 호출을 방지하는 브레이크 역할을 합니다.
-2. **Action (행동 / 도구 호출)**
-   - 이전 Thought에서 수립한 계획에 따라 구체적인 도구(Function)와 파라미터를 JSON 형태로 결정합니다.
-   - 예: `lookup_user_logs(userId="VIP-8901", days=30)`
-3. **Observation (관찰 / 환경 피드백)**
-   - 호스트 애플리케이션이 실제 도구를 실행하고 반환한 결과물(Raw Data 또는 에러 메시지)입니다.
-   - 모델의 컨텍스트 윈도우에 새로운 사실(Ground Truth)로 주입되며, 다음 Thought의 근거가 됩니다.
+1. **Thought(추론)**: 도구를 바로 호출하지 않고, 현재까지 확보한 정보와 부족한 정보가 무엇인지 텍스트로 정리합니다. 이 단계가 빠지면 모델이 성급하게 잘못된 도구를 호출하거나 맥락과 무관한 인자를 생성하는 빈도가 높아집니다.
+2. **Action(행동)**: 앞선 Thought에 따라 실행할 도구 이름과 JSON 인자를 결정합니다(예: `lookup_user_logs(userId="VIP-8901", days=30)`).
+3. **Observation(관찰)**: 호스트가 실제 도구를 실행해 얻은 응답이나 에러 문자열을 컨텍스트에 주입합니다. 이 관찰 결과가 다음 `Thought`의 근거(Ground Truth)가 됩니다.
 
 ---
 
-## 3. ReAct 에이전트 실행 엔진(Runner) 설계 및 구현
+## 3. ReAct 에이전트 실행 엔진(Runner) 설계와 종료 조건
 
-에이전트의 런타임 루프는 무한 루프에 빠지지 않도록 **최대 반복 횟수(Max Iterations)**와 **타임아웃**을 보장하는 엄격한 제어기(Runner)로 감싸야 합니다.
-
-다음은 Kotlin 기반으로 작성한 ReAct 에이전트 코어 루프 엔진 예제입니다.
+에이전트 루프는 절대 무한정 실행되도록 두어서는 안 됩니다. **최대 반복 횟수(`maxIterations`)**, **전체 실행 타임아웃**, **도구 예외 포착**을 강제하는 제어기(Runner)로 감싸야 합니다.
 
 ```kotlin
 // src/main/kotlin/com/example/ai/agent/ReActAgentRunner.kt
@@ -166,51 +152,33 @@ class ReActAgentRunner(
 }
 ```
 
----
+### 종료 조건(Finish Condition) 설계
 
-## 4. 종료 조건(Finish Condition)의 정밀한 판별
+에이전트가 작업을 언제 멈출지 판별하는 방식은 크게 두 가지입니다.
 
-에이전트가 언제 작업을 끝낼지 판단하는 것은 자율 루프 안정성의 핵심입니다. 일반적으로 두 가지 접근 방식이 사용됩니다:
+1. **전용 Finish 도구 등록**: 도구 목록에 `finish(final_response="...")` 같은 가상 도구를 포함합니다. 모델이 충분한 근거를 모으면 일반 API 대신 `finish`를 호출하고 러너가 루프를 종료합니다.
+2. **네이티브 `finish_reason` 또는 접두사 감지**: 네이티브 Function Calling API를 쓸 때는 `tool_calls` 없이 `finish_reason == "stop"`이 반환되면 종료합니다. 텍스트 기반 ReAct 프롬프트에서는 `Final Answer:` 접두사를 파싱해 종료를 감지합니다.
 
-1. **특수 Finish Action 도구 등록**:
-   - `finish(final_response="...")` 형태의 가상 도구를 도구 목록에 포함시킵니다.
-   - 모델이 모든 정보를 획득했다고 판단하면 다른 비즈니스 API 대신 `finish` 도구를 호출하고, 러너는 루프를 종료합니다.
-2. **텍스트 스트림 내 접두사 파싱**:
-   - 모델이 `Final Answer:`라는 규약으로 문장을 시작하면 이를 최종 답변으로 인식합니다.
-
-> **루프 폭주(Infinite Loop) 방지 원칙**  
-> 모델이 똑같은 도구와 파라미터를 반복 호출하거나 종료 조건을 찾지 못해 맴도는 현상을 방지하기 위해, 반드시 **`maxIterations` 상한선**을 설정하고 **직전 호출 파라미터와의 중복 검사(Cycle Detection)** 로직을 호스트에 두어야 합니다.
-{: .prompt-danger }
+> **루프 폭주(Infinite Loop) 방어 원칙**  
+> 외부 API가 계속 빈 배열을 반환하면 모델이 동일한 `(toolName, arguments)` 조합을 반복 호출하며 토큰을 소진하는 경우가 잦습니다. `maxIterations` 상한선만 두지 말고, 호스트 러너에 **동일 호출 중복 검사(Cycle Detection)**를 추가해 직전과 완전히 같은 호출이 반복되면 경고 Observation을 주입하거나 즉시 중단해야 합니다.
+{: .prompt-warning }
 
 ---
 
-## 5. 도구 실패 시의 자율 복구: 자기 교정(Self-Correction) 메커니즘
+## 4. 도구 실패 시 자율 복구: 자기 교정(Self-Correction)
 
-ReAct 패턴의 진정한 강점은 **도구 실행이 실패했을 때 에이전트가 스스로 원인을 분석하고 대안을 찾는 복원력(Resilience)**에 있습니다.
-
-기존의 고정된 절차적 코드에서는 외부 API가 404 Not Found나 400 Bad Request를 반환하면 전체 배치가 에러와 함께 중단됩니다. 반면 ReAct 루프에서는 에러 로그 자체가 **Observation**으로 전달되므로, 모델이 다음 **Thought**에서 이를 학습하고 궤도를 수정합니다.
+고정된 배치 스크립트는 외부 API가 `404 Not Found`나 `400 Bad Request`를 반환하면 즉시 실패합니다. 반면 ReAct 루프에서는 예외 메시지 자체가 `Observation`으로 전달되므로, 모델이 다음 `Thought`에서 원인을 해석하고 인자나 도구를 바꿔 재시도할 수 있습니다.
 
 ```mermaid
 flowchart TD
-    subgraph Iteration1 ["1회차 시도 (실패)"]
-        T1["Thought: 사용자 ID '1024'의 최근 청구 내역을 조회해야 한다."]
-        A1["Action: fetch_billings(userId='1024')"]
-        O1["Observation: Error 404 (ID 형식이 잘못되었습니다. 접두사 'USR-'가 필요합니다)"]
-        T1 --> A1 --> O1
-    end
-
-    subgraph Iteration2 ["2회차 시도 (자기 교정 및 성공)"]
-        T2["Thought: 에러 메시지를 확인하니 'USR-' 접두사가 누락되었다.\n'USR-1024'로 인자를 수정하여 다시 호출한다."]
-        A2["Action: fetch_billings(userId='USR-1024')"]
-        O2["Observation: 200 OK (청구 목록 데이터 반환 완료)"]
-        T2 --> A2 --> O2
-    end
-
-    O1 -->|"컨텍스트 주입"| T2
-    O2 --> FIN["Final Answer: 성공적으로 청구 내역을 분석하여 답변 작성"]
+    A["1회차 Action: fetch_billings(1024)"] --> B["Observation: 404 (USR- 접두사 필요)"]
+    B --> C["2회차 Thought: 접두사 누락 확인"]
+    C --> D["2회차 Action: fetch_billings(USR-1024)"]
+    D --> E["Observation: 200 OK 청구 내역"]
+    E --> F["Final Answer 작성"]
 ```
 
-### 실제 자율 교정 트레이스 로그 예제
+실제 트레이스에서는 검색 결과가 비어 있을 때 다른 도구로 전환하는 식의 자기 교정도 일어납니다.
 
 ```text
 [Step 1]
@@ -228,33 +196,50 @@ Thought: 조직도에서 'EMP-9921' 김철수 님의 연락처를 성공적으�
 Final Answer: 플랫폼개발팀 김철수 님의 사내 연락처는 010-XXXX-5678 입니다.
 ```
 
-이처럼 실패 정보를 숨기지 않고 상세한 에러 텍스트로 `Observation`에 제공할수록, LLM은 더욱 뛰어난 문제 해결 능력을 발휘합니다.
+자기 교정 성공률을 높이려면 도구에서 예외를 `"요청 실패"`처럼 모호하게 삼키지 말아야 합니다. 누락된 접두사, 허용되는 Enum 값, 날짜 포맷 같은 **구체적인 수정 힌트**를 `Observation`에 담아 돌려줘야 모델이 추측 없이 다음 호출을 고칠 수 있습니다.
 
 ---
 
-## 6. 프로덕션 운영 시 직면하는 과제와 최적화 방안
+## 5. 방식별 비교와 언제 ReAct를 쓰지 말아야 하는가
 
-실무 시스템에 ReAct 루프를 도입할 때는 다음 두 가지 현실적인 병목을 반드시 고려해야 합니다:
+모든 AI 기능에 ReAct 루프가 적합한 것은 아닙니다. 작업의 예측 가능성, 단계 수, 비용 허용 범위에 따라 아래 세 가지 패턴을 구분해 선택합니다.
 
-### 1. 컨텍스트 팽창(Context Bloat)과 비용 문제
-루프가 5회, 6회 거듭될수록 이전의 모든 Thought, Action, Observation이 대화 히스토리에 누적됩니다. 특히 도구가 반환하는 데이터가 수십 KB에 달하는 JSON 배열이라면 입력 토큰 수가 기하급수적으로 폭증합니다.
+| 비교 항목 | 단일 추론 (Single-turn) | ReAct 루프 | Plan-and-Execute |
+| :--- | :--- | :--- | :--- |
+| **제어 흐름** | 질문 → (선택적 1회 도구 호출) → 응답 | 단계마다 Observation을 보고 즉흥 분기 | 먼저 전체 계획을 세운 뒤 단계별 실행·재계획 |
+| **지연 시간** | 낮음 (1~2회 LLM 호출) | 중간~높음 (단계 수만큼 순차 왕복) | 높음 (계획·실행·검증 호출 분리) |
+| **토큰 비용** | 낮음 | 스텝 누적에 따라 선형~이차 증가 | 계획 모델과 경량 실행 모델 분리로 제어 가능 |
+| **적합한 작업** | 단순 조회, 요약, 1회성 도구 호출 | 중간 결과에 따라 다음 조회가 달라지는 진단·탐색 | 5단계 이상 장기 리서치, 코드베이스 대규모 변경 |
+| **주요 리스크** | 중간 실패 시 복구 불가 | 무한 루프, 컨텍스트 팽창 | 초기 계획이 틀어졌을 때 재계획 비용 증가 |
 
-- **대응책**: 도구 실행 결과(Observation)를 그대로 넣지 않고, 호스트 레벨에서 필요한 필드만 남기는 **프로젝션(Field Filtering)**을 적용하거나 중간 단계의 이전 Observation을 요약 압축합니다.
+### 언제 ReAct를 쓰지 말아야 하는가
 
-### 2. 누적 지연 시간(Cumulative Latency)
-매 스텝마다 `[LLM 네트워크 호출 ➔ 로컬 도구 실행]`이 반복되므로 전체 응답 시간이 수 초에서 수십 초까지 늘어날 수 있습니다.
+- **순서가 고정된 결정론적 파이프라인**: 3단계 ETL이나 정해진 승인 절차처럼 매번 같은 순서로 실행되는 작업은 일반 코드나 워크플로우 엔진으로 구현합니다. 확률적 라우팅을 끼워 넣으면 지연 시간과 장애 지점만 늘어납니다.
+- **단일 조회로 끝나는 요청**: 의도가 명확하고 호출할 API가 하나뿐이라면 1회성 Function Calling이 더 빠르고 디버깅도 단순합니다.
+- **짧은 응답 SLA가 필수인 동기 API**: ReAct는 스텝마다 LLM 네트워크 왕복과 도구 실행이 누적되므로 전체 응답 시간이 쉽게 수 초에서 수십 초로 늘어납니다. 동기 API에서 쓰려면 독립 도구는 병렬 호출로 묶고, 사용자에게는 SSE로 중간 진행 상태를 스트리밍해야 합니다.
+- **승인 없는 파괴적 상태 변경**: 환불, 계정 삭제, 프로덕션 설정 변경 같은 고위험 도구는 ReAct 루프가 자율적으로 실행하도록 두지 말고 반드시 [Human-in-the-Loop(HITL) 승인 게이트](/posts/human-in-the-loop-hitl-and-agent-safety/)를 결합해야 합니다.
 
-- **대응책**: 도구 간 의존성이 없는 하위 작업은 앞서 살펴본 병렬 도구 호출(Parallel Tool Calling)을 접목하고, 사용자에게는 SSE(Server-Sent Events)를 통해 현재 어떤 Thought와 Action이 진행 중인지 실시간 스트리밍으로 피드백을 전달해야 합니다.
+> **운영 함정: 컨텍스트 팽창(Context Bloat)과 토큰 폭증**  
+> 루프가 5~6회를 넘어가면 이전 스텝의 모든 Thought, Action, Observation이 매 턴 입력 토큰으로 중복 전송됩니다. 도구가 수십 KB의 JSON 배열을 그대로 반환하면 비용이 급증하고 모델이 앞선 제약 조건을 놓치게 됩니다. 호스트 디스패처에서 필요한 필드만 남기는 **프로젝션(Field Filtering)**과 출력 길이 상한(Truncation), 그리고 누적 토큰 예산(Token Budget) 제한을 반드시 함께 적용해야 합니다.
+{: .prompt-warning }
 
 ---
 
-## 7. 정리: 결정론적 안전장치와 자율 추론의 조화
+## 6. 정리 및 운영 체크리스트
 
-ReAct 패턴은 복잡한 비즈니스 문제를 LLM 스스로 분해하고 도구를 활용해 해결하도록 만드는 가장 검증된 에이전트 아키텍처입니다.
+ReAct 패턴은 LLM이 중간 결과를 관찰하며 동적으로 분기하고 오류를 복구할 수 있게 해주는 실용적인 에이전트 구조입니다. 다만 자율 루프의 유연함은 결정론적 안전장치(`maxIterations`, 중복 호출 감지, 토큰 예산, HITL)와 함께 설계할 때 비로소 프로덕션에서 안정적으로 동작합니다.
 
-- **Thought**는 맹목적인 행동을 막는 이정표 역할을 합니다.
-- **Action과 Observation**은 최신 사실을 실시간으로 수집하는 창구가 됩니다.
-- **Self-Correction**은 외부 환경의 일시적 오류나 파라미터 미스매치를 유연하게 극복합니다.
-- 그리고 **Max Iterations와 가드레일**은 자율 시스템이 폭주하지 않도록 지켜주는 안전벨트입니다.
+실무에 ReAct 루프를 배포하기 전 아래 항목을 점검해 보시기 바랍니다.
 
-단순한 API 연동을 넘어 자율적인 백엔드 어시스턴트를 구상하고 있다면, 견고한 ReAct 실행 엔진을 설계하는 것부터 시작해 보시길 권장합니다.
+- [ ] 러너에 `maxIterations`(보통 5~10회)와 요청 전체의 wall-clock 타임아웃, 토큰 예산 상한을 모두 설정했는가?
+- [ ] 동일한 `(toolName, arguments)` 쌍이 연속 호출될 때 이를 감지해 경고하거나 중단하는 Cycle Detection 로직이 있는가?
+- [ ] 도구 실행 실패 시 추상적인 에러 문구 대신 모델이 인자를 고칠 수 있는 구체적인 오류 원인을 `Observation`으로 반환하는가?
+- [ ] 대용량 도구 응답을 히스토리에 넣기 전에 호스트에서 필요한 필드만 프로젝션하고 길이를 제한하는가?
+- [ ] 모든 `AgentStep`의 도구 이름, 소요 시간, 입출력 토큰 수를 구조화 로그로 남겨 사후 디버깅이 가능한가?
+
+### 참고 자료
+
+- ReAct 원 논문 (Yao et al., 2022, ICLR 2023):
+  {% linkpreview "https://arxiv.org/abs/2210.03629" %}
+- Anthropic Engineering — Building effective agents:
+  {% linkpreview "https://www.anthropic.com/engineering/building-effective-agents" %}
