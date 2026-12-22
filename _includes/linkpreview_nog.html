@@ -8,13 +8,13 @@
             href="{{ url }}"
             target="_blank"
             rel="noopener noreferrer"
-          >{{ title }}</a>
+          >{{ title | escape }}</a>
         </div>
         {% if description %}
-          <div class="jekyll-linkpreview-description">{{ description }}</div>
+          <div class="jekyll-linkpreview-description">{{ description | escape }}</div>
         {% endif %}
         <div class="jekyll-linkpreview-footer">
-          <span class="jekyll-linkpreview-domain">{{ domain }}</span>
+          <span class="jekyll-linkpreview-domain">{{ domain | escape }}</span>
         </div>
       </div>
     </div>

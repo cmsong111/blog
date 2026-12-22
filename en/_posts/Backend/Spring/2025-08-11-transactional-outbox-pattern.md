@@ -238,6 +238,7 @@ WHERE id IN (
 - [ ] If event order matters, have you restricted the relay to a single worker or added version checks on the consumer?
 - [ ] Are you alerting on rows that hit the `attempts` limit and running a batched cleanup job for old published rows?
 
-{% linkpreview "https://microservices.io/patterns/data/transactional-outbox.html" %}
+- [Microservices.io — Pattern: Transactional outbox](https://microservices.io/patterns/data/transactional-outbox.html)
+
 {% linkpreview "https://debezium.io/documentation/reference/stable/transformations/outbox-event-router.html" %}
 {% linkpreview "https://www.postgresql.org/docs/17/sql-select.html" %}

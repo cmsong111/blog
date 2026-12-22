@@ -237,6 +237,7 @@ WHERE id IN (
 - [ ] 순서 보장이 필요한 이벤트에 대해 단일 릴레이나 버전 비교를 적용했는가?
 - [ ] `attempts` 한도를 넘긴 행을 알림으로 감지하고 정리 배치를 돌리는가?
 
-{% linkpreview "https://microservices.io/patterns/data/transactional-outbox.html" %}
+- [Microservices.io — Pattern: Transactional outbox](https://microservices.io/patterns/data/transactional-outbox.html)
+
 {% linkpreview "https://debezium.io/documentation/reference/stable/transformations/outbox-event-router.html" %}
 {% linkpreview "https://www.postgresql.org/docs/17/sql-select.html" %}
