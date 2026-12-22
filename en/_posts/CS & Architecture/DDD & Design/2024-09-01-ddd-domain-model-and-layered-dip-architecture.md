@@ -17,11 +17,11 @@ image:
 
 ## Start with the terms the business uses
 
-A domain is the problem area a system serves. An online shop has several subdomains, including catalog, membership, orders, payments, and shipping. Each has its own reasons to change. If they all share a single service, a change to shipping rules can ripple through unrelated checkout code.
+A domain is the problem area a system serves. An online shop has several subdomains, including catalog, membership, orders, payments, and shipping. Each subdomain has its own rules, data, and cadence of change. If they all live inside a single service, a change to shipping rules can ripple through unrelated checkout or catalog code, making every deployment harder to verify.
 
-I start with a small conceptual model I can discuss with stakeholders. It identifies the decisions the system needs to make and names the facts those decisions depend on. As I implement the rules and learn where the model is incomplete, I revise the model and code together. The implementation model grows out of those iterations.
+Domain modeling splits into two layers of work: a **conceptual model** used to align with stakeholders and an **implementation model** that actually runs in production. Trying to perfect the conceptual model up front before writing code usually stalls the project in analysis. Instead, I start with a small conceptual model that names the decisions the system must make and the facts those decisions depend on. As I implement the rules and discover edge cases—such as partial cancellations or shipping address edits after preparation starts—I revise the model and code together. The implementation model grows out of those iterations rather than a one-shot blueprint.
 
-Ubiquitous language keeps that conversation grounded. If the team says an order is waiting for payment, `STEP_1` forces readers to translate a workflow number. `PAYMENT_WAITING` conveys the state the team discusses. `PREPARING` and `cancel()` do the same for the next business decision. When a test fails, the name should help a reader recognize the rule at stake.
+Ubiquitous language keeps that conversation grounded across product managers, operators, and engineers. If the team says an order is waiting for payment, naming the enum value `STEP_1` forces every reader to mentally translate a workflow number into business meaning. `PAYMENT_WAITING` conveys the exact state the team discusses. `PREPARING`, `SHIPPED`, and `cancel()` do the same for the next business decision. When a unit test fails or a production log prints an exception, the name immediately tells you which business rule broke without opening a separate specification document.
 
 ## Give entities behavior and values equality
 
@@ -34,7 +34,9 @@ An entity has an identity that survives state changes. An order is still the sam
 | Kotlin representation | A class with methods that express behavior | A `data class` with immutable properties where appropriate |
 | Examples | `Order`, `Member`, `Product` | `Money`, `Address`, `ShippingInfo`, `Receiver` |
 
-If two objects hold the same mutable `Address`, a change through one reference can alter both. The example values hold `val` properties and construct replacements. The `Money` operators return fresh values. The constructor rejects negative amounts for this shop's model. A model that uses credits or negative balances would need to spell out its own rule.
+If two objects hold a reference to the same mutable `Address`, modifying the zip code through one reference silently alters the other. That kind of aliasing bug is hard to trace in multi-step checkout flows. The example value objects avoid it by declaring every property as `val` and constructing a new instance whenever a value changes. In `Money`, the `plus` and `times` operators return fresh instances instead of mutating state in place. The `init` block enforces the shop's domain rule that an amount cannot be negative (`require(value >= 0)`). If another subdomain—such as ledger accounting or refunds—allows negative balances, it should model that rule explicitly rather than weakening `Money` for every caller.
+
+Notice also that `OrderNo` implements `Serializable`. In JPA, an `@EmbeddedId` composite or wrapped identifier must be serializable so the persistence provider can use it as a cache key and identity handle. Wrapping raw strings in dedicated value types like `OrderNo` prevents parameter-order mix-ups at compile time when a method accepts multiple identifiers.
 
 ```kotlin
 // com/example/shop/common/model/Money.kt
@@ -50,7 +52,7 @@ data class Money(val value: Int) {
 }
 ```
 
-Calling `cancel()` or `changeShippingInfo()` asks the order to enforce its shipping rule. If callers can assign `order.state` directly, each of them needs to remember the validation. Tests can exercise the rule without starting Spring. Cancellation ought to work while the order is waiting for payment or preparing, and a shipped order should reject cancellation and an address change.
+Calling `cancel()` or `changeShippingInfo()` asks the order to enforce its own shipping invariant through `verifyNotYetShipped()`. Declaring `protected set` on `shippingInfo`, `totalAmounts`, and `state` keeps JPA able to populate fields while stopping outside callers from assigning `order.state = OrderState.CANCELED` directly. When an entity exposes public setters, business rules leak into whichever application service touches the object, turning the domain into an anemic data container. With behavior methods on `Order`, unit tests can verify state transitions without starting Spring or a database: cancellation succeeds while the order is `PAYMENT_WAITING` or `PREPARING`, and throws an `IllegalStateException` once the order is `SHIPPED`.
 
 ```kotlin
 // com/example/shop/order/domain/OrderModels.kt
@@ -140,9 +142,15 @@ When several objects must change together, I put their invariants behind an [agg
 
 ## Point infrastructure dependencies inward
 
-The four layers divide the work by concern. Presentation translates an HTTP request into input the application can use. Application coordinates the transaction and use case. Domain owns the rules. Infrastructure implements database access and external integrations.
+DDD organizes an application into four layers by responsibility:
+- **Presentation**: parses HTTP requests, validates input format, and formats responses.
+- **Application**: coordinates transactions, loads aggregates, and delegates work to the domain.
+- **Domain**: owns business rules, state transitions, and domain concepts.
+- **Infrastructure**: implements persistence, messaging, rule engines, and external API clients.
 
-The dependency inversion principle (DIP) lets the domain define a dependency in its own vocabulary. Here, `CalculateDiscountService` needs a `RuleDiscounter`. That interface belongs to the domain. `DroolsRuleDiscounter` adapts the rule engine to it.
+In a naive layered design, high-level application and domain classes import concrete infrastructure classes directly. If `CalculateDiscountService` depends on `DroolsRuleDiscounter`, swapping the rule engine forces changes in business code, and testing the discount use case requires booting or mocking the underlying engine's runtime.
+
+The dependency inversion principle (DIP) flips that compile-time arrow. Instead of the high-level module depending on a low-level implementation, the domain defines an abstraction in its own vocabulary—`RuleDiscounter`—and the infrastructure layer implements it. `CalculateDiscountService` calls `RuleDiscounter`, while `DroolsRuleDiscounter` adapts the concrete rule engine to that contract.
 
 ```mermaid
 flowchart TD
@@ -198,25 +206,30 @@ class DroolsRuleDiscounter : RuleDiscounter {
 }
 ```
 
-At compile time, the domain and application have no import of `DroolsRuleDiscounter`. At runtime, Spring's `DefaultListableBeanFactory` registers the infrastructure component and resolves the constructor parameter by type. Replacing the rule engine affects the adapter and its wiring. The use case continues to call the same interface.
+At compile time, neither `order.domain` nor `order.application` imports `DroolsRuleDiscounter`. At startup, Spring's `DefaultListableBeanFactory` registers the `@Component` bean from the infrastructure package and injects it into `CalculateDiscountService` by the `RuleDiscounter` type. Compile-time dependencies point inward toward the domain, while runtime execution still flows outward to the concrete adapter. Replacing the rule engine only touches the adapter and its Spring wiring, and unit tests can pass a plain Kotlin fake implementing `RuleDiscounter` with zero Spring context startup.
 
-I group these packages under a feature such as `com.example.shop.order` so the service, model, and adapter are easy to find together. A package boundary also makes model ownership apparent before a separate module or deployment is necessary.
+For package layout, I group code by subdomain (`com.example.shop.order.{domain, application, infra}`) rather than top-level technical layers (`controller`, `service`, `repository`). When a feature changes, its controller, application service, domain model, and adapter sit in the same subtree. That layout keeps cohesion high and makes module boundaries visible long before a separate Gradle module or microservice split is warranted.
 
 ## Watch for equality and proxy surprises
 
-Kotlin `data class` generates `equals()`, `hashCode()`, `toString()`, and `copy()` from the primary constructor properties. Those defaults fit small immutable values. An entity can have mutable state, lazy associations, and a persistence provider proxy. Comparing fields can trigger SQL or make objects disappear from a hash-based collection when a field changes. `toString()` can traverse an association that leads back to the entity. A final type can also prevent Hibernate from using a subclass proxy.
+A common mistake in Kotlin JPA projects is annotating a `data class` with `@Entity`. Value objects mapped with `@Embeddable` benefit from `data class` because value equality is their entire point. Entities are different, and `data class` causes four concrete problems with Hibernate:
 
-> Use identity for entity equality and check how your JPA provider proxies the type. If the identifier is assigned on insert, account for the transient state before using it as a hash key.
+1. **Broken lazy proxies**: Kotlin `data class` is `final` and cannot be subclassed, which blocks Hibernate's ByteBuddy subclass proxy generation for lazy loading.
+2. **Accidental SQL and broken `HashSet` membership**: The generated `equals()` and `hashCode()` include every primary constructor property. Touching a lazy association inside `equals()` can trigger extra queries or throw `LazyInitializationException`, and mutating a property—or assigning a generated ID on insert—changes the hash code after the entity is already inside a `Set`.
+3. **Infinite recursion in `toString()`**: Bidirectional associations can recurse until `StackOverflowError` when logged.
+4. **Bypassed invariants via `copy()`**: Callers can clone an entity with an invalid state combination, skipping `verifyNotYetShipped()` and other domain guards.
+
+> Use a regular `class` for `@Entity` with identity-based equality, and reserve `data class` for immutable value objects. If an identifier is generated on insert, account for the transient `null` state before storing the entity in a hash-based collection.
 {: .prompt-warning }
 
-I introduce an interface when it isolates a significant dependency, such as a database, payment provider, or rules engine. An interface for every concrete class adds a second place to look even where there is no meaningful boundary.
+**When not to apply DIP**: Avoid extracting a 1:1 interface for every single concrete class in the codebase. Mechanical interfaces add indirection and jump-to-definition overhead without providing a real architectural seam. Introduce a DIP interface only at boundaries that genuinely need technology isolation, multiple implementations, or lightweight test doubles—such as persistence, payment gateways, notification providers, or external rule engines.
 
 ## Checks before extending the model
 
-- Name each state and action in terms the business already uses.
-- Put rules that must hold after each change behind behavior methods.
-- Keep value equality stable and entity state changes explicit.
-- Test the rules without infrastructure, then test how the adapter is wired.
+- [ ] Name each enum state and behavior method using the team's ubiquitous language rather than generic step codes.
+- [ ] Keep state-change invariants inside entity behavior methods (`cancel()`, `changeShippingInfo()`) and restrict direct property setters.
+- [ ] Use regular classes for JPA `@Entity` types and reserve `data class` for immutable value objects.
+- [ ] Apply DIP selectively at infrastructure boundaries and verify domain rules with fast unit tests that do not start Spring.
 
 The original Java samples are maintained alongside the book.
 

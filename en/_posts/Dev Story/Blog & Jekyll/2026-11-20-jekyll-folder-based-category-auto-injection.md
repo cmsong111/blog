@@ -47,9 +47,9 @@ flowchart TD
     D --> E["Render HTML & write _site/"]
 ```
 
-If you attach your logic to `:posts, :pre_render`, it runs too late. Both Chirpy's `/categories/` index page and `jekyll-archives`'s `/categories/:name/` pages are constructed during the `generate` phase by reading `site.categories`—which is populated before rendering ever starts.
+If you attach your logic to `:posts, :pre_render`, it runs too late. Both Chirpy's `/categories/` index page and `jekyll-archives`'s `/categories/:name/` pages are constructed during the `generate` phase by reading `site.categories`—which Jekyll computes from each document's `data['categories']` before rendering ever starts. Modifying `post.data['categories']` inside `:pre_render` might update a single post's breadcrumb label, while leaving `/categories/` counts and archive pages completely empty or stale.
 
-Registering on **`Jekyll::Hooks.register :site, :post_read`** runs immediately after Jekyll loads all posts into `site.posts.docs` and right before `generate` begins. Mutating `post.data['categories']` here ensures that category archive pages, sidebar counts, post breadcrumbs, and JSON-LD metadata all see the exact same values.
+Registering on **`Jekyll::Hooks.register :site, :post_read`** hits the exact boundary between `read` and `generate`. At that moment, Jekyll has already parsed every Markdown file and its YAML Front Matter into `site.posts.docs`, yet no generator plugin has read `site.categories` yet. Mutating `post.data['categories']` here ensures that category archive pages, sidebar counts, post breadcrumbs, and JSON-LD `BreadcrumbList` metadata all read the exact same hierarchy without any secondary sync step.
 
 ---
 
@@ -86,9 +86,11 @@ end
 
 Here is what each line does:
 
-1. `post.relative_path.sub(%r{^_posts/}, '')` strips the leading `_posts/` prefix (if you also run a multilingual build with `collections_dir: en`, strip `%r{^(?:en/)?_posts/}` instead—see [Building a bilingual Jekyll Chirpy blog with dual builds](/en/posts/jekyll-chirpy-multilingual-dual-build/)).
-2. `.split('/')[0...-1]` splits the path segments and drops the final filename, leaving only the directory chain.
-3. If the post lives directly inside `_posts/` (`subdirs.empty?`), the hook leaves any explicit Front Matter untouched. Both one-level (`_posts/Dev/`) and two-level (`_posts/Blog/Jekyll/`) hierarchies work identically.
+1. `post.relative_path.sub(%r{^_posts/}, '')` strips the leading `_posts/` prefix so only the topic hierarchy remains. If you also run a multilingual build with `collections_dir: en`, change the pattern to `%r{^(?:en/)?_posts/}` so both Korean and English collections share the same hook—see [Building a bilingual Jekyll Chirpy blog with dual builds](/en/posts/jekyll-chirpy-multilingual-dual-build/).
+2. `.split('/')[0...-1]` splits the remaining path segments and drops the final Markdown filename, leaving an ordered array of parent and child directory names.
+3. Because the assignment runs inside `unless subdirs.empty?`, any post placed directly under `_posts/` keeps whatever explicit `categories` it declares in Front Matter. Both one-level (`_posts/Dev/`) and two-level (`_posts/Blog/Jekyll/`) hierarchies work identically, and moving a post to another folder with `git mv` updates its category automatically on the next build.
+
+Note that this hook intentionally overwrites any stale `categories:` field left in Front Matter whenever a post lives inside a subdirectory. That makes the directory tree on disk authoritative instead of merging two competing lists.
 
 With the plugin in place, omit `categories` from your post Front Matter and keep only `tags`:
 
@@ -113,6 +115,11 @@ ls /tmp/_site/categories/
 ```
 
 You should see a slugified directory for every parent and child folder under `_posts/` (for example, `blog/`, `jekyll/`, `spring/`, `jpa/`), with no leftover duplicates caused by casing typos.
+
+To double-check that the injected values flowed through every template layer, inspect two generated files inside `/tmp/_site/`:
+
+- **`/tmp/_site/categories/index.html`**: Confirm that each parent category expands to the expected child categories and that the post count badge matches the number of Markdown files in that folder on disk.
+- **Any generated post HTML (`/tmp/_site/posts/<slug>/index.html`)**: Confirm that the top breadcrumb trail displays `Home > Parent > Child` and links to the slugified `/categories/<slug>/` pages without 404s. Running `bundle exec htmlproofer /tmp/_site --disable-external` catches any broken category links right away.
 
 ---
 
@@ -170,7 +177,10 @@ If a directory name contains a space—such as `_posts/Home Server/Containers/`�
 
 ### 4. Avoid duplicate subcategory names across different parents
 
-In Chirpy and `jekyll-archives`, each category name maps to a single flat URL (`/categories/<slug>/`). Don't create the same subcategory name under two different parent folders (for example, `_posts/Spring/Testing/` and `_posts/Kotlin/Testing/`), or both folders will collide into the same `/categories/testing/` archive page.
+> Warning: In Chirpy and `jekyll-archives`, every category name maps to a single flat URL (`/categories/<slug>/`). Creating the same subcategory name under two different parent folders—such as `_posts/Spring/Testing/` and `_posts/Kotlin/Testing/`—causes both folders to collide into the same `/categories/testing/` archive page, breaking category counts and parent-child grouping.
+{: .prompt-warning }
+
+Before adding a new subcategory folder, check that its slug is unique across the entire `_posts/` tree. When two top-level domains share a generic topic like testing or security, give each folder a distinct name (for example, `Auth & Security` under `Backend` vs. `AI Eval & CLI` under `AI`) so their archive slugs never overlap.
 
 ---
 

@@ -14,7 +14,11 @@ mermaid: true
 
 ## Why HTTPS combines asymmetric and symmetric encryption
 
-In a certificate-based HTTPS handshake, ECDHE lets both peers agree on a shared secret without sending it over the wire. The server signs the handshake to prove it holds the private key for its certificate. Both sides derive traffic keys from the shared secret, then protect HTTP data with a symmetric AEAD cipher such as AES-GCM or ChaCha20-Poly1305.
+To protect HTTP traffic over an untrusted network, TLS has to guarantee three properties at the same time: **confidentiality** so eavesdroppers can't read payloads, **integrity** so tampering gets caught immediately, and **authentication** so the client knows it's talking to the real domain owner rather than an active attacker.
+
+Neither cryptographic family solves all three alone. Symmetric encryption is fast enough for gigabits of HTTP traffic, but two parties that have never met can't safely send a shared secret over a public wire (the key-distribution problem). Asymmetric cryptography solves key distribution and identity verification with public/private key pairs, yet encrypting every HTTP response body with RSA or elliptic-curve math would burn far too much CPU.
+
+That's why a certificate-based HTTPS handshake splits the job across a hybrid pipeline. First, **ECDHE (Elliptic Curve Diffie-Hellman Ephemeral)** lets both peers agree on a shared secret without sending that secret over the wire. Second, the server signs the handshake transcript (`CertificateVerify`) with the private key matching its X.509 certificate, proving it actually controls that key. Third, both sides derive session keys from the shared secret and switch to a symmetric **AEAD (Authenticated Encryption with Associated Data)** cipher—such as AES-GCM or ChaCha20-Poly1305—which encrypts the HTTP stream and attaches an authentication tag to every record.
 
 ## TLS 1.2 vs. TLS 1.3 handshakes
 
@@ -44,13 +48,17 @@ sequenceDiagram
 | Forward secrecy | Available with an ephemeral key exchange | Available with an ephemeral key exchange |
 | Server certificate | Plaintext | Encrypted after `ServerHello` with handshake keys |
 
-A `HelloRetryRequest` asking for a different key share adds a round trip. Resumption can use a pre-shared key (PSK) on its own or combine it with an ephemeral key exchange. PSK-only sessions and 0-RTT early data lack forward secrecy. Early data can also be replayed, so reserve it for requests the server can safely process more than once.
+TLS 1.3 cuts a full round trip by letting the client send a speculative `key_share` for a common group such as `x25519` inside the very first `ClientHello`. When the server supports that group, it replies with its own `key_share` in `ServerHello`, derives handshake keys right away, and sends `EncryptedExtensions`, `Certificate`, `CertificateVerify`, and `Finished` in the same flight. Encrypting the server certificate after `ServerHello` also hides certificate metadata that traveled in plaintext under TLS 1.2.
+
+If the server doesn't accept the client's offered group, it answers with a `HelloRetryRequest` asking for a different `key_share`, which adds one round trip. Session resumption can use a pre-shared key (PSK) alone or combine PSK with an ephemeral key exchange (`psk_dhe_ke`). PSK-only sessions and 0-RTT early data don't provide forward secrecy for that first flight. Early data can also be replayed by an on-path attacker, so reserve it strictly for idempotent read requests that the server can safely process more than once.
 
 ## X.509 certificate chains and SNI
 
-The server sends its leaf certificate first, followed by any intermediate certificates the client needs to build a path. The root typically comes from the client's trust store. The client validates the certification path and validity periods, then checks the requested hostname against the leaf certificate's Subject Alternative Name (SAN).
+A TLS client doesn't trust a server's certificate in isolation. Instead, it validates a **chain of trust** from the server's leaf certificate up to a **Root CA** pre-installed in the operating system or JVM truststore. In public PKI, Root CA private keys stay offline to limit blast radius, and one or more **Intermediate CAs** sign the actual leaf certificates issued to domains.
 
-When several HTTPS domains share an IP address, the server has to choose a certificate before it can read the HTTP request. It can use the Server Name Indication (SNI) in the `ClientHello`. With Encrypted Client Hello (ECH), the inner `ClientHello` carrying the real server name is encrypted.
+Because clients only ship with root certificates, the server must send its leaf certificate first, followed by every intermediate certificate required to bridge the gap to that root (typically packaged as `fullchain.pem`). Sending the root certificate itself wastes bytes because the client ignores an untrusted root from the wire and looks up its own local copy anyway. Once the path builds cleanly, the client checks validity dates, signatures, and whether the requested hostname matches an entry in the leaf certificate's **Subject Alternative Name (SAN)** extension. Modern TLS clients and RFC 5280 rely on SAN matching rather than the deprecated `CN` (Common Name) field.
+
+When several HTTPS domains share a single IP address—standard behind cloud load balancers, CDNs, or reverse proxies—the server has to pick the right certificate before it can decrypt the HTTP `Host` header. It reads the **Server Name Indication (SNI)** extension inside the client's `ClientHello` to select the matching certificate. Because plain SNI travels unencrypted, network observers can still see which hostname a client is connecting to; **Encrypted Client Hello (ECH)** closes that gap by encrypting the inner `ClientHello` that carries the real server name.
 
 ## Debugging TLS 1.3 and certificate chains with OpenSSL
 
@@ -68,15 +76,18 @@ openssl s_client -connect api.example.com:443 \
   | openssl x509 -noout -subject -issuer -dates -ext subjectAltName
 ```
 
-`-showcerts` lists the certificates the server sent. The verification log can also include the depth of a root found in the local trust store.
+`-showcerts` lists the certificates the server sent in order, starting at depth `0` (leaf) and moving up through depth `1` (intermediate). The verification log can also include the depth of a root found in the local trust store. When triaging a broken endpoint, focus on three lines in the output: the negotiated protocol (`TLSv1.3`) and cipher suite, the `Certificate chain` depths confirming intermediates are present, and the final `Verify return code` (`0 (ok)` means valid; `20` points to a missing intermediate or untrusted root; `62` flags a hostname mismatch against SAN).
 
 **Local TLS check.** I used OpenSSL 3.6.5 with temporary certificates. With the address and hostname set to the local server and its certificate trusted, the `s_client` command reported `TLSv1.3` and `Verify return code: 0 (ok)`. Changing only the verification hostname stopped the connection with error 62. In a separate local chain check, omitting the intermediate returned error 20.
 
 ## Production certificate pitfalls and checklist
 
-A client that caches a missing intermediate or fetches it through AIA may still connect successfully. A client that cannot build the certification path fails verification.
+> Warning: **Missing intermediate certificates** often look fine in desktop browsers—which cache intermediates or fetch them via AIA—while breaking JVM, Go, and `curl` clients with `unable to get local issuer certificate` (error 20). Likewise, **TLS 1.3 0-RTT early data** is vulnerable to replay attacks, so never enable it on non-idempotent routes such as payments or order creation.
+{: .prompt-warning }
 
-The default SunJSSE implementation in Java 21 uses `javax.net.ssl.trustStore` when set. Otherwise it looks for `jssecacerts` and then `cacerts`. For a private CA, import its root into a dedicated truststore and point the JVM to that file.
+A client that caches a missing intermediate or fetches it through Authority Information Access (AIA) may still connect without visible errors. Server-to-server HTTP clients and background workers rarely perform AIA chasing, so a server misconfigured with `cert.pem` instead of `fullchain.pem` fails verification the moment a backend service calls it.
+
+The default SunJSSE implementation in Java 21 uses `javax.net.ssl.trustStore` when set; otherwise it falls back to `jssecacerts` and then the JDK's `cacerts`. Avoid editing the global JDK `cacerts` in place, since container rebuilds or JDK patch upgrades wipe those changes. For a private or internal CA, import its root certificate into a dedicated PKCS12 truststore and pass `-Djavax.net.ssl.trustStore=/app/certs/custom-truststore.p12` to the JVM.
 
 ```bash
 keytool -importcert \
@@ -86,9 +97,21 @@ keytool -importcert \
   -storetype PKCS12 -storepass:env TRUSTSTORE_PASSWORD
 ```
 
-A server may keep serving the old certificate if it fails to reload after renewal. Check expiration at the live HTTPS endpoint as well as on disk.
+Certificate renewal can also fail silently at the reload step: Certbot or an ACME client writes the new files to disk, yet Nginx or an ingress controller keeps serving the old certificate from memory until reloaded. Always monitor expiration against the live HTTPS endpoint rather than relying solely on files on disk.
 
-- [RFC 9846 - TLS 1.3](https://www.rfc-editor.org/rfc/rfc9846.html) · [RFC 8446 at original publication](https://www.rfc-editor.org/rfc/rfc8446.html)
-- [RFC 5280 - Internet X.509 Public Key Infrastructure](https://datatracker.ietf.org/doc/html/rfc5280)
+Run through this checklist whenever you deploy or rotate TLS certificates:
+
+- [ ] Confirm `TLSv1.3` negotiation and `Verify return code: 0 (ok)` with `openssl s_client -showcerts -verify_hostname <host> -verify_return_error`.
+- [ ] Serve the full certificate chain (`fullchain.pem`) containing both the leaf and intermediate CA certificates.
+- [ ] Keep 0-RTT early data (`ssl_early_data`) disabled on any route that mutates state or isn't strictly idempotent.
+- [ ] Alert on certificate expiration by probing live HTTPS endpoints, not just checking certificate files on disk.
+
+## References
+
+{% linkpreview "https://www.rfc-editor.org/rfc/rfc9846.html" %}
+
+{% linkpreview "https://datatracker.ietf.org/doc/html/rfc5280" %}
+
+- [RFC 9846 - TLS 1.3](https://www.rfc-editor.org/rfc/rfc9846.html)
 - [OpenSSL 3.6 - s_client](https://docs.openssl.org/3.6/man1/openssl-s_client/)
 - [Java 21 - JSSE Reference Guide](https://docs.oracle.com/en/java/javase/21/security/java-secure-socket-extension-jsse-reference-guide.html)

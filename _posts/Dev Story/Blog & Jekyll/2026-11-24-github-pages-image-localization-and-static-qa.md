@@ -21,7 +21,7 @@ mermaid: true
 | 외부 플랫폼 핫링크 | Git 저장소 용량을 차지하지 않음 | 정책 변경·삭제 시 즉시 깨짐, 성능 제어 불가 |
 | 로컬 저장 + jsDelivr CDN | 저장소와 생명주기 일치, 글로벌 엣지 캐싱 | 대용량 이미지 누적 시 저장소 비대화(1MB 관리 필요) |
 
-이를 해결하기 위해 외부 이미지를 모두 `assets/images/YYYY-MM-DD/`로 내려받아 내재화하고, 로컬 개발과 프로덕션 배포의 미디어 서빙 경로를 분리했습니다.
+이를 해결하기 위해 외부 이미지를 모두 `assets/images/YYYY-MM-DD/`로 내려받아 내재화하고, 로컬 개발과 프로덕션 배포의 미디어 서빙 경로를 분리했습니다. 다만 고해상도 사진이나 대용량 영상이 수백 개씩 쌓이는 사이트라면 Git 저장소 대신 Cloudflare R2나 S3 같은 오브젝트 스토리지를 쓰는 편이 맞습니다. 300KB 이하 다이어그램·스크린샷 중심의 기술 블로그에서는 저장소 내재화와 jsDelivr 조합이 관리 비용을 가장 크게 줄여 줍니다.
 
 ```mermaid
 flowchart TD
@@ -40,7 +40,7 @@ flowchart TD
 cdn: 'https://cdn.jsdelivr.net/gh/cmsong111/blog@main'
 ```
 
-덕분에 로컬 미리보기에서는 방금 저장한 이미지가 즉시 보이고, `main` 브랜치 배포 시에만 자동으로 jsDelivr Multi-CDN 주소로 서빙됩니다.
+덕분에 로컬 미리보기에서는 방금 저장한 이미지가 즉시 보이고, `main` 브랜치 배포 시에만 자동으로 jsDelivr Multi-CDN 주소로 서빙됩니다. jsDelivr의 캐시 헤더(`max-age`, `s-maxage`)와 Purge API 동작은 [jsDelivr CDN을 활용한 GitHub Pages 이미지 캐싱 최적화](/posts/github-pages-image-cdn-caching/)에서 자세히 다루었습니다.
 
 ## 이중 슬래시 오타로 발생한 고아 이미지 오탐과 복구
 
@@ -118,3 +118,14 @@ Bookworm 기반 이미지는 `/usr/local/bundle` 하위 디렉터리가 `root` �
 1. **저장소 용량과 1MB 상한**: 무압축 스크린샷이 누적되면 클론 속도가 느려집니다. 불필요한 여백을 자르고 `qa_check.py`의 `1MB` 경고 기준 이하로 PNG·WebP 용량을 관리합니다.
 2. **`htmlproofer --disable-external` 운용**: CI에서 외부 URL까지 매번 검사하면 일시적 타임아웃이나 `403`/`429` 차단으로 배포가 자주 실패합니다. CI는 내부 무결성 검증에 집중하고 외부 링크는 분기별로 별도 점검합니다.
 3. **정적 QA와 실제 빌드의 역할 분담**: `qa_check.py`는 Ruby 없이 1초 만에 마크다운·설정 오류를 잡는 1차 방어선이고, Liquid 렌더링과 최종 HTML 링크 무결성은 `jekyll build` + `htmlproofer`가 담당하는 2중 구조로 운영해야 빈틈이 없습니다.
+
+### 유지보수 체크리스트
+
+- [ ] 개별 이미지 용량을 1MB 이하로 유지하고 불필요한 여백을 크롭해 저장소 비대화 방지
+- [ ] CI에서는 `htmlproofer --disable-external`로 내부 링크·이미지 무결성에 집중하고 외부 링크는 주기적 별도 점검
+- [ ] 1차 정적 규칙(`qa_check.py`)과 2차 실제 빌드(`jekyll build` + `htmlproofer`)의 2중 검증 체계 유지
+- [ ] 외부에 공개하지 않을 루트 문서(`AGENTS.md`, 내부 메모 등)는 `_config.yml`의 `exclude`에 빠짐없이 등록
+
+`htmlproofer`의 CLI 옵션과 외부 링크 예외 설정은 공식 저장소 문서를 참고하시기 바랍니다.
+
+{% linkpreview "https://github.com/gjtorikian/html-proofer" %}

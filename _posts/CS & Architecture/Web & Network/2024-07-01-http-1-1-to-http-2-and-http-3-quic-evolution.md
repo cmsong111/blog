@@ -105,10 +105,20 @@ curl -sS -o /dev/null --http3-only \
 - **0-RTT 재전송 위험**. 초기 데이터는 재전송되어 같은 요청이 다시 처리될 수 있습니다. 결제처럼 부작용이 있는 요청에는 초기 데이터를 사용하지 않습니다. 서버는 재전송을 감당할 수 없는 요청의 조기 처리를 거부할 수 있습니다.
 - **내부 마이크로서비스 HTTP/2와 L4 로드밸런싱 불균형**: HTTP/2는 단일 장기 TCP 커넥션에 여러 요청을 실으므로 커넥션 단위로 분배하는 L4 로드밸런서(AWS NLB, kube-proxy) 뒤에서 오토스케일링이 일어나도 기존 연결의 요청은 새 Pod로 분산되지 않습니다. 불균형이 오래 지속되면 L7 프록시나 클라이언트 측 부하 분산을 검토할 수 있습니다.
 
-- [RFC 9113 - HTTP/2](https://datatracker.ietf.org/doc/html/rfc9113)
-- [RFC 9114 - HTTP/3](https://datatracker.ietf.org/doc/html/rfc9114)
-- [RFC 9000 - QUIC](https://datatracker.ietf.org/doc/html/rfc9000)
+프로덕션에 HTTP/2 또는 HTTP/3를 도입하기 전에 아래 항목을 점검합니다.
 
+- [ ] `Alt-Svc`로 HTTP/3를 광고할 때도 UDP 차단 클라이언트가 폴백할 수 있도록 TCP 443(HTTP/2)을 함께 유지합니다.
+- [ ] 비멱등 API 경로에서는 0-RTT 초기 데이터를 비활성화하거나 재전송 방지 토큰 없이는 `ssl_early_data off`를 유지합니다.
+- [ ] 오토스케일링 이후 장기 HTTP/2·gRPC 커넥션이 기존 Pod에만 묶여 트래픽 불균형을 만들지 않는지 확인합니다.
+- [ ] 사내망 외부 환경에서 `curl`로 `Alt-Svc` 헤더와 `--http3-only` 응답 시간을 직접 검증합니다.
+
+## 참고 자료
+
+{% linkpreview "https://datatracker.ietf.org/doc/html/rfc9113" %}
+
+{% linkpreview "https://datatracker.ietf.org/doc/html/rfc9114" %}
+
+- [RFC 9000 - QUIC](https://datatracker.ietf.org/doc/html/rfc9000)
 - [RFC 9204 - QPACK](https://www.rfc-editor.org/rfc/rfc9204.html#section-2.1.2)
 - [RFC 8470 - Using Early Data in HTTP](https://www.rfc-editor.org/rfc/rfc8470.html)
 - [Nginx HTTP/2](https://nginx.org/en/docs/http/ngx_http_v2_module.html#http2) · [Nginx HTTP/3](https://nginx.org/en/docs/http/ngx_http_v3_module.html)

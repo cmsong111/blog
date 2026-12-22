@@ -91,6 +91,21 @@ GitHub 공개 저장소를 원본 소스(Origin)로 삼아 무료로 전 세계�
   ```
 - **공식 CORS 및 WebP/HTTP2 지원**: 모든 브라우저와 서치엔진에서 경고 없이 완벽히 동작합니다.
 
+### 이미지 서빙 방식 비교
+
+| 방식 | 비용 | GitHub 저장소 단일 관리 | 별도 업로드 단계 | 적합한 상황 |
+| :--- | :--- | :--- | :--- | :--- |
+| **GitHub Pages 직접 서빙** | 무료 | 예 | 없음 | 텍스트 위주·저트래픽 블로그 |
+| **jsDelivr CDN (`@main`)** | 무료 | 예 (공개 저장소 필수) | 없음 | GitHub Pages 기반 공개 Jekyll 블로그 |
+| **Cloudflare R2 / S3 + CDN** | 무료 티어 / 종량 | 아니오 (외부 버킷) | 필요 | 비공개 저장소 또는 1GB 초과 미디어 보관 |
+
+### 언제 jsDelivr를 쓰지 말아야 하는가
+
+다음 두 가지 조건에 해당한다면 jsDelivr 대신 오브젝트 스토리지(Cloudflare R2, S3 등)를 선택하는 편이 안전합니다.
+
+1. **블로그 저장소가 비공개(Private)인 경우**: jsDelivr는 **공개(Public)** GitHub 저장소만 미러링할 수 있습니다.
+2. **대용량 영상이나 고해상도 원본 이미지가 많은 경우**: jsDelivr는 파일당 크기 제한(50MB)이 있고, GitHub Pages 역시 저장소 전체 용량을 1GB 미만으로 유지하길 권장합니다. 수 GB 단위의 미디어 아카이브는 Git 외부 버킷에 분리해야 합니다.
+
 ---
 
 ## 5. 실전 구현 단계
@@ -175,6 +190,9 @@ curl -X POST "https://purge.jsdelivr.net/gh/cmsong111/blog@main/assets/images/20
 
 호출 즉시 전 세계 엣지 노드의 캐시가 초기화되고 GitHub 저장소의 최신 이미지를 다시 페치하여 동기화합니다.
 
+> 주의: `@main` 브랜치 기준 URL은 CDN 엣지 서버에 최대 12시간(`s-maxage=43200`) 동안 캐시됩니다. 기존 이미지를 같은 파일명으로 덮어쓰고 푸시하면 Purge API를 호출하거나 파일명을 변경(`-v2.png`)하기 전까지 방문자에게 예전 이미지가 계속 보일 수 있습니다.
+{: .prompt-warning }
+
 ---
 
 ## 8. 마치며
@@ -185,4 +203,16 @@ curl -X POST "https://purge.jsdelivr.net/gh/cmsong111/blog@main/assets/images/20
 2. **글로벌 로딩 속도(TTFB) 개선**: 방문자와 가장 가까운 Anycast Edge POP에서 이미지를 즉시 전달하여 체감 로딩 속도가 획기적으로 개선되었습니다.
 3. **개발자 작성 경험(DX) 100% 보존**: 마크다운 본문에는 여전히 `/assets/images/...` 로컬 경로만 작성하면 되므로, VS Code 미리보기와 로컬 개발 환경이 전혀 깨지지 않습니다.
 
-동일한 고민을 하고 계신 정적 블로그 운영자분들께 이 **'Jekyll 환경 분리 + jsDelivr 오픈소스 CDN'** 조합을 적극 추천합니다.
+동일한 고민을 하고 계신 정적 블로그 운영자분들께 이 **'Jekyll 환경 분리 + jsDelivr 오픈소스 CDN'** 조합을 적극 추천합니다. 외부 핫링크 이미지를 로컬로 이관하고 정적 QA로 경로 오타를 잡는 파이프라인은 [GitHub Pages 블로그 외부 이미지 내재화와 정적 QA 자동화](/posts/github-pages-image-localization-and-static-qa/)에서 이어서 확인할 수 있습니다.
+
+### 운영 체크리스트
+
+- [ ] 블로그 GitHub 저장소가 공개(Public) 상태인지 확인 (`cdn.jsdelivr.net/gh/...` 필수 조건)
+- [ ] `_config.yml`의 `cdn:`은 비워 두고 `_config_prod.yml`에만 jsDelivr 엔드포인트 선언
+- [ ] `.github/workflows/pages-deploy.yml`에 `--config _config.yml,_config_prod.yml` 옵션 적용
+- [ ] 마크다운 이미지 경로를 이중 슬래시 없는 `/assets/images/...` 루트 상대 경로로 통일
+- [ ] 저장소 비대화를 막기 위해 개별 이미지 용량을 1MB 이하(WebP 또는 최적화 PNG)로 관리
+
+jsDelivr의 GitHub URL 규격과 Purge API 사용법은 공식 문서에서 확인할 수 있습니다.
+
+{% linkpreview "https://www.jsdelivr.com/documentation" %}

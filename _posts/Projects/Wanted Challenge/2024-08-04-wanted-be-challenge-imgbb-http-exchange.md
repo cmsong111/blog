@@ -263,6 +263,13 @@ fun createArticle(
 
 ## 정리
 
-외부 이미지 업로드 연동 시 `StorageService`로 프로파일별 구현을 분리하고, Spring 6 `@HttpExchange`·`RestClient`에 Connect/Read 타임아웃을 명시해 장애 전파를 막아야 합니다. 여기에 `TransactionTemplate`으로 외부 HTTP I/O와 DB 쓰기 트랜잭션을 분리하면 HikariCP 커넥션 풀을 안정적으로 보호할 수 있습니다.
+외부 이미지 업로드 연동 시 `StorageService`로 프로파일별 구현을 분리하고, Spring 6 `@HttpExchange`·`RestClient`에 Connect/Read 타임아웃을 명시해 장애 전파를 막아야 합니다. 여기에 `TransactionTemplate`으로 외부 HTTP I/O와 DB 쓰기 트랜잭션을 분리하면 HikariCP 커넥션 풀을 안정적으로 보호할 수 있습니다. 운영 적용 전에는 아래 4가지를 확인합니다.
+
+- [ ] 느린 Mock `StorageService` 환경에서 업로드 요청과 무관한 일반 조회 API를 동시에 호출해 커넥션 풀 대기가 발생하지 않는지 확인
+- [ ] `SimpleClientHttpRequestFactory`의 Connect(3초)·Read(10초) 타임아웃과 `max-file-size`/`max-request-size`(15MB) 제한이 의도대로 동작하는지 검증
+- [ ] 이미지 업로드 성공 직후 DB 저장이 실패하는 시나리오에서 고아 파일 정리 또는 보상 삭제 경로가 준비되어 있는지 점검
+- [ ] 다중 이미지 순차 업로드의 최대 첨부 개수 제한과 `spring.jpa.open-in-view: false` 설정이 유지되는지 확인
 
 {% linkpreview "https://docs.spring.io/spring-framework/reference/integration/rest-clients.html#rest-http-interface" %}
+
+{% linkpreview "https://github.com/cmsong111/Wanted-PreOnBoarding-Backend-Challenge" %}

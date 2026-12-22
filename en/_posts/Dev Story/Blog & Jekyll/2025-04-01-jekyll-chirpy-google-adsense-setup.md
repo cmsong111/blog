@@ -98,7 +98,7 @@ google.com, pub-9883771255224638, DIRECT, f08c47fec0942fa0
 > Replace `pub-9883771255224638` with your own publisher ID. Keep `f08c47fec0942fa0` as-is—it is Google's fixed TAG Certification Authority ID.
 {: .prompt-tip }
 
-After deploying, open `https://<your-domain>/ads.txt` in your browser (or check it with `curl -I`) to verify it returns `HTTP 200` and serves the exact line above.
+After deploying, open `https://<your-domain>/ads.txt` in your browser (or check it with `curl -I`) to verify it returns `HTTP 200` and serves the exact line above. Note that Google's `ads.txt` crawler refreshes periodically rather than instantaneously, so the warning banner in the AdSense console can take a few days to clear after the file goes live. Make sure your `robots.txt` does not disallow crawling `/ads.txt`, and verify that both `www` and apex redirects resolve cleanly to the canonical domain serving the file.
 
 ![Browser view of namju.kim/ads.txt displaying the authorized seller record](/assets/images/2025-04-01/ads-txt-browser-check.png)
 _Figure 1. Verifying that `/ads.txt` is publicly accessible at the domain root._
@@ -138,13 +138,22 @@ Once ads start serving, it's tempting to turn on every Auto ads format to maximi
 
 Most visitors arrive from a search engine trying to debug a production error or copy a config snippet. Full-screen vignette overlays and oversized mobile anchor banners get in the way of code blocks and drive readers straight back to search results.
 
+Before deciding how to keep ads running long-term, compare Auto ads against manual ad units on a Chirpy blog:
+
+| Dimension | Auto ads | Manual ad units |
+| :--- | :--- | :--- |
+| **Setup effort** | Low (single `<head>` script) | Moderate (explicit `<ins>` slots and SCSS) |
+| **Placement precision** | Low (can inject inside post cards or near code fences) | High (sidebar below TOC, before specific `<h2>`, post footer) |
+| **Mobile layout control** | Limited (vignettes and large square blocks can appear) | High (fixed `320x100` mobile banner and viewport checks) |
+| **Best stage to use** | Quick verification right after approval | Steady-state operation to protect code readability |
+
 > **Practical ad layout guardrails**
 > - **Disable or sharply limit vignette (full-screen) ads** so clicking between posts doesn't trigger modal popups.
 > - **Keep mobile anchor ads off or minimal** to preserve vertical space for code blocks on narrow screens.
 > - **Prefer in-article and bottom-of-post display units** that sit cleanly between sections without shifting layout mid-read.
 {: .prompt-warning }
 
-If you later find Auto ads placing slots in awkward spots—like right above a code fence or breaking Chirpy's sidebar—you can switch to manual placements. I documented that layout approach in [Customizing manual AdSense placement for Chirpy sidebar and mobile](/en/posts/chirpy-manual-adsense-sidebar-and-mobile-layout/).
+If you later find Auto ads placing slots in awkward spots—like right above a code fence or breaking Chirpy's sidebar—you can switch to manual placements. I documented that layout approach in [Placing manual AdSense units in Jekyll Chirpy safely](/en/posts/chirpy-manual-adsense-sidebar-and-mobile-layout/).
 
 ### Setup checklist
 
@@ -153,3 +162,7 @@ If you later find Auto ads placing slots in awkward spots—like right above a c
 - [ ] `ads.txt` committed at repository root and verified at `https://<your-domain>/ads.txt`
 - [ ] At least 10 original posts published, zero 404s, and About page completed
 - [ ] Aggressive Auto ad formats (vignettes, heavy mobile anchors) disabled after approval
+
+For Google's official syntax rules and troubleshooting steps for `ads.txt`, refer to the AdSense Help Center:
+
+{% linkpreview "https://support.google.com/adsense/answer/7532444" %}

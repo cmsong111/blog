@@ -329,4 +329,13 @@ fun updateArticle(
 > 2. **`setAuthorityPrefix("")` 누락**: 접두사를 비우지 않으면 `ROLE_ADMIN`이 `SCOPE_ROLE_ADMIN`으로 매핑되어 `hasRole('ROLE_ADMIN')`이 항상 403을 반환합니다. 200/401/403과 Refresh Token 혼용 차단 테스트를 함께 유지해야 합니다.
 {: .prompt-warning }
 
+보안 구성을 마무리하기 전에는 아래 4가지를 통합 테스트로 검증합니다.
+
+- [ ] 보호된 엔드포인트에서 미인증 요청은 `401`, 인증됐지만 작성자·관리자가 아닌 요청은 `403`을 반환하는지 확인
+- [ ] Access용 기본 디코더가 Refresh Token을 거부하고, `refreshJwtDecoder`가 Access Token을 거부하는지 확인
+- [ ] 관리자 토큰의 권한 목록이 `SCOPE_` 중복 없이 `ROLE_ADMIN`으로 정확히 매핑되는지 확인
+- [ ] 필터 체인 인증 실패(401)와 `@PreAuthorize` 인가 실패(403) 모두 동일한 JSON `ErrorResponse` 형식과 `traceId`를 포함하는지 확인
+
+{% linkpreview "https://docs.spring.io/spring-security/reference/servlet/oauth2/resource-server/jwt.html" %}
+
 {% linkpreview "https://github.com/cmsong111/Wanted-PreOnBoarding-Backend-Challenge" %}

@@ -17,9 +17,11 @@ image:
 
 ## Draw the boundary around a consistency rule
 
-A large object graph shows that objects are related. An aggregate needs a stronger reason to exist. Its members share a lifecycle or a rule that has to be true when a change commits. If a product holds every review ever written about it, a simple review action can needlessly enlarge the product's transaction and introduce lock contention.
+When a domain model grows to dozens of entities and value objects, a flat relationship diagram stops telling you which changes are safe. An **aggregate** groups closely related objects into a single consistency and transaction boundary so you can reason about invariants at a higher level.
 
-An order is a different case. Its lines and total have to agree. The shipping address can change only before shipment. Those rules give `Order`, `OrderLine`, and `ShippingInfo` a common boundary. `Member` and `Product` have independent lifecycles, so the order can refer to them without owning them.
+A common mistake is putting object B inside object A's aggregate simply because "A has B" in the UI or database schema. For example, a `Product` can accumulate tens of thousands of `Review` records over its lifetime. If `Review` lives inside the `Product` aggregate, every new review loads or locks the `Product` root, creating lock contention on unrelated catalog edits and degrading write throughput.
+
+True aggregate boundaries follow two criteria: **shared lifecycle** (created, modified, and deleted together) and **transactional invariants** (rules that must hold simultaneously at commit time). An `Order` fits both criteria. Its `OrderLine` items and `totalAmounts` must always match, and `ShippingInfo` can change only while the order is not yet shipped. `Order`, `OrderLine`, and `ShippingInfo` therefore belong in one aggregate, whereas `Member` and `Product` evolve on independent schedules and belong in separate aggregates.
 
 ```mermaid
 flowchart TD
@@ -33,7 +35,7 @@ When I find a candidate boundary, I list the invariants and ask what happens if 
 
 ## Route every change through the root
 
-`Order` is the aggregate root. If an application service can append directly to a mutable order-line list, it can skip recalculation and validation. The root keeps its mutable list private, exposes a copy, and changes its state through behavior methods. The nested values in this example are immutable, so copying the list is enough to prevent callers from mutating them through the returned collection.
+`Order` acts as the **aggregate root** and the sole entry point for state changes. If an application service can obtain a `MutableList<OrderLine>` directly and call `add()` or `clear()`, it bypasses `verifyNotYetShipped()` and leaves `totalAmounts` out of sync with the lines. To close that loophole, the root keeps `_orderLines` private, exposes a defensive read-only copy via `_orderLines.toList()`, and channels all updates through domain methods like `changeShippingInfo()`, `cancel()`, and `replaceOrderLines()`. Because `OrderLine` and `Money` are immutable value objects, returning a shallow copy of the list is sufficient to block external mutation.
 
 ```kotlin
 // com/example/shop/order/domain/Order.kt
@@ -112,13 +114,15 @@ class Order(
 }
 ```
 
-I ordinarily change one aggregate per transaction. Within Spring's `@Transactional` boundary, Hibernate flush processing detects dirty entities and queues SQL, while the database controls locking. Updating more aggregates can touch more rows and hold more locks until commit. On InnoDB, updates take exclusive record locks, which creates room for lock waits and deadlocks if another transaction takes those locks in a different order.
+The default rule is **one transaction per aggregate**. Inside a Spring `@Transactional` method, Hibernate's `DefaultFlushEntityEventListener` detects every dirty entity at flush time and emits `UPDATE` statements for each modified table. On InnoDB, each updated row holds an exclusive record lock (X-Lock) until the transaction commits or rolls back. Modifying multiple aggregates in one transaction widens the lock footprint and lengthens lock hold time, which directly increases lock wait timeouts and deadlocks when concurrent transactions touch the same tables in different orders.
 
-A [domain event](/en/posts/ddd-domain-events-and-async-processing/) lets another aggregate catch up after the first change commits when the business rule allows eventual consistency. If a use case truly needs two aggregates to commit together, I make the coordination explicit in the application service. That keeps the decision visible and avoids teaching one root to reach into another root's repository.
+When a change in one aggregate needs to update another—such as deducting points or notifying a fulfillment system after an order is placed—publish a [domain event](/en/posts/ddd-domain-events-and-async-processing/) and let the second aggregate catch up asynchronously via eventual consistency. If business requirements or missing async infrastructure genuinely force two aggregates to commit atomically, coordinate them explicitly in the application service by calling each repository there. Never let one aggregate root inject or mutate another root directly.
 
 ## Prefer roots for repositories and IDs for references
 
-I expose a repository for `Order`. Adding an `OrderLineRepository` for writes would create a path around the order's rules. The order stores a `MemberId` and the lines store `ProductId` values. These types express which external entity each value identifies without creating a path to change it implicitly.
+Repositories exist **only for aggregate roots**. Create `OrderRepository` and omit `OrderLineRepository`. Exposing a write repository for a child table invites callers to insert or update lines without loading `Order`, bypassing every root invariant.
+
+For cross-aggregate references, I prefer **ID value objects** (`MemberId`, `ProductId`) over JPA `@ManyToOne` entity associations. Wrapping the raw `String` key in an `@Embeddable` type keeps the target aggregate explicit at compile time, and `@AttributeOverride` maps the embedded column cleanly when the table column name differs (such as `orderer_id` instead of `member_id`).
 
 | Concern | JPA object association such as `@ManyToOne` | Value reference such as `MemberId` |
 | :--- | :--- | :--- |
@@ -191,15 +195,15 @@ data class OrderLine(
 )
 ```
 
-A direct association can be useful where navigating the relationship is part of the model and both objects share its persistence boundary. Across aggregates, I prefer to make the load explicit so the use case shows whether it depends on orders, products, or both.
+**When not to use ID references**: ID references are not mandatory everywhere. In a small CRUD module or internal back-office tool that lives in a single database with low write contention and minimal domain invariants, direct `@ManyToOne(fetch = FetchType.LAZY)` associations can reduce boilerplate for simple joins and navigation. The trade-off flips as soon as multiple teams share the model, write invariants grow complex, or you anticipate splitting storage per subdomain. Across aggregate boundaries in a core domain, making every lookup explicit in the application service pays off quickly because you can see at a glance whether a use case depends on orders, products, or both.
 
 ## Keep read paths and large collections predictable
 
-An ID reference trades automatic navigation for explicit access. A list query that fetches 20 orders and then calls `ProductRepository.findById()` once per row can issue 21 queries. That is still an N+1 pattern. For a view that combines aggregates, I use a DTO projection or joined query such as the [Spring Data JPA read models](/en/posts/ddd-jpa-query-specification-and-cqrs/) example. The write path keeps its invariant boundaries and the read path fetches the fields the screen needs.
+The main cost of ID references is **read-path N+1 queries**. If a screen loads 20 orders and then calls `ProductRepository.findById()` inside a loop for each line's `productId`, the database executes 1 + 20 queries. Keep ID references on the command (write) side to protect aggregate boundaries, and handle cross-aggregate list or detail screens with a dedicated read query—such as a JPQL DTO projection or Querydsl join, covered in [Spring Data JPA read models](/en/posts/ddd-jpa-query-specification-and-cqrs/). That way the write path stays decoupled while the read path fetches everything in one join.
 
-I avoid loading high-cardinality relationships in the direction that produces the largest collection. A product can hold `CategoryId` and be looked up by category. A many-to-many relationship can keep a set of category IDs on the side that owns the association, provided that set stays bounded.
+High-cardinality **1-N and M-N associations** between aggregates also deserve care. If `Category` holds a `List<Product>`, loading a single category can pull tens of thousands of products into memory. Flip the direction for 1-N so the `N` side (`Product`) stores `CategoryId` and queries filter by category. For M-N, store a bounded `Set<CategoryId>` value collection on the owning side (`Product`) instead of mapping a bidirectional entity collection.
 
-If the state of one aggregate determines whether another can be created, a factory method can keep the creation rule close to the state it checks. `Store.createProduct()` prevents registrations from a blocked store. The application still loads and saves the relevant roots.
+When creating one aggregate depends on validating the state of another, a **domain factory method** keeps the rule attached to the state it inspects. In the example below, `Store.createProduct()` enforces that a blocked store cannot register new products, preventing that check from being duplicated across application services. The application service still loads `Store`, calls `createProduct()`, and saves the returned `Product` through `ProductRepository`.
 
 ```kotlin
 // com/example/shop/catalog/domain/Store.kt
@@ -227,10 +231,14 @@ class Product(
 
 ## Check invariants, queries, and referential integrity
 
-> An ID reference in the object model does not dictate the database's foreign keys. In one database, a foreign key protects a reference even when application code makes a mistake. Parent-row checks can add lock contention, and separate databases change the enforcement options.
+A frequent Kotlin pitfall is accidentally exposing `MutableList<OrderLine>` as a public property. Even if the setter is private, callers can still mutate the list in place and skip `totalAmounts` recalculation. Always back collection fields with a private `MutableList` and expose an immutable snapshot.
+
+> An ID reference in the object model does not dictate whether to keep a database foreign key (FK). In a single database, a physical FK guarantees referential integrity even if application code has a bug. Under heavy write traffic, however, parent-row shared locks (S-Locks) on FK checks can add contention, and splitting databases later removes cross-DB FK enforcement anyway—requiring application-level checks and reconciliation.
 {: .prompt-warning }
 
-- Test that every public change leaves the order total consistent with its lines.
-- Record the SQL for list views and check whether a row loop triggers unexpected lookups.
-- When two roots must commit together, document why the rule cannot tolerate delayed updates.
-- Before removing a foreign key, decide how invalid references will be prevented or detected and repaired.
+- [ ] Verify that every state change routes through the aggregate root and no mutable collection leaks to callers.
+- [ ] Inspect SQL logs on list and detail endpoints to confirm ID references do not trigger per-row N+1 lookups.
+- [ ] Document the exact business reason whenever a single transaction modifies two or more aggregates instead of using eventual consistency.
+- [ ] Decide upfront whether to keep physical foreign keys or replace them with application-level validation and repair jobs.
+
+{% linkpreview "https://martinfowler.com/bliki/DDD_Aggregate.html" %}

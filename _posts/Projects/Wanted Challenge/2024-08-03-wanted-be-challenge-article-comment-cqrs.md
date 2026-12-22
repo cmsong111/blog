@@ -133,6 +133,12 @@ class Article(
 
 `@OrderColumn` 없는 `@ElementCollection` `List`는 Hibernate 내부에서 `PersistentBag`으로 동작해 원소 하나만 바꿔도 `article_tags` 행을 전체 `DELETE` 후 `RE-INSERT`합니다. 반면 `MutableSet`(`PersistentSet`)은 기존 컬렉션 참조를 유지한 채 `clear()`·`addAll()`을 호출하면 스냅샷 비교를 통해 변경된 차분만 개별 `DELETE`/`INSERT`로 반영합니다.
 
+| 매핑 방식 | Hibernate 내부 컬렉션 | 수정 시 SQL 특성 | 적합한 도메인 |
+| :--- | :--- | :--- | :--- |
+| `List` (`@OrderColumn` 없음) | `PersistentBag` | 전체 `DELETE` 후 `RE-INSERT` 위험 | 비권장 |
+| `List` + `@OrderColumn` | `PersistentList` | 순서 인덱스 컬럼 유지·갱신 | 순서가 중요한 이미지 목록 |
+| `MutableSet` | `PersistentSet` | 스냅샷 비교로 변경 차분만 반영 | 중복 없고 순서 무관한 태그 |
+
 제목·내용 키워드 검색은 `ArticleRepository`에 단일 JPQL(`searchByKeyword`)로 작성했습니다.
 
 ```kotlin
@@ -335,3 +341,14 @@ class ArticleValidator(
 
 > 운영 환경에서는 `Clock.systemUTC()`와 DB 타임존(`UTC`)을 일치시켜야 타임존 차이로 인한 경계 판정 오류를 막을 수 있습니다.
 {: .prompt-warning }
+
+게시글·댓글 CQRS 구현을 운영에 반영하기 전에는 아래 4가지를 확인합니다.
+
+- [ ] 여러 작성자와 이미지·태그가 포함된 게시글 목록 조회 시 Hibernate SQL 로그에서 컬렉션·작성자 조회가 배치 `IN` 쿼리로 묶이는지 확인
+- [ ] 태그 1건 추가·삭제 시 전체 삭제 후 재삽입이 아닌 차분 SQL이 실행되는지 이미지 순서 변경 SQL과 비교
+- [ ] 댓글 페이징 API에서 존재하지 않는 게시글 ID는 `404`, 댓글이 없는 정상 게시글은 빈 `PagedModel` 응답을 반환하는지 확인
+- [ ] 작성 후 10일이 지난 게시글 수정 요청이 이미지 업로드 전에 `403`으로 차단되고, 관리자 권한은 별도로 허용되는지 검증
+
+{% linkpreview "https://docs.spring.io/spring-data/jpa/reference/jpa/query-methods.html" %}
+
+{% linkpreview "https://github.com/cmsong111/Wanted-PreOnBoarding-Backend-Challenge" %}

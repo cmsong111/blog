@@ -38,7 +38,10 @@ urls.forEach(url -> visibleImages.computeIfAbsent(url,
 
 ## 렌더러에서 메모리만 읽습니다
 
-목록은 사진을 44 논리 픽셀짜리 정사각형에 그립니다. 서비스에는 88×88 픽셀 이미지를 요청합니다. 작업 스레드가 다운로드와 크기 변환을 마치면 결과를 메모리 캐시에 넣습니다. 렌더러의 `getCachedSync()`는 이 캐시만 조회합니다. 해당 크기의 사진이 없으면 같은 자리에 가게 아이콘을 그립니다. [RSIS 셀 렌더러](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/ui/components/widget/RestaurantList.java#L247-L270) · [RSIS 메모리 조회](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/infrastructure/media/DefaultImageService.java#L55-L60)
+목록은 사진을 44 논리 픽셀짜리 정사각형에 그립니다. 서비스에는 88×88 픽셀 이미지를 요청해 2배 확대 배율(HiDPI) 화면에서도 썸네일이 흐려지지 않도록 했습니다. 작업 스레드가 다운로드와 크기 변환을 마치면 결과를 메모리 캐시에 넣습니다. 렌더러의 `getCachedSync()`는 이 캐시만 조회합니다. 해당 크기의 사진이 없으면 같은 자리에 가게 아이콘을 그립니다. [RSIS 셀 렌더러](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/ui/components/widget/RestaurantList.java#L247-L270) · [RSIS 메모리 조회](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/infrastructure/media/DefaultImageService.java#L55-L60)
+
+> 주의: `ListCellRenderer.getListCellRendererComponent()` 안에서 네트워크나 디스크 I/O를 절대 실행하지 마세요. Swing은 스크롤·호버·포커스 이동마다 EDT에서 렌더러를 반복 호출합니다. 또한 비동기 완료 콜백에서 요청 시작 시점의 행 번호(index)를 그대로 다시 그리면 정렬·필터 변경 후 엉뚱한 행을 갱신할 수 있으므로, 현재 보이는 범위에서 해당 URL을 쓰는 행을 다시 찾아 `repaint()`해야 합니다.
+{: .prompt-warning }
 
 ## 다운로드 병합과 이미지 캐시의 키를 구분합니다
 
@@ -52,7 +55,7 @@ urls.forEach(url -> visibleImages.computeIfAbsent(url,
 | 결과마다 다른 원격 사진 | 보이는 행의 사진만 요청 | 스크롤이 빠르면 대체 아이콘이 보일 수 있음 |
 | 스크롤 직후 사진 표시가 중요 | 보이는 범위 앞뒤의 일부 행도 미리 요청 | 메모리와 네트워크 사용량 증가 |
 
-앱에 포함된 아이콘 몇 개는 리소스에서 한 번 읽어 재사용합니다. 사진을 미리 불러오려면 현재 보이는 사진이 대기열에서 밀리지 않을 만큼 선행 요청의 범위를 제한합니다.
+앱에 포함된 아이콘 몇 개는 리소스에서 한 번 읽어 재사용합니다. 보이는 행만 요청하는 방식은 네트워크 낭비와 메모리 사용량을 줄여 주지만, 사용자가 목록을 빠르게 스크롤하면 잠시 대체 아이콘이 보일 수 있다는 트레이드오프가 있습니다. 스크롤 직후 썸네일 표시 지연을 줄이려고 선행 요청(prefetch)을 도입한다면, 현재 화면에 보이는 이미지 요청이 대기열에서 밀리지 않도록 선행 범위를 제한하고 우선순위를 낮게 두어야 합니다. 또한 같은 URL을 여러 크기로 캐싱하면 각 화면의 렌더링 속도는 빨라지지만 캐시 메모리 사용량이 늘어나므로 전체 캐시 용량 상한을 함께 관리해야 합니다.
 
 ![썸네일을 받기 전에 목록 아래쪽으로 스크롤했을 때 보이는 대체 아이콘](/assets/images/2026-11-30/rsis-list-images-pending.png)
 _그림 1. 로컬 서버의 응답을 늦춘 채 목록 하단까지 스크롤했습니다. 보이는 행에는 가게 아이콘이 표시됩니다._
@@ -74,3 +77,7 @@ RSIS의 MockWebServer 테스트는 같은 URL에 두 크기를 요청한 뒤 서
 - [ ] 렌더러에서 네트워크나 디스크를 읽지 않습니다.
 - [ ] 화면 밖으로 나간 행의 구독을 해제하고 EDT에서 해당 사진을 쓰는 행만 다시 그립니다.
 - [ ] 같은 URL의 다운로드를 합치고, 각 크기의 이미지가 캐시에서 조회되는지 따로 확인합니다.
+
+{% linkpreview "https://docs.oracle.com/en/java/javase/17/docs/api/java.desktop/javax/swing/JList.html" %}
+
+{% linkpreview "https://docs.oracle.com/en/java/javase/17/docs/api/java.desktop/javax/swing/ListCellRenderer.html" %}

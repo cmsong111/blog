@@ -211,3 +211,8 @@ Before wrapping up a domain migration, keep these operational details in mind:
 - [ ] Custom domain saved in **Settings → Pages** and **Enforce HTTPS** checked
 - [ ] `_config.yml` updated with `url: "https://<your-domain>"` and `baseurl: ""`
 - [ ] `dig` and `curl -I http://<your-domain>` verified after deployment
+
+### References
+
+{% linkpreview "https://docs.github.com/en/pages/configuring-a-custom-domain-for-your-github-pages-site/managing-a-custom-domain-for-your-github-pages-site" %}
+{% linkpreview "https://docs.github.com/en/pages/getting-started-with-github-pages/securing-your-github-pages-site-with-https" %}

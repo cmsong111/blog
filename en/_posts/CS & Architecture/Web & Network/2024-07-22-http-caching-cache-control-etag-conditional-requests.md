@@ -16,7 +16,7 @@ mermaid: true
 
 HTTP caches operate in two distinct tiers based on who can read the stored response: **private caches** and **shared caches**. A private cache lives inside a single user's browser and holds personalized responses meant only for that session. A shared cache sits at a CDN edge or reverse proxy (such as CloudFront, Cloudflare, or Nginx) and serves the same cached copy to many users.
 
-When a browser cache hits, the client skips the network request completely. When the browser copy expires but the CDN holds a fresh copy, the edge responds without touching your application servers or database.
+When a browser cache hits, the client skips the network request completely. When the browser copy expires but the CDN holds a fresh copy, the edge responds without touching your application servers or database. Under the hood, a shared cache keys each stored entry by request URL plus any headers listed in `Vary`, so two users requesting the same path with compatible headers share one cached copy.
 
 Every cache policy balances **freshness against origin load**. Long TTLs keep origin traffic flat, but updates take longer to reach users. Short TTLs surface changes faster, but drop hit ratios. That's why I split cache headers by two questions: how often the resource changes, and whether the response varies per user.
 
@@ -35,9 +35,9 @@ Every cache policy balances **freshness against origin load**. Long TTLs keep or
 | `immutable` | All | Avoid unnecessary revalidation while fresh | Content-hashed JS/CSS bundles |
 | `stale-while-revalidate=N` | All | Serves stale copy for `N` seconds while refreshing async | Latency-tolerant feeds and lists |
 
-`no-cache` permits storage and requires validation before reuse. Without an `ETag` or `Last-Modified` validator, the cache can fetch the response again without a condition. `no-store` tells HTTP caches to avoid storing the response.
+`no-cache` permits storage and requires validation before reuse. Without an `ETag` or `Last-Modified` validator, the cache can fetch the response again without a condition. `no-store` tells HTTP caches to avoid storing the response. Add `must-revalidate` when a cache must never serve a stale entry once `max-age` expires—even if the origin is temporarily unreachable.
 
-With `public, max-age=10, s-maxage=300`, the shared cache uses a freshness lifetime of 300 seconds. A browser can check again after 10 seconds and still receive the older representation from a fresh CDN entry. The browser also counts the `Age` reported by the CDN. See [the Caffeine and Redis cache example](/en/posts/caffeine-redis-two-tier-cache-pubsub-invalidation/) for a separate example of how invalidation reaches each cache layer.
+With `public, max-age=10, s-maxage=300`, the shared cache uses a freshness lifetime of 300 seconds. A browser can check again after 10 seconds and still receive the older representation from a fresh CDN entry. The browser also counts the `Age` header reported by the CDN: if a CDN serves a cached copy with `Age: 8` alongside `max-age=10`, the browser treats that copy as having only 2 seconds of remaining freshness. See [the Caffeine and Redis cache example](/en/posts/caffeine-redis-two-tier-cache-pubsub-invalidation/) for a separate example of how invalidation reaches each cache layer.
 
 ## ETag and 304 conditional requests
 
@@ -45,25 +45,20 @@ For GET or HEAD, if the current representation matches the tag in `If-None-Match
 
 ```mermaid
 sequenceDiagram
-    participant Client as Browser
+    participant C as Browser
     participant CDN as CDN Cache
-    participant Origin as Origin Server
+    participant O as Origin
 
-    Client->>CDN: GET /api/products/42
-    CDN->>Origin: GET /api/products/42
-    Origin-->>CDN: 200 OK, ETag W/"v1"
-    CDN-->>Client: 200 OK, ETag W/"v1"
-
-    Note over Client,CDN: Both cached copies have expired
-    Client->>CDN: GET + If-None-Match W/"v1"
-    CDN->>Origin: GET + If-None-Match W/"v1"
-    Origin-->>CDN: 304 Not Modified
-    CDN-->>Client: 304 Not Modified
+    Note over C,CDN: Revalidation after cache expiry
+    C->>CDN: GET + If-None-Match W/"v1"
+    CDN->>O: GET + If-None-Match W/"v1"
+    O-->>CDN: 304 Not Modified
+    CDN-->>C: 304 Not Modified (0 B body)
 ```
 
 ETags come in two strengths:
-- **Strong ETag (`"v42-9f86d08"`)**: A strong tag must change when the representation bytes change. A compressed and an uncompressed representation need distinct strong tags. An ETag used with `If-Range` or `If-Match` needs to be strong.
-- **Weak ETag (`W/"v42"`)**: Means the representations are semantically equivalent even if bytes differ (for example, gzip vs. Brotli compression). Weak ETags work fine for `If-None-Match` cache revalidation.
+- **Strong ETag (`"v42-9f86d08"`)**: A strong tag must change whenever the representation bytes change. A compressed and an uncompressed representation need distinct strong tags. An ETag used with `If-Range` for resumable downloads or `If-Match` for optimistic concurrency control on `PUT`/`PATCH` writes must be strong—if another client updated the resource in the meantime, the server rejects the stale write with `412 Precondition Failed` instead of silently overwriting newer data.
+- **Weak ETag (`W/"v42"`)**: Means the representations are semantically equivalent even if bytes differ (for example, gzip vs. Brotli compression). Weak ETags work fine for `If-None-Match` cache revalidation on `GET` and `HEAD`, where byte-for-byte identity isn't required.
 
 ## Implementing ETag in Spring Boot and ShallowEtagHeaderFilter
 
@@ -109,7 +104,7 @@ class ProductController(
 }
 ```
 
-`ShallowEtagHeaderFilter` buffers the controller's response body and computes the tag from its hash. The example skips serialization on a match, while the product lookup still runs. If you fetch the version more cheaply, ensure the tag and body still describe the same snapshot.
+`ShallowEtagHeaderFilter` buffers the controller's entire rendered response body in memory and computes an MD5 hash as the ETag. That saves outbound network bandwidth when returning `304`, but it doesn't save database queries, service logic, or JSON serialization CPU—and buffering large payloads raises heap pressure. By contrast, a version-based ETag checked through `webRequest.checkNotModified(etag)` skips JSON serialization as soon as the version matches. The example above still executes the product lookup; if you fetch the version through a cheaper query or cache, make sure the tag and body still describe the same snapshot.
 
 Run the local example and copy the `ETag` from the first response. `checkNotModified()` already writes the ETag for a 304, so the 304 branch only needs to set the cache policy.
 
@@ -137,11 +132,13 @@ curl -i -H 'If-None-Match: W/"product-42-v3"' http://localhost:8080/api/products
 - [ ] Set `Vary` whenever responses differ by encoding, language, or `Origin`.
 - [ ] Use a version-based `ETag` with `checkNotModified()` to skip serialization when the validator matches.
 - [ ] Apply `immutable` only to content-hashed asset URLs, never to `index.html`.
-- [ ] Test `200` and `304` responses directly with `curl -i` before rolling out CDN rules.
 
 ## References
 
-- [RFC 9111 - HTTP Caching](https://httpwg.org/specs/rfc9111.html)
+{% linkpreview "https://httpwg.org/specs/rfc9111.html" %}
+
+{% linkpreview "https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Caching" %}
+
 - [Spring Framework - HTTP Caching](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-caching.html)
 - [RFC 9110 - HTTP validators](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.8)
 - [RFC 8246 - Immutable responses](https://www.rfc-editor.org/rfc/rfc8246.html)

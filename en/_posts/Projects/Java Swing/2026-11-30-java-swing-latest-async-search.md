@@ -13,9 +13,9 @@ alt_url: /posts/java-swing-latest-async-search/
 
 ## The list has to agree with the search box
 
-Suppose I submit `soup` and follow it with `rice soup`. The second lookup can finish first. If I display everything in completion order, the first lookup can replace those results a moment later. The text field will still say `rice soup`, and the list will be showing a different query.
+Suppose I submit `soup` and immediately follow it with `rice soup`. A shorter query can match far more rows and take longer to fetch and map, so the second lookup can finish first. If I display results in completion order, the first lookup arrives a moment later and replaces the newer rows. The text field still says `rice soup`, while the list quietly shows the results for `soup`.
 
-The same race can happen with a local database or an HTTP service. One query can take longer to run, and each worker posts its result to the Swing event queue. I accept callbacks from the latest submitted search and drop callbacks that carry older tokens.
+The same race happens with both a local H2 database and a remote HTTP service. Worker threads do not guarantee completion in submission order, and callbacks queued with `SwingUtilities.invokeLater()` run in the order they reach the Swing event queue. That's why RSIS separates input throttling from staleness filtering: a debounce timer cuts down how many queries start while typing, and a monotonic request token ensures that only callbacks from the latest submitted search can update the list.
 
 ## Wait for a pause in typing
 
@@ -49,6 +49,9 @@ RSIS calls `cancel(false)` on database work to avoid interrupting a read from th
 
 The token identifies the latest **submitted** search. The previous lookup can still update the list while the new text waits for the timer. If the list should stop accepting old results as soon as the text changes, invalidate the token in the document listener.
 
+> Warning: Check the token **on the EDT right before mutating UI state**, not only on the worker thread. Even if a worker passes the check before posting its callback, a newer search can start while that callback sits in the event queue. Keep search tokens separate from write operations too—sharing one `RequestGate` between searches and saves would let routine typing suppress a save confirmation or error.
+{: .prompt-warning }
+
 ## Keep showing the page you already have
 
 I show a loading skeleton on the first lookup. Once there are rows to show, I use `REFRESHING` and put a banner above the previous page. The banner explains why the rows may still match an earlier query. The new page replaces those rows when its query succeeds.
@@ -62,6 +65,8 @@ While the refresh runs, RSIS uses the ID of the row you click to open a restaura
 | Each request records a distinct user action | Track each action separately | Every action needs its own outcome |
 
 I give searches their own token. A save operation should track its own result so routine typing in the search box can't suppress its success or error message.
+
+There are clear trade-offs to weigh here. Setting the debounce delay too high makes typing feel sluggish, while setting it too low lets overlapping queries pile up on the worker pool—especially because `cancel(false)` lets an already-started H2 file read run to completion instead of interrupting it. And the "keep only the latest response" rule fits read-only lookups, not mutations or audit-worthy actions where every submitted request must report its own outcome.
 
 ![An RSIS refresh banner above the previous results while the new query is pending](/assets/images/2026-11-30/rsis-async-search-refresh.png)
 _Figure 1. The list shows the previous results and a blue refresh banner while the `국밥` (rice soup) search runs._
@@ -85,3 +90,7 @@ To reproduce the race on screen, use a test search function that lets you releas
 - [ ] The success and error callbacks both apply the token check on the EDT.
 - [ ] The first lookup shows a loading skeleton. Refreshing keeps the previous rows on screen.
 - [ ] The race test delivers an older callback after the latest result.
+
+{% linkpreview "https://docs.oracle.com/en/java/javase/17/docs/api/java.desktop/javax/swing/Timer.html" %}
+
+{% linkpreview "https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/concurrent/Future.html" %}

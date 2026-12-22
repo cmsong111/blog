@@ -36,7 +36,12 @@ class KotestProjectConfig : AbstractProjectConfig() {
 - **컨텍스트 캐싱 무력화**: 클래스마다 `ApplicationContext`와 Hibernate가 재기동되어 빌드 시간이 급증합니다.
 - **H2 공유 DB 충돌**: `jdbc:h2:mem:testdb;MODE=PostgreSQL;DB_CLOSE_DELAY=-1`과 `ddl-auto: create-drop` 조합에서는 컨텍스트 종료마다 테이블이 드롭·재생성되어 공유 DB 상태가 꼬입니다.
 
-`@Transactional` 롤백으로 단일 컨텍스트를 재사용하되, `REQUIRES_NEW`나 비동기 리스너가 커밋하는 데이터만 별도로 정리합니다.
+`@Transactional` 롤백으로 단일 컨텍스트를 재사용하면 테스트 스위트 전체의 컨텍스트 캐싱 효율을 유지할 수 있습니다. 다만 모든 상황에 만능은 아닙니다. 테스트 대상 코드가 `REQUIRES_NEW` 트랜잭션을 열거나 `@Async` 이벤트 리스너가 별도 스레드에서 커밋하는 경우, 테스트 메서드의 `@Transactional` 롤백 범위 밖에 데이터가 남습니다. 이런 케이스에 한해 명시적 정리 로직을 두어 격리성을 보완했습니다.
+
+| 격리 전략 | 장점 | 주의할 한계 |
+| :--- | :--- | :--- |
+| `@DirtiesContext` | 컨텍스트·빈 상태를 매번 초기화 | 컨텍스트 캐싱 무력화로 빌드 시간 급증, 공유 H2 스키마 충돌 |
+| `@Transactional` 롤백 | 단일 컨텍스트 재사용으로 빠른 실행 | `REQUIRES_NEW`·비동기 커밋 데이터는 별도 정리 필요 |
 
 ## java-test-fixtures와 Fixture Monkey로 테스트 데이터 관리
 
@@ -304,6 +309,14 @@ class ArchitectureTest :
     })
 ```
 
-`ImportOption.DoNotIncludeTests()`로 프로덕션 클래스만 검사하고, `.allowEmptyShould(true)`로 빈 서브 패키지의 오탐 실패를 막았습니다. 통합·단위·아키텍처 테스트를 계층화해 기능 회귀와 설계 훼손을 CI 단계에서 함께 차단합니다.
+`ImportOption.DoNotIncludeTests()`로 프로덕션 클래스만 검사하고, `.allowEmptyShould(true)`로 아직 구현체가 없는 빈 서브 패키지에서 규칙이 오탐 실패하지 않도록 막았습니다. 다만 `allowEmptyShould(true)`는 패키지 오타로 검사 대상이 0건이 되었을 때도 조용히 통과시킬 수 있으므로, 새 모듈을 추가할 때는 실제 클래스가 스캔되는지 한 번은 확인해 두는 편이 안전합니다. 통합·단위·아키텍처 테스트를 역할별로 계층화하면 기능 회귀와 설계 훼손을 CI 단계에서 함께 차단할 수 있습니다.
 
+테스트 스위트 구축·점검 체크리스트는 다음과 같습니다.
+
+- [ ] 검색·정렬 테스트에서 매칭 대상과 비매칭 대상을 명시적 상수로 고정해 랜덤 픽스처로 인한 간헐적 실패 차단
+- [ ] 익숙하지 않은 Kotlin MockMvc DSL 패턴 작성 시 의도적으로 잘못된 상태 코드를 넣어 실제 실패가 보고되는지 확인
+- [ ] JWT 만료와 Access/Refresh 토큰 혼용 차단을 Spring 컨텍스트 없는 빠른 단위 테스트로 분리해 검증
+- [ ] ArchUnit 3계층·도메인 경계 규칙을 기능 테스트와 함께 CI에서 매번 실행해 아키텍처 드리프트 방지
+
+{% linkpreview "https://www.archunit.org/userguide/html/000_Index.html" %}
 {% linkpreview "https://github.com/cmsong111/Wanted-PreOnBoarding-Backend-Challenge" %}

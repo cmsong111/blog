@@ -30,7 +30,7 @@ If you already maintain a heavily forked Chirpy layout, editing `_layouts/post.h
 
 ## Designing three viewport-aware manual ad slots
 
-I designed three distinct placements around Bootstrap's `768px` and `1200px` breakpoints so ads never crowd small screens or push main content aside.
+I designed three distinct placements around Bootstrap 5's `768px` and `1200px` breakpoints so ads never crowd small screens or push main content aside. Chirpy only displays its right-hand `#panel-wrapper` sidebar at `1200px` and above, and collapses to a single-column mobile layout below `768px`, so aligning the script's media queries with those exact thresholds avoids layout mismatches across devices.
 
 ```mermaid
 flowchart TD
@@ -46,7 +46,7 @@ flowchart TD
 
 ## Step 1: Loading the script via `_includes/metadata-hook.html`
 
-Chirpy automatically includes `_includes/metadata-hook.html` at the end of `<head>`. I load the AdSense library there and gate my custom placement script behind `jekyll.environment == 'production'` so local `jekyll serve` refreshes never generate invalid ad traffic.
+Chirpy automatically includes `_includes/metadata-hook.html` at the end of `<head>`. I load the AdSense library there with `async` and gate my custom placement script behind `jekyll.environment == 'production'` so local `jekyll serve` refreshes never generate invalid ad traffic. Adding `defer` to `adsense-layout.js` keeps HTML parsing unblocked while ensuring the script runs right as the document finishes parsing.
 
 {% raw %}
 ```html
@@ -68,7 +68,13 @@ If you have not verified your AdSense publisher script or `ads.txt` yet, see my 
 
 One Chirpy detail tripped me up during initial testing: Chirpy initializes Tocbot asynchronously, populating `#toc-wrapper #toc` and removing the `invisible` class after the page paints. If you append the sidebar ad before Tocbot finishes, the unit either appears inside an invisible wrapper or sits above the TOC.
 
-To avoid that race condition, the script watches `#toc-wrapper` with a `MutationObserver` until `#toc` is visible and populated, with a 1.5-second fallback timer for posts that have no headings at all.
+To avoid that race condition, the script watches `#toc-wrapper` with a `MutationObserver` until `#toc` is visible and populated, with a 1.5-second fallback timer for posts that have no headings at all. In practice, `injectSidebarAd()` handles three distinct DOM states:
+
+- **Home and archive pages (no `#toc-wrapper`)**: Mounts immediately inside `#panel-wrapper` below Trending Tags with `position: sticky`.
+- **Standard posts (Tocbot renders asynchronously)**: Observes `#toc-wrapper` attribute and child mutations, disconnects as soon as `#toc` has items and loses the `invisible` class, then appends the ad directly below the TOC.
+- **Headingless posts (fallback timer)**: After 1.5 seconds, disconnects the observer and falls back to `#panel-wrapper` sticky placement so the slot never stalls indefinitely.
+
+For in-article units, selecting `:scope > h2` instead of a broad `h2` query ensures the script only targets top-level article sections and never inserts an ad inside a callout, blockquote, or embedded component. Passing `layout: 'in-article'` with `format: 'fluid'` lets AdSense adapt height naturally between headings, whereas the bottom desktop slot uses `format: 'horizontal'` with `fullWidthResponsive: false` so it never expands past the article column. Wrapping initialization in `window.requestAnimationFrame` defers viewport measurements until the browser has settled the initial frame, and wrapping `adsbygoogle.push({})` in a `try/catch` block prevents uncaught errors when a visitor uses an ad blocker.
 
 ```javascript
 // assets/js/adsense-layout.js
@@ -239,7 +245,7 @@ To avoid that race condition, the script watches `#toc-wrapper` with a `Mutation
 
 ## Step 3: Styling the containers in `assets/css/jekyll-theme-chirpy.scss`
 
-On long posts with 10+ headings, the TOC can grow tall enough to push the sidebar ad completely off the viewport. Capping `#toc-wrapper #toc` at `max-height: 42vh` with internal scrolling keeps both the active heading and the sidebar ad visible on desktop screens.
+On long posts with 10+ headings, the TOC can grow tall enough to push the sidebar ad completely off the viewport. Capping `#toc-wrapper #toc` at `max-height: 42vh` with internal scrolling keeps both the active heading and the sidebar ad visible on desktop screens. Setting `.ad-slot-sidebar` to `max-width: 247px` keeps the unit aligned inside Chirpy's right-panel column width, and styling the subtle `AD` label and borders with Chirpy's CSS variables (`--border-color`, `--text-muted-color`) preserves contrast in both light and dark modes.
 
 ```scss
 /* assets/css/jekyll-theme-chirpy.scss */
@@ -320,18 +326,18 @@ If you hide `.ad-slot-sidebar` with `display: none` on `< 1200px` screens but st
 TagError: adsbygoogle.push() error: No slot size for availableWidth=0
 ```
 
-A `display: none` container reports a width of `0`. Always check `window.matchMedia('(min-width: 1200px)').matches` in JavaScript before creating the DOM node or calling `pushAd()`.
+A `display: none` container reports a width of `0` when AdSense measures the parent box. Always check `window.matchMedia('(min-width: 1200px)').matches` in JavaScript before creating the DOM node or calling `pushAd()`, so hidden viewports never trigger a failed slot request or clutter the console.
 
 ### 2. Never crop ads with `overflow: hidden`
 
 > Warning: Applying `max-height: 100px; overflow: hidden;` to a parent container to clip an oversized responsive ad violates Google AdSense's ad modification and obscuring policies.
 {: .prompt-warning }
 
-Instead of cropping with CSS, request the right size upfront using an official fixed slot (`display: inline-block; width: 320px; height: 100px`) or `data-full-width-responsive="false"`.
+Instead of cropping with CSS, request the right size upfront using an official fixed slot (`display: inline-block; width: 320px; height: 100px`) on mobile or `data-full-width-responsive="false"` on desktop. That tells AdSense's auction to return a creative that fits the container natively without expanding past your article column.
 
 ### 3. Production-only script gating
 
-Gating `adsense-layout.js` with `{% raw %}{% if jekyll.environment == 'production' %}{% endraw %}` ensures the manual units only render when GitHub Actions builds with `JEKYLL_ENV="production"`. That protects your account from repeated local preview reloads while keeping local editing clean.
+Gating `adsense-layout.js` with `{% raw %}{% if jekyll.environment == 'production' %}{% endraw %}` ensures the manual units only render when GitHub Actions builds with `JEKYLL_ENV="production"`. That protects your account from repeated local preview reloads while keeping local editing clean. If you ever need to test slot positioning locally, run a one-off build with `JEKYLL_ENV=production bundle exec jekyll serve` and inspect the DOM in DevTools without clicking live ads.
 
 ## Verification checklist
 

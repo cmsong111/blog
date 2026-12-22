@@ -76,6 +76,9 @@ class PanelCapture {
 java -Djava.awt.headless=true PanelCapture.java
 ```
 
+> 헤드리스(`-Djava.awt.headless=true`) 환경에서는 `JFrame`이나 `JDialog` 같은 최상위 창을 생성하는 순간 `HeadlessException`이 발생하므로 반드시 창 없는 `JPanel` 계층만 렌더링해야 합니다. 또한 `setSize()`만 호출하고 자식 컨테이너까지 재귀적으로 `doLayout()`을 실행하지 않으면 중첩 패널의 크기가 `0×0`으로 남아 PNG 일부가 비어 보입니다. 비공개 저장소의 이슈 첨부 URL을 공개 README에 그대로 붙여 넣으면 외부 독자에게 이미지가 깨져 보인다는 점도 주의해야 합니다.
+{: .prompt-warning }
+
 ## GitHub Markdown에서 테마에 맞는 이미지 선택하기
 
 README와 같은 경로에 `screenshots/` 디렉터리를 두고 PNG 두 장을 넣으면 해당 브랜치의 파일을 상대 경로로 가리킬 수 있습니다. `<source>`에는 다크 모드에서 쓸 파일을 지정합니다. 조건에 맞는 `<source>`가 없으면 `<img>`의 라이트 이미지가 표시됩니다. `alt`에는 어느 쪽에도 해당하는 검색 필터와 결과 목록을 설명합니다. [GitHub의 테마 이미지 안내](https://github.blog/developer-skills/github/how-to-make-your-images-in-markdown-on-github-adjust-for-dark-mode-and-light-mode/) · [README 상대 경로 규칙](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-readmes#relative-links-and-image-paths-in-markdown-files)
@@ -99,10 +102,14 @@ README와 같은 경로에 `screenshots/` 디렉터리를 두고 PNG 두 장을 
 | 실제 키보드 포커스, 창 장식, 열려 있는 팝업 | 데스크톱에서 앱을 띄운 뒤 캡처하거나 녹화 |
 | 두 테마 차이 자체를 같이 읽어야 하는 글 | 본문에서 두 이미지를 나란히 비교 |
 
-갤러리로는 고정된 데이터와 화면 크기에서 위젯이 어떻게 그려지는지 확인합니다. 포커스가 이동하거나 팝업이 열리는 장면은 데스크톱에서 앱을 띄워 캡처합니다. README는 GitHub 미리보기에서 연 뒤 페이지의 라이트와 다크를 바꿔 이미지가 교체되는지 봅니다. 이미지가 깨지면 테마 조건을 수정하기 전에 파일 URL부터 직접 열어 봅니다.
+갤러리로는 고정된 데이터와 화면 크기에서 위젯이 어떻게 그려지는지 확인합니다. 포커스가 이동하거나 팝업이 열리는 장면은 데스크톱에서 앱을 띄워 캡처합니다. 저장소에 PNG를 직접 커밋하면 브랜치와 문서 버전이 함께 묶여 링크가 끊어지지 않는 대신 저장소 용량이 커질 수 있고, 이슈·PR 첨부 URL을 쓰면 저장소가 가벼워지는 대신 비공개 저장소 권한이나 URL 관리에 신경 써야 합니다. README는 GitHub 미리보기에서 연 뒤 페이지의 라이트와 다크를 바꿔 이미지가 교체되는지 봅니다. 이미지가 깨지면 테마 조건을 수정하기 전에 파일 URL부터 직접 열어 봅니다.
 
 ## 게시 전 확인하기
 
-- [ ] 라이트·다크 PNG의 데이터와 크기가 일치합니다.
-- [ ] 상대 경로나 업로드 URL을 독자가 열 수 있고, 다크 조건 없이도 라이트 이미지가 보입니다.
-- [ ] GitHub의 라이트와 다크에서 이미지가 맞게 선택되고 대체 텍스트가 화면 내용을 설명합니다.
+- [ ] 라이트·다크 PNG의 시드 데이터, 선택 항목, 뷰포트 크기(`1,440 × 920`)가 정확히 일치합니다.
+- [ ] 헤드리스 캡처 시 중첩 컨테이너까지 `doLayout()`이 호출되어 잘리거나 빈 영역이 없는지 확인합니다.
+- [ ] 상대 경로나 업로드 URL을 독자가 열 수 있고, `<source>` 조건이 맞지 않을 때도 `<img>` 라이트 이미지가 폴백으로 보입니다.
+- [ ] GitHub 페이지의 라이트·다크 테마를 전환했을 때 이미지가 맞게 교체되고 대체 텍스트가 화면 내용을 설명합니다.
+
+{% linkpreview "https://docs.oracle.com/en/java/javase/17/docs/api/java.desktop/java/awt/Component.html" %}
+{% linkpreview "https://github.blog/developer-skills/github/how-to-make-your-images-in-markdown-on-github-adjust-for-dark-mode-and-light-mode/" %}

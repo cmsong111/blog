@@ -26,11 +26,11 @@ mermaid: true
 | `_layouts/post.html` 등 덮어쓰기 | 낮음 (업데이트마다 충돌) | 높음 | 높음 |
 | 공식 훅 + JS DOM 주입 + SCSS | 높음 (원본 무수정) | 높음 | 낮음 |
 
-따라서 Chirpy 공식 확장 지점인 `_includes/metadata-hook.html`만 사용해 스크립트를 로드하고, DOM 주입은 별도 JS로 처리하는 방식을 선택했습니다.
+따라서 Chirpy 공식 확장 지점인 `_includes/metadata-hook.html`만 사용해 스크립트를 로드하고, DOM 주입은 별도 JS로 처리하는 방식을 선택했습니다. 이미 Chirpy 테마를 직접 포크해 `_layouts/post.html`을 크게 개조해 운영하고 있다면 레이아웃 파일에 직접 `<ins>`를 넣어도 무방하지만, Gem 기반 Chirpy를 최신 버전으로 유지하려는 경우에는 원본 파일을 건드리지 않는 쪽이 장기적으로 훨씬 안전합니다.
 
 ## 설계: 뷰포트별 3종 수동 광고 배치 전략
 
-Bootstrap 브레이크포인트(`768px`, `1200px`)를 기준으로 3가지 수동 슬롯을 설계했습니다.
+Bootstrap 5 브레이크포인트(`768px`, `1200px`)를 기준으로 3가지 수동 슬롯을 설계했습니다. Chirpy 테마는 `1200px` 이상에서만 우측 패널(`#panel-wrapper`)을 표시하고, `768px` 미만에서는 단일 칼럼 모바일 레이아웃으로 전환되므로 이 두 지점을 기준으로 삼으면 테마의 반응형 그리드와 어긋나지 않습니다.
 
 ```mermaid
 flowchart TD
@@ -44,11 +44,9 @@ flowchart TD
 - **데스크톱(`>= 768px`) 본문 인아티클**: 직계 `<h2>`(`:scope > h2`)가 4개 이상이면 45% 지점, 8개 이상이면 78% 지점에 자동 삽입합니다. 모바일은 읽기 몰입을 위해 생략합니다.
 - **포스트 하단(`.post-tail-wrapper` 직전)**: 데스크톱은 본문 폭 내 수평형(`fullWidthResponsive: false`), 모바일(`< 768px`)은 애드센스 공식 슬림 배너 `320x100px`로 고정합니다.
 
-## 구현: 공식 훅과 DOM 주입 스크립트 작성
+## 1단계: `_includes/metadata-hook.html`에 스크립트 연결
 
-### 1. `_includes/metadata-hook.html` 연결
-
-Chirpy `<head>` 끝에 자동 포함되는 훅에 애드센스 스크립트와 프로덕션 전용 배치 스크립트를 추가합니다.
+Chirpy `<head>` 끝에 자동 포함되는 훅에 애드센스 스크립트와 프로덕션 전용 배치 스크립트를 추가합니다. `adsense-layout.js`에는 `defer`를 지정해 HTML 파싱을 막지 않으면서 DOM이 준비된 직후 실행되도록 구성했습니다. 애드센스 기본 스크립트와 `ads.txt` 초기 설정이 아직이라면 [Jekyll Chirpy 테마 구글 애드센스 및 ads.txt 설정](/posts/jekyll-chirpy-google-adsense-setup/)을 먼저 완료해 두어야 합니다.
 
 {% raw %}
 ```html
@@ -64,9 +62,11 @@ Chirpy `<head>` 끝에 자동 포함되는 훅에 애드센스 스크립트와 �
 ```
 {% endraw %}
 
-### 2. `assets/js/adsense-layout.js` 핵심 로직
+## 2단계: DOM 주입 스크립트(`assets/js/adsense-layout.js`) 작성
 
-Chirpy의 Tocbot은 비동기적으로 `#toc-wrapper`의 `#toc`를 채우고 `invisible` 클래스를 제거합니다. 따라서 `MutationObserver`로 초기화 완료를 감시한 뒤 광고를 마운트하고, 목차가 없는 글을 대비해 1.5초 폴백 타이머를 두었습니다.
+Chirpy의 Tocbot은 비동기적으로 `#toc-wrapper`의 `#toc`를 채우고 `invisible` 클래스를 제거합니다. Tocbot이 초기화되기 전에 광고를 먼저 붙이면 `invisible` 컨테이너 안에 광고가 숨어 버리거나 목차보다 위쪽에 배치되는 레이스 컨디션이 생깁니다. 이를 막기 위해 `MutationObserver`로 초기화 완료를 감시한 뒤 광고를 마운트하고, 소제목이 없는 짧은 글을 대비해 1.5초 폴백 타이머를 두었습니다.
+
+본문 인아티클 광고를 삽입할 때는 `content.querySelectorAll('h2')` 대신 `content.querySelectorAll(':scope > h2')`를 사용했습니다. 인용구나 콜아웃, 커스텀 컴포넌트 내부에 중첩된 제목을 건너뛰고 본문 최상위 섹션 경계에만 광고를 놓기 위해서입니다. 또한 초기화 전체를 `window.requestAnimationFrame`으로 한 프레임 지연시켜 초기 레이아웃 계산 이후에 안전하게 뷰포트 폭을 판별합니다.
 
 ```javascript
 // assets/js/adsense-layout.js
@@ -235,9 +235,9 @@ Chirpy의 Tocbot은 비동기적으로 `#toc-wrapper`의 `#toc`를 채우고 `in
 })();
 ```
 
-### 3. `assets/css/jekyll-theme-chirpy.scss` 스타일 보완
+## 3단계: `assets/css/jekyll-theme-chirpy.scss` 스타일 보완
 
-긴 글에서 목차가 사이드바 광고를 화면 밖으로 밀어내지 않도록 `#toc-wrapper #toc`에 `max-height: 42vh; overflow-y: auto;`를 지정했습니다.
+소제목이 10개 이상인 장문 글에서는 목차가 화면 아래까지 길어져 사이드바 광고를 뷰포트 밖으로 밀어냅니다. `#toc-wrapper #toc`에 `max-height: 42vh; overflow-y: auto;`를 지정하면 목차 내부만 독립적으로 스크롤되면서 현재 읽고 있는 절과 사이드바 광고가 한 화면에 함께 유지됩니다. 또한 `.ad-slot-sidebar`의 `max-width: 247px`는 Chirpy 우측 패널의 가용 폭에 맞춘 값이며, 구분선과 `AD` 라벨 색상은 모두 `var(--border-color)`와 `var(--text-muted-color)`를 사용해 다크 모드에서도 자연스럽게 어우러집니다.
 
 ```scss
 /* assets/css/jekyll-theme-chirpy.scss */
@@ -331,8 +331,15 @@ CSS로 자르는 대신 애드센스 공식 고정 규격(`display: inline-block
 
 로컬 `jekyll serve` 중 잦은 새로고침으로 무효 트래픽이 쌓이는 것을 막기 위해 `_includes/metadata-hook.html`에서 프로덕션 환경 조건으로 감싸 두었습니다. GitHub Actions 배포(`JEKYLL_ENV="production"`) 시에만 스크립트가 로드됩니다.
 
-## 마치며
+## 검증 체크리스트 및 마치며
 
-공식 훅과 수동 배치 스크립트로 전환한 뒤 포스트 카드 깨짐과 모바일 대형 배너 문제가 모두 사라졌고, 테마 업데이트 부담도 줄었습니다. 반응형 광고 코드 수정 기준은 애드센스 공식 문서를 참고하시기 바랍니다.
+공식 훅과 수동 배치 스크립트로 전환한 뒤 포스트 카드 깨짐과 모바일 대형 배너 문제가 모두 사라졌고, 테마 업데이트 부담도 줄었습니다. 프로덕션에 배포하기 전에는 아래 4가지 항목을 반드시 확인합니다.
+
+- [ ] 애드센스 콘솔에서 자동 광고(Auto Ads)를 비활성화해 수동 슬롯과 중복 노출되지 않는지 확인
+- [ ] Chrome DevTools에서 `390px`, `768px`, `1440px` 뷰포트를 점검해 콘솔에 `availableWidth=0` 에러가 없는지 확인
+- [ ] 소제목이 긴 포스트에서 `#toc-wrapper #toc`가 내부 스크롤되며 사이드바 광고가 화면 안에 유지되는지 확인
+- [ ] 로컬 `jekyll serve` HTML에는 `adsense-layout.js`가 빠지고, `JEKYLL_ENV=production` 빌드에만 포함되는지 확인
+
+반응형 광고 코드 수정 기준은 애드센스 공식 문서를 참고하시기 바랍니다.
 
 {% linkpreview "https://support.google.com/adsense/answer/9183363" %}

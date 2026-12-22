@@ -17,11 +17,13 @@ image:
 
 ## Why an order cancellation becomes tightly coupled
 
-Suppose `CancelOrderService` calls `Order.cancel()` and then invokes a remote `RefundService.refund()` and a notification sender. A refund timeout leaves the service to decide whether the cancellation should roll back. Worse, the payment provider might already have accepted the refund. Rolling back the local transaction cannot undo that remote side effect.
+Suppose `CancelOrderService` calls `Order.cancel()` and then directly invokes a remote `RefundService.refund()` and a notification sender inside the same method. Three problems surface immediately:
 
-The wait can also tie up a database connection. If the transaction has already acquired row locks, it holds them while the remote calls finish. Every new reaction, such as reversing loyalty points or updating analytics, adds another dependency to the cancellation service.
+1. **Ambiguous rollback semantics**: If the refund API times out, the service cannot tell whether the payment provider already accepted the refund or dropped the request. Rolling back the local database transaction cannot undo a remote side effect that already succeeded.
+2. **Held database connections and row locks**: While the request thread waits seconds for external HTTP calls, the open transaction holds onto its HikariCP connection and InnoDB row locks, dragging down throughput across unrelated requests.
+3. **Growing domain pollution**: Every new downstream reaction—reversing loyalty points, updating analytics, or notifying sellers—forces another dependency and method call into `CancelOrderService`.
 
-A domain event expresses a fact that already happened in the model. The order reports `OrderCanceledEvent`, and the refund and notification handlers decide how to respond. That change removes the direct calls from `CancelOrderService`. The dispatch and transaction settings still determine whether a slow handler can block the order transaction.
+A **domain event** breaks that coupling by recording a meaningful fact that already happened in the model. The order simply publishes `OrderCanceledEvent`, and refund, loyalty, or notification handlers subscribe independently. Removing the direct calls cleans up `CancelOrderService`, while the dispatch mode and transaction phase determine whether a slow handler can still block the order transaction.
 
 ## Publishing an event from the order aggregate
 
@@ -170,11 +172,13 @@ class OrderCanceledEventHandler(
 }
 ```
 
-An async pool isolates the request thread from slow handlers, but it can fill under load. I’d bound the pool and queue explicitly and decide how to handle rejections. The executor that Spring Boot auto-configures depends on the application settings. A `Unit`-returning `@Async` handler cannot return its exception to the caller, so configure an `AsyncUncaughtExceptionHandler` for visibility. If a failed task must be retried after a process restart, store it durably or use a broker retry and dead-letter policy.
+An async pool isolates the request thread from slow handlers, but it can fill under load. Bound the `ThreadPoolTaskExecutor` core/max pool size and queue explicitly—avoiding Spring's unbounded `SimpleAsyncTaskExecutor` fallback—and decide how to handle rejected tasks. Because a `Unit`-returning `@Async` handler cannot propagate exceptions back to the caller, configure an `AsyncUncaughtExceptionHandler` for visibility.
+
+**When not to introduce a Transactional Outbox**: Do not add an `event_entry` table, polling relay, and offset tracking for best-effort side effects such as push notifications, cache invalidation, or non-critical metrics where rare loss during a JVM crash is acceptable or easily recomputed. Use `AFTER_COMMIT` with a bounded `@Async` executor for lightweight reactions, and reserve the Outbox pattern for financial or compliance-critical flows like payments, refunds, and settlement where dropping an event causes real inconsistency.
 
 ## Keeping the refund event in the same commit
 
-The transactional Outbox moves the handoff into the database. A `BEFORE_COMMIT` listener writes an `event_entry` row in the same transaction and database as the `purchase_order` update. If that write fails, the cancellation can roll back with it. If the commit succeeds, `EventForwarder` can poll the stored events later with `@Scheduled`. It can publish them to a broker or expose them through a polling API.
+The transactional Outbox moves the handoff into the database. A `BEFORE_COMMIT` listener writes an `event_entry` row in the same transaction and database as the `purchase_order` update, serializing the event to JSON with `ObjectMapper` alongside its fully qualified class name (`event::class.java.name`) and timestamp. Storing a uniform envelope lets one `event_entry` table and polling `EventForwarder` handle multiple domain event types without altering the table schema for each new event. If that write fails, the cancellation rolls back with it. If the commit succeeds, `EventForwarder` polls pending rows on a `@Scheduled` interval and either publishes them to a broker or exposes them through a polling API.
 
 ```mermaid
 flowchart TD
@@ -216,15 +220,15 @@ The relay can still crash after the broker accepts a message and before it advan
 
 ## Checks before enabling refunds
 
-- **Commit.** Call the cancellation service through its Spring proxy and let the transaction commit. For the Outbox variant, verify in a separate transaction that the canceled order and its event row are both visible.
-- **Rollback.** Force an unchecked exception after `Order.cancel()`. The event row should roll back and the `AFTER_COMMIT` handler should stay idle. A plain `@EventListener` with `@Async` could otherwise issue a refund before the order transaction rolls back.
-- **Retry.** Interrupt the relay after delivery and before it records progress. Replay the same event and verify that the consumer issues a single refund.
-- **Saturation.** Fill the async executor queue in a test and check that rejected tasks and listener exceptions surface through the configured error handling.
+- [ ] **Commit**: Call the cancellation service through its Spring proxy and confirm in a separate transaction that both the canceled order and its Outbox `event_entry` row committed together.
+- [ ] **Rollback**: Force an unchecked exception after `Order.cancel()` and verify that the Outbox row rolls back and the `AFTER_COMMIT` handler never fires (preventing phantom refunds).
+- [ ] **Retry and idempotency**: Interrupt the relay after broker delivery and before offset update, replay the same event, and verify unique constraints or idempotency keys prevent duplicate refunds.
+- [ ] **Pool saturation and errors**: Fill the bounded `eventExecutor` queue in a test and confirm rejected tasks and `Unit`-returning listener exceptions surface through your `AsyncUncaughtExceptionHandler` or DLQ.
 
 ### References
 
 Chapter 10 of the original Korean book covers events. [Hanbit Media's book listing](https://www.hanbit.co.kr/books/%EB%8F%84%EB%A9%94%EC%9D%B8-%EC%A3%BC%EB%8F%84-%EA%B0%9C%EB%B0%9C-%EC%8B%9C%EC%9E%91%ED%95%98%EA%B8%B0?code=E4309942517)
 
-{% linkpreview "https://docs.spring.io/spring-framework/reference/6.2/data-access/transaction/event.html" %}
+{% linkpreview "https://docs.spring.io/spring-framework/reference/data-access/transaction/event.html" %}
 
 {% linkpreview "https://docs.spring.io/spring-boot/3.5/reference/features/task-execution-and-scheduling.html" %}

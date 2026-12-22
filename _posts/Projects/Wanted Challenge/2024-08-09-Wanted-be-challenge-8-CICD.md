@@ -17,9 +17,9 @@ image:
 
 ## 단일 워크플로우 통합과 배포 게이트 설계
 
-CI와 CD를 별도 워크플로우로 나누면 `main` 푸시 시 테스트가 중복 실행되거나, 테스트가 깨진 커밋의 이미지가 먼저 배포될 위험이 있습니다. 이를 막기 위해 전체 파이프라인을 `.github/workflows/ci-cd.yaml` 하나로 통합하고 `needs: test` 배포 게이트를 세웠습니다.
+CI(테스트)와 CD(이미지 빌드·배포)를 별도 워크플로우 파일로 분리하면 두 가지 문제가 자주 발생합니다. 첫째, `main` 브랜치에 푸시할 때 두 워크플로우가 동시에 트리거되면서 테스트가 중복 실행되거나 러너 자원을 낭비합니다. 둘째, 워크플로우 간 선후 관계가 없으면 테스트가 깨진 커밋의 Docker 이미지가 먼저 레지스트리에 올라가는 사고로 이어집니다. 이를 막기 위해 전체 파이프라인을 `.github/workflows/ci-cd.yaml` 하나로 통합하고 `needs: test` 배포 게이트를 세웠습니다.
 
-모든 브랜치 푸시와 PR에서는 `test` 잡만 실행되며, `main` 푸시에서 `test`를 통과한 경우에만 멀티아치 빌드와 매니페스트 발행으로 넘어갑니다.
+모든 브랜치 푸시와 `main` 대상 PR에서는 `test` 잡만 실행해 빠르게 피드백을 받고, `main` 브랜치 푸시에서 `test`를 통과한 커밋만 `build-image` 매트릭스와 `publish-manifest` 단계로 진입합니다.
 
 ```mermaid
 flowchart TD
@@ -30,7 +30,7 @@ flowchart TD
     D --> E
 ```
 
-연속 푸시 시 이전 실행을 자동 취소하도록 `concurrency`를 설정하고, `permissions`는 테스트 리포트와 PR 코멘트에 필요한 최소 권한만 부여했습니다.
+같은 브랜치에 커밋을 연속 푸시할 때 이전 워크플로우가 끝까지 돌아 리소스를 점유하지 않도록 `concurrency`에 `cancel-in-progress: true`를 설정했습니다. 또한 워크플로우 기본 토큰 권한을 넓게 열어 두는 대신, 체크아웃(`contents: read`), 테스트 리포트 게시(`checks: write`), PR 코멘트(`pull-requests: write`)에 필요한 최소 권한만 `permissions`에 명시했습니다. 포크 저장소에서 올라온 PR은 시크릿에 접근할 수 없으므로, 시크릿이 없어도 Lint와 단위·통합 테스트는 끝까지 검증되도록 설계하는 것이 중요합니다.
 
 {% raw %}
 ```yaml
@@ -59,7 +59,7 @@ permissions:
 
 ## Lint, 통합 테스트와 SonarCloud 연동
 
-`test` 잡에서는 `services`로 `redis:8-alpine` 컨테이너와 헬스체크를 함께 띄워 테스트 환경을 격리합니다. `ktlintCheck`로 코드 스타일을 검사한 뒤 `test jacocoTestReport`로 테스트와 커버리지 XML을 생성하고, `outputs`에 추출한 `VERSION`과 `SHORT_SHA`를 후속 배포 잡으로 전달합니다.
+`test` 잡에서는 `services`로 `redis:8-alpine` 컨테이너를 함께 띄우고 `redis-cli ping` 헬스체크가 통과할 때까지 대기합니다. 헬스체크 옵션 없이 바로 Gradle 테스트를 돌리면 Redis 소켓이 열리기 전에 통합 테스트가 먼저 연결을 시도해 간헐적으로 실패할 수 있습니다. 코드 스타일을 `ktlintCheck`로 먼저 걸러낸 뒤 `test jacocoTestReport`로 테스트와 커버리지 XML을 생성하고, `outputs`에 추출한 `VERSION`과 `SHORT_SHA`를 후속 `publish-manifest` 잡으로 전달해 중복 체크아웃과 Gradle 재실행을 없앴습니다.
 
 {% raw %}
 ```yaml
@@ -183,7 +183,7 @@ tasks.withType<BootBuildImage>().configureEach {
 | Buildpacks 안정성 | JVM·Pack 구동 중 타임아웃 위험 | 호스트 아키텍처 빌더 직접 사용 |
 | 워크플로우 구조 | 단일 잡 | 빌드 매트릭스 + 매니페스트 결합 |
 
-`build-image` 잡은 각 아키텍처 이미지를 고정 중간 태그(`build-amd64`, `build-arm64`)로 덮어쓰며 푸시합니다. 커밋마다 임시 태그를 만들지 않아 Docker Hub 태그 오염을 막을 수 있으며, 마지막 `publish-manifest` 잡이 `docker buildx imagetools create`로 두 이미지를 하나의 OCI Image Index로 묶어 `latest`, `VERSION`, `SHORT_SHA` 3개 태그로 발행합니다.
+`build-image` 잡은 각 아키텍처 이미지를 고정 중간 태그(`build-amd64`, `build-arm64`)로 덮어쓰며 푸시합니다. 커밋마다 임시 태그를 생성하지 않아 Docker Hub 태그 목록이 지저분해지지 않으며, 마지막 `publish-manifest` 잡이 `docker buildx imagetools create`로 두 이미지를 하나의 OCI Image Index로 묶어 `latest`, `VERSION`, `SHORT_SHA` 3개 태그로 발행합니다. 다만 고정 중간 태그는 가변(Mutable)이므로 두 개의 배포 워크플로우가 동시에 `main`에서 실행되면 서로 다른 커밋의 아키텍처 이미지가 섞일 위험이 있습니다. 이 저장소에서는 `concurrency` 그룹으로 `main` 실행을 직렬화해 충돌을 줄였고, 더 엄격한 불변성이 필요한 대규모 저장소라면 중간 태그 대신 빌드 결과의 불변 다이제스트(`@sha256:...`)를 `outputs`로 넘겨 매니페스트를 조립하는 방식이 안전합니다.
 
 {% raw %}
 ```yaml
@@ -284,10 +284,17 @@ Please consider disabling one or the other.
 | Secrets | `DOCKERHUB_TOKEN` | Docker Hub Access Token |
 | Secrets | `SONAR_TOKEN` | SonarCloud 분석 토큰 |
 
-개발 서버에서 Watchtower 등으로 `latest` 태그를 폴링할 때도 `publish-manifest`가 완료된 시점에만 새 다이제스트가 노출되므로, x86_64와 ARM64 서버 모두 동일 태그로 자신의 아키텍처에 맞는 이미지를 안전하게 교체할 수 있습니다.
+개발 서버에서 Watchtower 등으로 `latest` 태그를 폴링할 때도 `publish-manifest`가 완료된 시점에만 새 다이제스트가 노출되므로, x86_64와 ARM64 서버 모두 동일 태그로 자신의 아키텍처에 맞는 이미지를 안전하게 교체할 수 있습니다. 장애 시 빠른 롤백이 필요할 때는 `latest` 대신 함께 발행된 `VERSION` 또는 `SHORT_SHA` 태그로 버전을 고정해 되돌리면 됩니다.
 
 ## 마치며
 
-테스트·정적 분석·네이티브 멀티아치 빌드를 단일 워크플로우로 통합해 중복 실행을 없애고, 고정 중간 태그와 `imagetools create`로 레지스트리를 깔끔하게 유지할 수 있었습니다. 전체 코드는 아래 저장소에서 확인할 수 있습니다.
+테스트·정적 분석·네이티브 멀티아치 빌드를 단일 워크플로우로 통합해 중복 실행을 없애고, 고정 중간 태그와 `imagetools create`로 레지스트리를 깔끔하게 유지할 수 있었습니다. 파이프라인을 운영에 적용하기 전에는 아래 항목을 점검해 두는 것이 안전합니다.
 
+- [ ] 의도적으로 테스트를 실패시켰을 때 `build-image`와 `publish-manifest` 잡이 차단되는지 확인
+- [ ] 시크릿이 없는 포크 PR 환경에서도 Lint와 단위·통합 테스트가 오류 없이 통과하는지 확인
+- [ ] `docker buildx imagetools inspect`로 최종 멀티아치 매니페스트에 `linux/amd64`와 `linux/arm64`가 모두 포함되었는지 확인
+- [ ] `latest` 자동 추적을 켜기 전 `VERSION` 및 `SHORT_SHA` 태그로 각 아키텍처 환경에서 롤백 기동이 가능한지 검증
+
+{% linkpreview "https://docs.spring.io/spring-boot/3.5/gradle-plugin/packaging-oci-image.html" %}
+{% linkpreview "https://docs.docker.com/reference/cli/docker/buildx/imagetools/create/" %}
 {% linkpreview "https://github.com/cmsong111/Wanted-PreOnBoarding-Backend-Challenge" %}

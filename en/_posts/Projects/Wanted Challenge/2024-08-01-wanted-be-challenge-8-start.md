@@ -17,7 +17,7 @@ image:
 
 ## Turning the brief into domain boundaries
 
-The Wanted Pre-onboarding Backend Challenge asked for a board with accounts, authentication, posts, comments, images, view counts, and notifications. I also added a feature that analyzes a user's writing tone. I grouped those requirements by the state they own and the operations they have to support.
+The Wanted Pre-onboarding Backend Challenge asked for a bulletin board with accounts, authentication, posts, comments, image attachments, view counts, and notifications. I also added a writing-tone analyzer powered by Spring AI so the project would exercise external LLM calls alongside traditional CRUD. Before writing controllers or entities, I grouped every requirement into six domains based on the state each owns and the failure modes it can introduce.
 
 | Domain | Required behavior | Design constraint |
 | :--- | :--- | :--- |
@@ -28,11 +28,13 @@ The Wanted Pre-onboarding Backend Challenge asked for a board with accounts, aut
 | Notification | Report comments, likes, and edit deadlines | Let domain events trigger notifications without a synchronous dependency from the board |
 | Writing tone | Analyze posts and generate draft rewrites | Keep Spring AI and Google GenAI calls outside database transactions |
 
-I used Kotest, MockK, Fixture Monkey, and ArchUnit for test coverage. The OpenAPI document identifies which endpoints need authentication and exposes the last Git commit so an API response can be traced back to the deployed version.
+Separating those six domains upfront made cross-cutting trade-offs visible early. For example, image uploads and AI tone analysis both depend on remote HTTP services that can stall or fail, so neither belongs inside a database transaction that writes board rows. Notifications react to comments, likes, and edit-deadline schedules, so publishing domain events keeps the article service unaware of delivery channels.
+
+To keep those boundaries intact as the codebase grew, I combined Kotest, MockK, Fixture Monkey, and ArchUnit. Unit tests cover domain invariants, Fixture Monkey supplies varied inputs without verbose builders, and ArchUnit checks package direction so presentation types don't leak into domain code. I also configured OpenAPI (Swagger) to mark endpoints with `SecurityRequirement` metadata and expose the latest Git commit hash, making it straightforward to match an API behavior to the exact deployed revision.
 
 ## Three layers with separate reads and writes
 
-The top-level packages follow the domains. Within each, `presentation` owns HTTP contracts, `application` coordinates use cases, and `domain` owns business state and rules. The writing-tone package also has an `infrastructure` layer for its external AI client.
+The top-level packages follow the six domains rather than technical layers. Inside each domain, `presentation` owns HTTP request/response contracts, `application` coordinates use cases and transaction boundaries, and `domain` holds entities, repositories, validators, and domain events. Only `writing/tone` adds an `infrastructure` package, because it wraps an external Google GenAI client that needs explicit isolation from domain rules.
 
 ```text
 org.project.portfolio
@@ -43,13 +45,15 @@ org.project.portfolio
 └── config           # Security, JWT, JPA Auditing, Redis, Async, Swagger
 ```
 
+For the application layer, I compared three common patterns: one service per domain (actor-based), lightweight CQRS on a shared database, and full CQRS with separate read and write data stores.
+
 | Design | Transaction boundary | Read behavior | Cost |
 | :--- | :--- | :--- | :--- |
 | One service per domain | Readers and writers live in the same class | Each method needs the appropriate transaction | Few classes |
 | Separate command and query services | Each class owns one transaction policy | A query service can default to `readOnly = true` | More service classes and clear boundaries |
 | Separate read store and write store | Each side has its own persistence path | A dedicated read model can serve projections | Synchronization and eventual consistency |
 
-I used one database with `ArticleCommandService` and `ArticleQueryService`. Read-side operations commonly assemble response models, while writes enforce invariants and can publish events. Physically splitting the database would introduce a projection pipeline and a new failure mode before this board needed either.
+I chose lightweight CQRS on a single PostgreSQL database, splitting core domains into `ArticleCommandService` and `ArticleQueryService` (and the same for comments and users). Read paths in a board spend most of their work assembling DTOs, batching authors, and paginating comments, while write paths validate invariants, talk to storage, and emit events. Keeping both paths in one service class invites accidental writable transactions on read methods and bloats constructor dependencies. Full CQRS with separate stores, on the other hand, would introduce projection lag, backfill logic, and operational overhead that this project's scale doesn't justify.
 
 ```mermaid
 flowchart TD
@@ -61,11 +65,11 @@ flowchart TD
     Dom --> Infra["PostgreSQL 17 & Redis 8"]
 ```
 
-`@Transactional(readOnly = true)` expresses the query side's intent and lets Hibernate skip some dirty-checking work in a read-only session. It also creates a useful seam for replica routing later. I left simple domains in one service when their reads and writes had little code and shared the same collaborators. See [the article and comment CQRS implementation](/en/posts/wanted-be-challenge-article-comment-cqrs/) for the read-side queries.
+Putting `@Transactional(readOnly = true)` at the class level on every `QueryService` makes intent explicit and lets Hibernate skip dirty-checking snapshots on read sessions. It also leaves a clean seam if the service ever needs read-replica routing later. Still, I didn't split every package mechanically: smaller domains whose reads and writes share the same dependencies stay in a single service so the codebase doesn't drown in boilerplate classes. See [the article and comment CQRS implementation](/en/posts/wanted-be-challenge-article-comment-cqrs/) for how the read side handles batching and pagination.
 
 ## Sharing audit columns and publishing events
 
-The entities share a `BaseTimeEntity` for creation and modification timestamps. I chose `Instant` because these values identify points on a timeline. The `allOpen` configuration includes `@MappedSuperclass` so Kotlin's final-by-default declarations do not get in the way when Hibernate needs open entity classes.
+Every persistent entity needs creation and update timestamps. I placed `createdAt` and `updatedAt` in a shared `BaseTimeEntity` annotated with `@MappedSuperclass` and `@EntityListeners(AuditingEntityListener::class)`. I picked `Instant` over `LocalDateTime` because `Instant` represents an unambiguous point on the UTC timeline and avoids server-timezone drift across local machines, CI runners, and production containers. Because Kotlin classes are `final` by default, I added `@MappedSuperclass` to the `allOpen` plugin configuration in `build.gradle.kts` so Hibernate can generate proxies reliably.
 
 ```kotlin
 // src/main/kotlin/org/project/portfolio/common/domain/BaseTimeEntity.kt
@@ -91,7 +95,7 @@ abstract class BaseTimeEntity(
 )
 ```
 
-`JpaAuditingConfiguration` enables auditing separately from the main application class. When a focused `@WebMvcTest` excludes JPA, this avoids bringing in auditing configuration that needs a JPA metamodel bean.
+I enabled JPA auditing in a dedicated `JpaAuditingConfiguration` class instead of placing `@EnableJpaAuditing` on the `@SpringBootApplication` main class. When `@EnableJpaAuditing` sits on the main class, slice tests like `@WebMvcTest` load that annotation without a JPA context and fail looking for a `jpaMappingContext` bean. Moving it to its own configuration class keeps web slice tests fast and isolated.
 
 ```kotlin
 // src/main/kotlin/org/project/portfolio/config/JpaAuditingConfiguration.kt
@@ -105,13 +109,14 @@ import org.springframework.data.jpa.repository.config.EnableJpaAuditing
 class JpaAuditingConfiguration
 ```
 
-I also considered `AbstractAggregateRoot` for domain events. Spring Data's `@DomainEvents` callback runs on applicable repository methods such as `save`. Hibernate dirty checking at transaction commit does not call that repository callback. Kotlin single inheritance would also conflict with the shared audit base class. I instead published the domain event explicitly via `ApplicationEventPublisher` in the command service. [Spring Data aggregate events](https://docs.spring.io/spring-data/jpa/reference/repositories/core-domain-events.html)
+I also evaluated Spring Data's `AbstractAggregateRoot` for domain events and decided against it for two practical reasons. First, `@DomainEvents` fires only when you explicitly invoke a Spring Data repository method such as `save()` or `delete()`. In JPA, many updates happen through Hibernate dirty checking inside a `@Transactional` method without an explicit `save()` call, which causes registered events to vanish silently. Second, Kotlin supports single class inheritance, so an entity can't extend both `BaseTimeEntity` and `AbstractAggregateRoot`. Publishing events explicitly via `ApplicationEventPublisher` inside each `CommandService` avoids both traps and keeps event emission visible at the use-case boundary.
 
 ## Profiles and runtime defaults
 
-For quick local and test runs, I used H2 in PostgreSQL compatibility mode. For integration behavior, the Compose stack uses `postgres:17-alpine` and `redis:8-alpine`. H2 compatibility mode leaves differences in indexing, locking, and execution plans, so those database-specific behaviors belong in tests against PostgreSQL.
+I split runtime settings across profiles so local development stays fast while production defaults protect availability and observability.
 
-Production gets PostgreSQL 17 and Redis 8 connection details from environment variables. Actuator listens on port `8081` with health probes and ECS JSON logs. Swagger is disabled by default in that profile.
+- **Local and Test profiles.** Both run against an in-memory H2 database with `MODE=PostgreSQL` for quick feedback during unit and API tests. Because H2's compatibility mode doesn't match PostgreSQL's indexing, locking, or query planner behavior, the repository also ships a `docker-compose.yml` running `postgres:17-alpine` and `redis:8-alpine` for integration checks.
+- **Production profile.** Connection details for PostgreSQL 17 and Redis 8 come from environment variables. Spring Boot Actuator binds to a separate management port (`8081`) with liveness/readiness probes and ECS-formatted JSON logs, while Swagger UI stays disabled by default so internal API docs aren't exposed publicly.
 
 ```yaml
 # src/main/resources/application.yml
@@ -139,16 +144,27 @@ server:
   shutdown: graceful
 ```
 
-- **Virtual threads.** With Java 21 and virtual threads enabled, requests waiting on ImgBB or Gemini can spend less time occupying platform threads. Blocking I/O inside a `synchronized` section may pin a carrier thread on Java 21. Keep such sections small or use a `ReentrantLock` where appropriate.
-- **Graceful shutdown.** On `SIGTERM`, the server stops accepting new requests and gives in-flight work up to 30 seconds in the shutdown phase. Confirm that the deployment environment grants the app that window.
-- **Open Session in View.** I set `open-in-view: false` and a default Hibernate batch fetch size of 100. Query services assemble DTOs before leaving the read transaction so JSON serialization never needs to initialize a detached lazy association.
+Three defaults in `application.yml` directly shaped how the rest of the codebase was written:
+
+- **Virtual threads (`enabled: true`).** On Java 21, blocking I/O against ImgBB or the Gemini API can tie up servlet platform threads quickly. Enabling virtual threads lets waiting requests park cheaply. Because Java 21 pins a carrier thread when blocking I/O occurs inside a `synchronized` block, I keep synchronized sections free of I/O and reach for `ReentrantLock` when mutual exclusion is needed.
+- **Graceful shutdown (`graceful`, `30s`).** When a deployment sends `SIGTERM`, the embedded server stops accepting new requests and allows in-flight transactions up to 30 seconds to finish cleanly. The orchestrator's termination grace period must be at least as long as this window.
+- **Open Session in View disabled (`open-in-view: false`).** Leaving OSIV enabled holds a HikariCP database connection open through JSON serialization, which starves the pool under load. Turning it off alongside `default_batch_fetch_size: 100` forces every `QueryService` to materialize lazy collections and assemble DTOs inside the read transaction, eliminating detached-proxy surprises at the controller layer.
+
+> **Operational caveats before moving to production**
+> - **H2 compatibility gaps:** H2 in PostgreSQL mode won't catch PostgreSQL-specific index, lock, or SQL dialect issues. Re-run database-sensitive integration tests against the Compose PostgreSQL 17 instance.
+> - **Virtual thread pinning and OSIV:** Audit blocking I/O paths for `synchronized` blocks on Java 21, and make sure every controller response DTO is fully built inside the service transaction when `open-in-view: false` is active.
+{: .prompt-warning }
 
 ## Checks for the first deployment
 
-1. Exercise a query and a write through their Spring-managed services. Check the read-only flag and confirm that writes update the audit timestamps.
-2. Run the database integration cases against PostgreSQL, especially where a query relies on locks or dialect behavior.
-3. Serialize responses with OSIV disabled and check that list requests use batched reads where expected.
-4. Verify that management port `8081` is reachable from the probe and that Swagger follows the active profile.
+Before treating the project skeleton as production-ready, walk through these four checks:
+
+- [ ] Exercise both a `QueryService` read and a `CommandService` write through Spring-managed beans, verifying `readOnly = true` on reads and `BaseTimeEntity` timestamp updates on writes.
+- [ ] Run database integration tests against PostgreSQL 17 in Docker Compose—not just H2—especially where queries rely on locks, indexes, or PostgreSQL dialect features.
+- [ ] Serialize list and detail responses with `open-in-view: false` enabled, confirming no `LazyInitializationException` occurs and Hibernate batches collection loads.
+- [ ] Verify that Actuator health probes respond on management port `8081` and that Swagger UI stays disabled under the production profile.
+
+{% linkpreview "https://docs.spring.io/spring-data/jpa/reference/repositories/core-domain-events.html" %}
 
 {% linkpreview "https://github.com/dev-mentoring/template" %}
 

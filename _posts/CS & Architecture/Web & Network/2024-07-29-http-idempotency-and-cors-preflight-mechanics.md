@@ -143,9 +143,19 @@ curl -i -X OPTIONS http://localhost:8080/api/orders \
 2. **쿠키 인증과 CSRF 방어 혼동**: `POST` 단순 요청은 프리플라이트 없이 서버에 도달할 수 있습니다. 쿠키 세션 인증이라면 `SameSite` 속성과 CSRF 토큰 검증을 반드시 병행해야 합니다.
 3. **리버스 프록시와 백엔드의 중복 CORS 헤더**: Nginx와 Spring Boot 양쪽에서 모두 `Access-Control-Allow-Origin`을 추가하면 값이 중복되어 브라우저가 즉시 차단합니다. CORS 헤더 부여는 게이트웨이나 백엔드 중 **단일 계층**으로 일원화해야 합니다.
 
+API 재시도와 CORS 설정을 운영 환경에 반영하기 전에 아래 항목을 점검합니다.
+
+- [ ] 자동 재시도는 멱등 메서드(`GET`, `PUT`, `DELETE`) 또는 `Idempotency-Key`가 적용된 `POST` 엔드포인트로 제한합니다.
+- [ ] 저장한 멱등 키에 요청 본문 일치 검증과 만료 TTL을 함께 설정합니다.
+- [ ] 프리플라이트 `OPTIONS` 요청이 인증 필터에 막히지 않도록 `SecurityFilterChain`의 `http.cors {}`로 CORS를 연결합니다.
+- [ ] CORS 응답 헤더는 게이트웨이와 백엔드 중 단일 계층에서만 내려 중복 헤더 차단을 방지합니다.
+
 ## 참고 자료
 
-- [RFC 9110 - HTTP Semantics](https://httpwg.org/specs/rfc9110.html#common.method.properties)
+{% linkpreview "https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CORS" %}
+
+{% linkpreview "https://httpwg.org/specs/rfc9110.html" %}
+
 - [WHATWG Fetch Standard - CORS](https://fetch.spec.whatwg.org/#http-cors-protocol)
 - [Spring Security Reference - CORS](https://docs.spring.io/spring-security/reference/servlet/integrations/cors.html)
 - [IETF Internet-Draft - The Idempotency-Key HTTP Header Field](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/)

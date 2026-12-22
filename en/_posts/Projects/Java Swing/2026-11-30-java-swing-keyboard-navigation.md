@@ -24,9 +24,14 @@ When I open the district filter, the popup menu highlights the current option. T
 
 ## Bind a key to an action at the right scope
 
-The `InputMap` maps a keystroke to an action name, and the `ActionMap` maps that name to an `Action`. On the district chip, Enter and Down both map to `open`. A test can call that action directly on the event dispatch thread (EDT) without sending a desktop keypress.
+Swing separates key recognition from execution using two maps: `InputMap` maps a `KeyStroke` to an action key, and `ActionMap` maps that key to an `Action` instance. On the district filter chip, both `Enter` and `Down` map to the same `open` action. Because the behavior lives in `ActionMap`, a headless unit test can look up `open` and run it directly on the Event Dispatch Thread (EDT) without synthesizing OS-level key events.
 
-I use `WHEN_FOCUSED` for keys that belong to one widget. The filter's binding stays out of the way when the arrows move the caret in the search field or Enter activates another button. Swing can also look for bindings on ancestor containers and in the focused window. Bind actions shared by a group of controls to their parent, and register a window-wide shortcut once to avoid collisions. I keep the bindings that Swing already provides and add the action the app needs. [Oracle's Swing key binding tutorial](https://docs.oracle.com/javase/tutorial/uiswing/misc/keybinding.html)
+Choosing `InputMap` and `ActionMap` over a raw `KeyListener` is a deliberate trade-off. A `KeyListener` only receives events while its exact component holds focus, easily drops keys when focus moves to a child component, and can't be exercised cleanly without a live window. Key bindings also give you three explicit scopes: `WHEN_FOCUSED` for widget-local keys, `WHEN_ANCESTOR_OF_FOCUSED_COMPONENT` for actions shared by a parent container, and `WHEN_IN_FOCUSED_WINDOW` for window-wide shortcuts.
+
+I keep `WHEN_FOCUSED` for every widget-local action. That way, the filter chip's bindings stay out of the way when the arrow keys move the text caret inside the search field or when `Enter` activates a button elsewhere. Whenever Swing's built-in `JList` or `JTabbedPane` already ships standard navigation bindings, I preserve them and layer only the missing application action on top. [Oracle's Swing key binding tutorial](https://docs.oracle.com/javase/tutorial/uiswing/misc/keybinding.html)
+
+> Avoid registering `Enter` or arrow keys in `WHEN_IN_FOCUSED_WINDOW`. Window-wide bindings intercept those keys even when the user is moving the cursor inside a `JTextField` or scrolling a `JList`, causing unexpected navigation jumps. Reserve window scope for modifier shortcuts (such as `Ctrl+F` or `Escape`) and keep navigation keys strictly in `WHEN_FOCUSED`.
+{: .prompt-warning }
 
 Save the Java 17 example as `ListKeys.java` and run `java ListKeys.java` in a desktop session. Tab from the text field to the list, use the arrows to choose a row, and press Enter. The status label shows which restaurant you opened.
 
@@ -68,15 +73,17 @@ class ListKeys {
 }
 ```
 
-In RSIS, Enter and a double-click call the same method to open the selected restaurant. Pressing Enter with an empty selection leaves the screen as it is. [RSIS list key binding and callback](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/ui/components/widget/RestaurantList.java#L101-L123)
+In RSIS, `Enter` and a mouse double-click both delegate to the same `openSelectedRestaurant()` method so keyboard and pointer behavior never diverge. Pressing `Enter` when no row is selected is a safe no-op that leaves the screen unchanged rather than throwing an index error or opening a blank detail view. Keeping that single entry point also means adding analytics, logging, or loading guards happens in one place instead of duplicating logic across mouse and keyboard listeners. [RSIS list key binding and callback](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/ui/components/widget/RestaurantList.java#L101-L123)
 
 ## Draw selection and focus as separate states
 
 With Reviews selected, press Tab to move to another button. The app still shows the reviews, and the Reviews tab stays selected. Its focus ring disappears because the next keystroke goes to the button.
 
-The tab bar repaints when it gains or loses focus. Its paint method checks `isFocusOwner()` before drawing the ring. If you click a tab and switch back to the keyboard, the ring still tells you whether the tab bar has focus. [RSIS tab bar focus handling](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/ui/components/base/TabBar.java#L46-L98)
+The tab bar repaints whenever it gains or loses focus, and its `paintComponent` method checks `isFocusOwner()` before drawing the ring. Even if you click a tab with the mouse and later switch back to the keyboard, the ring still shows accurately whether the tab bar currently owns keyboard input. [RSIS tab bar focus handling](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/ui/components/base/TabBar.java#L46-L98)
 
-The tab bar exposes the `PAGE_TAB_LIST` role. I put the selected tab's name and position in its accessible name. The filter chip includes the filter name and its current value. A test can inspect those properties. To hear how they're announced, run the app with a screen reader on the target desktop. [RSIS accessible tab name and role](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/ui/components/base/TabBar.java#L164-L180)
+Building a custom `TabBar` instead of styling a stock `JTabbedPane` comes with a clear trade-off: painting the bar myself lets me match Figma design tokens and draw a clean focus ring, but I also take responsibility for implementing `Left`, `Right`, `Home`, and `End` bindings plus accessibility metadata. Without those extras, keyboard and assistive-technology users lose functionality that `JTabbedPane` provides by default.
+
+To keep assistive tools informed, `TabBar` exposes the `PAGE_TAB_LIST` accessible role and updates its accessible name with the selected tab's label and position. Similarly, each `FilterChip` includes both the filter title and its currently active value in its accessible name. Automated tests can verify those properties directly, while a real desktop run with a screen reader confirms how they are spoken aloud. [RSIS accessible tab name and role](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/ui/components/base/TabBar.java#L164-L180)
 
 ![The district filter menu with its first choice focused after an Enter key press](/assets/images/2026-11-30/rsis-keyboard-filter.png)
 _Figure 1. Pressing Enter opens the district choices in the running Swing window._
@@ -86,15 +93,22 @@ _Figure 2. After Enter opens the details, the right arrow selects Reviews with t
 
 ## Check the action in a test and the focus path on a desktop
 
-In a headless test I can select a known restaurant, invoke the `open` action, and check the callback. The existing RSIS test uses this approach. It covers the decision about which restaurant to open. A desktop run covers the rest of the path, including popup navigation and how the visible focus moves between components. [RSIS component test](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/test/java/org/example/rsis/ui/components/ComponentsTest.java#L109-L124)
+Testing keyboard workflows splits cleanly into two layers: fast headless checks for action logic and brief live desktop runs for focus traversal. In a headless unit test, I can populate the list, select a known restaurant by ID, invoke the `open` action from `ActionMap`, and assert that the callback received the expected entry. The existing RSIS component test uses this pattern, so it runs reliably in CI without a window manager. What a headless test can't prove is how the OS focus subsystem behaves around heavyweight popups, whether `Escape` returns focus to the triggering filter chip, or whether the visible focus ring stays crisp on both light and dark backgrounds. A short desktop pass fills that gap. [RSIS component test](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/test/java/org/example/rsis/ui/components/ComponentsTest.java#L109-L124)
 
 ```bash
 ./gradlew test --tests 'org.example.rsis.ui.components.ComponentsTest.restaurantListSelectsByIdAndOpensOnEnter'
 ```
 
-For the desktop check, start at the search field and use Tab to reach a filter. Open it with Enter, move with the arrows, and select a value. Reopen the menu and dismiss it with Escape. Then Tab to the results and open a row. In the detail view, Tab to the tab bar and use the arrows to switch tabs. Watch where the focus ring goes when the menu closes and when the detail screen opens.
+For the desktop check, start at the search field and use `Tab` to reach a filter chip. Open it with `Enter`, move with the arrows, and select a value. Reopen the menu and dismiss it with `Escape`, confirming focus doesn't get lost when the popup closes. Then `Tab` to the results list, pick a restaurant with `Enter`, and move to the detail tab bar to switch tabs with the arrows.
 
-- [ ] Tab and Shift+Tab move through the controls in both directions.
-- [ ] The filter opens, accepts a choice, and closes on Escape.
-- [ ] The results open the selected restaurant and the detail arrows switch tabs.
-- [ ] Focus is visible as it moves, and selected styling remains after focus leaves.
+## Keyboard navigation checklist
+
+Before shipping a custom Swing control with keyboard bindings, verify both headless action logic and live focus traversal:
+
+- [ ] `Tab` and `Shift+Tab` move through the search field, filters, results list, and detail tabs in both directions without traps.
+- [ ] The filter chip opens on `Enter` or `Down`, accepts an arrow-key choice, and closes cleanly on `Escape`.
+- [ ] The results list opens the selected restaurant on `Enter`, and the detail tab bar switches tabs on `Left`, `Right`, `Home`, and `End`.
+- [ ] Focus rings follow keyboard focus clearly, while selected styling stays intact after focus moves away.
+
+{% linkpreview "https://docs.oracle.com/javase/tutorial/uiswing/misc/keybinding.html" %}
+{% linkpreview "https://docs.oracle.com/en/java/javase/17/docs/api/java.desktop/javax/accessibility/AccessibleContext.html" %}

@@ -207,4 +207,11 @@ allOpen {
 
 ## 정리
 
-Spring Data JPA는 애그리거트 루트 단위의 영속성 경계와 밸류 불변식을 지탱하는 도구입니다. 최소 권한 리포지터리, `@EmbeddedId`·`AttributeConverter` 매핑, `LAZY` 로딩 제어, 그리고 Kotlin `plugin.jpa`/`allOpen` 설정을 함께 갖추면 도메인 순수성과 운영 안정성을 모두 챙길 수 있습니다.
+Spring Data JPA는 애그리거트 루트 단위의 영속성 경계와 밸류 불변식을 지탱하는 도구입니다. 최소 권한 리포지터리, `@EmbeddedId`·`AttributeConverter` 매핑, `LAZY` 로딩 제어, 그리고 Kotlin `plugin.jpa`/`allOpen` 설정을 함께 갖추면 도메인 순수성과 운영 안정성을 모두 챙길 수 있습니다. 매핑을 확정하기 전에 아래 항목을 점검해 보시기 바랍니다.
+
+- [ ] 리포지터리가 `JpaRepository` 대신 `Repository`를 상속해 도메인에 필요한 최소 메서드만 노출하는가
+- [ ] 밸류 컬렉션의 수정 빈도와 생성 SQL을 확인해 `@ElementCollection`, `AttributeConverter`, `@OneToMany` 중 적합한 전략을 골랐는가
+- [ ] `LAZY` 로딩이 기본이며, 페이징 조회 시 `HHH90003004` 메모리 페이징 경고나 1+N 쿼리가 발생하지 않는가
+- [ ] `build.gradle.kts`에 `plugin.jpa`와 `allOpen` 설정이 모두 들어가 있고, `init` 블록에 DB 조회 시 실행되어야 하는 로직이 없는가
+
+{% linkpreview "https://docs.spring.io/spring-data/jpa/reference/repositories/core-concepts.html" %}

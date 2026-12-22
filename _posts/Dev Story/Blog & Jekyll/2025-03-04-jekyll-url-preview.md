@@ -16,9 +16,16 @@ image:
 
 ## 1. 배경: 단순 텍스트 링크의 아쉬움
 
-마크다운(Markdown)의 기본 하이퍼링크 문법(`[제목](URL)`)은 간편하지만, 독자 입장에서는 링크를 클릭하기 전까지 해당 사이트가 어떤 내용을 담고 있는지 직관적으로 파악하기 어렵습니다.
+마크다운(Markdown)의 기본 하이퍼링크 문법(`[제목](URL)`)은 간편하지만, 독자 입장에서는 링크를 클릭하기 전까지 해당 사이트가 어떤 문서인지, 공식 레퍼런스인지 개인 블로그인지 직관적으로 파악하기 어렵습니다.
 
-노션(Notion)의 **웹 북마크(Web Bookmark)** 기능처럼, 링크를 삽입했을 때 OpenGraph 메타데이터를 기반으로 **제목, 설명문, 대표 썸네일, 파비콘 도메인**이 포함된 카드 위젯으로 렌더링된다면 글의 전달력과 심미성을 크게 높일 수 있습니다.
+노션(Notion)의 **웹 북마크(Web Bookmark)** 기능처럼, 링크를 삽입했을 때 OpenGraph 메타데이터를 기반으로 **제목, 설명문, 대표 썸네일, 파비콘 도메인**이 포함된 카드 위젯으로 렌더링되면 글의 전달력과 스캔 가독성을 크게 높일 수 있습니다.
+
+| 비교 항목 | 일반 마크다운 링크 (`[제목](URL)`) | OpenGraph 미리보기 카드 (`jekyll-linkpreview`) |
+| :--- | :--- | :--- |
+| **시각적 맥락** | 텍스트만 표시 | 제목, 요약 설명, 도메인, 대표 썸네일 카드 렌더링 |
+| **빌드 시간 영향** | 없음 (순수 정적 변환) | 빌드 시 외부 HTTP 요청 발생 (캐시 미적용 시 지연) |
+| **외부 장애·차단 영향** | 없음 | 403/429 차단 또는 타임아웃 시 기본 링크로 폴백 |
+| **적합한 용도** | 문장 내 인라인 참조, 봇 차단 사이트 | 글 하단 참고 자료, 공식 문서·GitHub 저장소 인용 |
 
 ```markdown
 <!-- 일반 마크다운 링크: 정보가 제한적임 -->
@@ -29,6 +36,10 @@ image:
 ```
 
 이를 정적 블로그(Jekyll) 환경에서 구현하기 위해 **`jekyll-linkpreview`** 플러그인을 도입했습니다.
+
+### 빌드 타임 링크 프리뷰를 피해야 하는 경우
+
+`jekyll-linkpreview`는 `jekyll build` 시점에 외부 URL을 직접 요청합니다. 따라서 Cloudflare 봇 검증이나 엄격한 Rate Limit이 걸린 사이트, 로그인·페이월 뒤의 페이지는 HTTP 403/429 응답을 받아 카드 생성에 실패합니다. 이런 URL이나 문장 흐름 속에 자연스럽게 끼워 넣는 짧은 인용에는 일반 마크다운 링크를 쓰고, 안정적인 공식 문서와 GitHub 저장소 참고 자료에만 `linkpreview`를 사용하는 편이 빌드 안정성을 지키는 데 유리합니다.
 
 ---
 
@@ -138,7 +149,7 @@ _그림 1. 기본 템플릿의 `h2` 태그로 인해 외부 링크 제목이 우
 
 ### Step 2. 반응형 CSS 스타일링 (`assets/css/linkpreview.css`)
 
-카드가 다크 모드와 모바일 환경에서도 조화롭게 어우러지도록 `assets/css/linkpreview.css`를 생성하고 스타일을 구성합니다:
+카드가 다크 모드와 모바일 환경에서도 조화롭게 어우러지도록 Chirpy가 제공하는 CSS 변수(`--main-border-color`, `--card-bg`, `--text-color`, `--text-muted-color`)를 활용해 `assets/css/linkpreview.css`를 작성합니다. 스타일시트는 테마 원본 `_includes/head.html`을 덮어쓰지 않고 공식 확장 훅인 `_includes/metadata-hook.html`에서 `<link rel="stylesheet">`로 불러오면 향후 테마 업그레이드 충돌을 피할 수 있습니다.
 
 ```css
 /* assets/css/linkpreview.css */
@@ -223,8 +234,25 @@ _그림 2. Liquid 템플릿을 오버라이드한 뒤 TOC 오염 없이 렌더�
 
 ---
 
-## 7. 마치며
+## 7. 운영 시 주의사항과 체크리스트
 
-기본 제공되는 플러그인이라도 테마의 내장 기능(TOC 등)과 결합될 때 예상치 못한 마크업 충돌이 일어날 수 있습니다.
+기본 제공되는 플러그인이라도 테마의 내장 기능(TOC 등)과 결합될 때 예상치 못한 마크업 충돌이 일어날 수 있습니다. 단순히 플러그인 사용을 포기하는 대신, **Liquid 템플릿 오버라이드 메커니즘**을 활용하여 시각적 완성도와 테마 기능 무결성을 모두 지켜낼 수 있었습니다.
 
-단순히 플러그인 사용을 포기하는 대신, **Liquid 템플릿 오버라이드 메커니즘**을 활용하여 시각적 완성도와 테마 기능 무결성을 모두 지켜낼 수 있었습니다.
+> **CI 환경에서는 `.linkpreview_cache/` 디렉터리를 반드시 캐싱합니다.** 포스트와 외부 링크 카드가 수십 개 이상으로 늘어나면 푸시할 때마다 모든 외부 URL을 다시 크롤링하느라 GitHub Actions 빌드 시간이 길어지고, 일시적인 네트워크 타임아웃으로 배포가 실패할 위험이 커집니다. `pages-deploy.yml`에 `actions/cache`를 추가해 캐시를 재사용하는 편이 안전합니다.
+{: .prompt-warning }
+
+- **두 템플릿을 항상 함께 오버라이드**: `_includes/linkpreview.html`만 수정하면 OpenGraph 태그가 없는 사이트에서 기본 `linkpreview_nog.html`이 다시 `<h2>` 태그를 출력해 TOC를 오염시킵니다.
+- **외부 링크 보안 속성 유지**: 새 탭으로 열리는 `<a>` 태그에는 `rel="noopener noreferrer"`를 붙여 `window.opener` 접근을 차단합니다.
+- **커스텀 플러그인과 배포 소스 확인**: `jekyll-linkpreview` 같은 서드파티 플러그인은 GitHub Pages의 레거시 브랜치 빌더에서 실행되지 않으므로, [Chirpy 초기 구축 가이드](/posts/start-chirpy-from-template/)처럼 **GitHub Actions** 배포 소스를 사용해야 합니다.
+
+### 적용 확인 체크리스트
+
+- [ ] `Gemfile`의 `:jekyll_plugins` 그룹과 `_config.yml`의 `plugins`에 `jekyll-linkpreview` 등록 완료
+- [ ] `_includes/linkpreview.html`과 `_includes/linkpreview_nog.html` 모두 `<h2>` 대신 `<div>` 사용
+- [ ] `assets/css/linkpreview.css`에 Chirpy CSS 변수를 적용해 라이트/다크 모드 호환 확인
+- [ ] 로컬 빌드 후 우측 목차(TOC)에 본문의 실제 소제목만 표시되는지 확인
+
+### 참고 자료
+
+{% linkpreview "https://github.com/ysk24ok/jekyll-linkpreview" %}
+{% linkpreview "https://ogp.me/" %}

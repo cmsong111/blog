@@ -22,7 +22,7 @@ Korean glyphs behave differently. Each syllable block fills a full square em-box
 - **Heavy heading and table density**: Large `h1`/`h2` titles and wide table cell padding forced extra vertical scrolling and horizontal overflow on comparison tables.
 - **Red syntax-error boxes in valid code**: Rouge flagged valid Kotlin use-site target annotations (`@field:NotNull`, `@get:JsonProperty`) and non-ASCII backtick test method names with `<span class="err">`, painting bright red backgrounds right across code blocks.
 
-Rather than forking Chirpy's stylesheets, I fixed all three issues inside Chirpy's official custom entry point, `assets/css/jekyll-theme-chirpy.scss`.
+Rather than forking Chirpy's stylesheets or copying `_sass/` partials into the repository, I fixed all three issues inside Chirpy's official custom entry point, `assets/css/jekyll-theme-chirpy.scss`. Keeping every override in that single file means future `jekyll-theme-chirpy` gem updates apply cleanly without stylesheet merge conflicts.
 
 ```mermaid
 flowchart TD
@@ -45,7 +45,7 @@ The fix for mobile Korean prose comes down to two numbers: bringing body copy do
 | Code blocks (`.highlight pre`) | `0.8rem` | Keeps deeply indented code readable without wrapping |
 | Home card title (`.card-title`) | `1.1rem` / line-height `1.4` | Balances feed density when scanning recent posts |
 
-Here is the mobile media query I added to `assets/css/jekyll-theme-chirpy.scss`:
+Here is the mobile media query I added to `assets/css/jekyll-theme-chirpy.scss`. I targeted `max-width: 767.98px` rather than an arbitrary pixel value because Chirpy builds on Bootstrap 5's `768px` (`md`) breakpoint; using `767.98px` avoids overlapping tablet rules at exact `768px` widths and keeps fractional-DPI devices on a single predictable rule set.
 
 ```scss
 /* assets/css/jekyll-theme-chirpy.scss */
@@ -98,15 +98,15 @@ Here is the mobile media query I added to `assets/css/jekyll-theme-chirpy.scss`:
 }
 ```
 
-If your site is strictly English-only, you don't need to shrink `.content` below Chirpy's `1.08rem` default. Even on bilingual sites, though, `0.95rem` with `1.72` line height stays comfortable for English paragraphs while making Korean posts dramatically easier to scan.
+Scaling down `.content` alone without adjusting `h1`, `h2`, table cells, and code blocks leaves headings towering over body copy and forces comparison tables to scroll horizontally on `390px` phones. Adjusting the whole vertical scale together keeps the heading-to-body ratio consistent across post pages and the home feed. If your site is strictly English-only, you don't need to shrink `.content` below Chirpy's `1.08rem` default. Even on bilingual sites, though, `0.95rem` with `1.72` line height stays comfortable for English paragraphs while making Korean posts noticeably easier to scan.
 
 ## Clearing Rouge `.highlight .err` boxes and extending the coding font stack
 
 Jekyll highlights fenced code blocks through Kramdown and Rouge. Whenever a Rouge lexer encounters a token it doesn't recognize, it wraps that token in `<span class="err">`. Chirpy's default syntax theme styles `.highlight .err` with a bright red background.
 
-In practice, Rouge's Kotlin lexer often misclassifies valid Kotlin syntax—such as `@field:NotNull`, `@get:JsonProperty`, or JUnit test functions named with backtick-quoted Korean phrases. Fixing the lexer upstream is slow, while neutralizing `.highlight .err` in CSS removes the visual noise immediately without hiding any code.
+In practice, Rouge's Kotlin lexer often misclassifies valid Kotlin syntax—such as `@field:NotNull`, `@get:JsonProperty`, or JUnit test functions named with backtick-quoted Korean phrases. Patching Rouge's Ruby lexer locally would require maintaining a forked gem across every Bundler update, whereas neutralizing `.highlight .err` in CSS removes the distracting red boxes immediately while preserving every other token highlight in the block.
 
-At the same time, I extended the monospace `font-family` stack. Without CJK fallbacks after Latin monospace fonts, Windows browsers fall back to legacy bitmap-style Gulim fonts inside code comments. Listing `Pretendard`, `D2Coding`, `Nanum Gothic Coding`, `Apple SD Gothic Neo`, and `Malgun Gothic` after the standard Latin monospace fonts keeps comments crisp across macOS and Windows.
+At the same time, I extended the monospace `font-family` stack. Without CJK fallbacks after Latin monospace fonts, Windows browsers fall back to legacy bitmap-style Gulim fonts inside code comments, while macOS renders clean system sans-serif. Listing `Pretendard`, `D2Coding`, `Nanum Gothic Coding`, `Apple SD Gothic Neo`, and `Malgun Gothic` after the standard Latin monospace fonts keeps comments crisp across macOS, Windows, and Linux developer setups.
 
 ```scss
 /* assets/css/jekyll-theme-chirpy.scss */
@@ -140,6 +140,8 @@ samp {
 
 Because browsers perform **per-glyph font matching**, ASCII characters, brackets, and operators still render in `SFMono-Regular`, `Menlo`, or `Consolas`. Only CJK glyphs that are missing from the Latin monospace font fall through to `Pretendard`, `D2Coding`, or the OS default sans-serif.
 
+You can verify that fallback order directly in Chrome DevTools: inspect any `<pre><code>` element containing mixed English code and Korean comments, open the **Computed** tab, and scroll to the **Rendered Fonts** section at the bottom. You should see your local Latin monospace face listed for the ASCII glyph count alongside `Pretendard`, `D2Coding`, or your OS default Gothic face for the Korean glyph count—confirming that no network webfont was downloaded and no legacy bitmap fallback kicked in.
+
 ## Caveats when overriding Chirpy SCSS
 
 ### 1. Keep the `@use 'main'` header and Liquid branch intact
@@ -164,13 +166,15 @@ Chirpy 7.x compiles styles with Dart Sass and places a conditional `@use` block 
 > Warning: Placing any CSS rule above `@use` breaks Dart Sass compilation, and deleting the Liquid conditional drops Chirpy's production bundle optimization. Always keep the top eight lines untouched and append custom rules below them.
 {: .prompt-warning }
 
+Unlike legacy `@import`, Dart Sass enforces that `@use` rules appear before any style declarations. Also note that `jekyll serve` runs with `jekyll.environment == 'development'` by default, so always run a production build (`JEKYLL_ENV=production`) before pushing to confirm the `.bundle` branch compiles without errors.
+
 ### 2. Scope `!important` narrowly and respect dark mode
 
-Only use `!important` where Chirpy's compiled selectors have higher specificity—here, `.highlight .err` and `pre, code`. Leave it off the mobile typography rules so future overrides stay predictable. Also avoid hardcoded hex colors; using `inherit` or Chirpy's CSS custom properties ensures both light and dark themes remain legible.
+Only use `!important` where Chirpy's compiled selectors have higher specificity—here, `.highlight .err` and `pre, code`. Leave it off the mobile typography rules so future overrides stay predictable. Also avoid hardcoded hex colors; using `inherit` or Chirpy's CSS custom properties ensures both light and dark themes remain legible when visitors toggle themes in the sidebar.
 
 ### 3. Don't load multi-megabyte CJK webfonts just for code comments
 
-Pulling a full Korean webfont from an external CDN solely to style comments inside `<pre>` blocks hurts mobile Largest Contentful Paint (LCP) and burns bandwidth. Relying on locally installed developer fonts (`Pretendard`, `D2Coding`) plus OS defaults (`Apple SD Gothic Neo`, `Malgun Gothic`) costs zero network bytes.
+Pulling a full Korean webfont from an external CDN solely to style comments inside `<pre>` blocks hurts mobile Largest Contentful Paint (LCP) and burns bandwidth. Relying on locally installed developer fonts (`Pretendard`, `D2Coding`) plus OS defaults (`Apple SD Gothic Neo`, `Malgun Gothic`) costs zero network bytes and avoids font-swap layout shifts.
 
 ## Verification checklist
 

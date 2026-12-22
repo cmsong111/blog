@@ -17,11 +17,15 @@ image:
 
 ## Give writes and reads room to evolve separately
 
-An `Order` aggregate owns rules that hold when you change an order. It can refer to a customer or product by ID and leave each object's lifecycle alone. The order list has a different job. It may need the customer's name, a representative product name, and the payment total in the same row.
+An `Order` aggregate is tuned to protect write-time invariants such as total calculation and pre-shipment cancellation rules. To keep boundaries clean, it references `Member` and `Product` only through `MemberId` and `ProductId`. An order list screen, however, needs the customer's name, a representative product name, and the total amount in a single row.
 
-Walking a collection of orders and loading related objects one by one can lead to N+1 queries. Switching to eager loading can move query cost into transactions that need only order state. Putting every screen filter and relationship on the domain model also makes an independently changing read requirement a reason to change the write model.
+Forcing the write model to serve complex list queries creates three compounding problems:
 
-Command Query Responsibility Segregation (CQRS) gives writes and reads separate models. I keep changes behind the [aggregate boundary](/en/posts/ddd-aggregate-root-and-id-reference/) and let the read side select the columns it actually needs.
+- **Lazy loading and N+1 queries**: Walking a page of orders and fetching related customer or product records one by one triggers extra round trips. Switching to `FetchType.EAGER` pushes unnecessary joins into write transactions that only need order state.
+- **Broken aggregate boundaries**: Linking `Order`, `Member`, and `Product` with direct entity associations just to satisfy a UI join undermines their independent lifecycles.
+- **UI-driven domain pollution**: Adding search-only columns, sorting flags, and fetch-join hints to the domain entity couples core business rules to presentation changes.
+
+Command Query Responsibility Segregation (CQRS) resolves this tension by giving writes and reads separate models. State changes stay behind the [aggregate boundary](/en/posts/ddd-aggregate-root-and-id-reference/), while read queries select the exact columns each screen needs.
 
 ```mermaid
 flowchart TD
@@ -43,11 +47,11 @@ flowchart TD
 | Separate models in one database | Reuses the database and its transactions | A query against the primary can see committed writes | The read complexity comes from joins or projections |
 | Separate stores such as a replica or search index | Needs a synchronization path such as replication, CDC, or messaging | A read can lag behind the write | The workload needs separate scaling, full-text search, or expensive aggregation |
 
-I start with a logically separate query model on the same database. A separate store is useful only once the workload justifies synchronization and its failure modes. A small CRUD workload can often use its existing repository without another set of models.
+Start with a logically separated query model on the same database before considering a physical split. Introducing a read replica or search index brings synchronization lag, CDC or message-broker maintenance, and retry handling. **When not to use CQRS**: For simple CRUD subdomains with minimal invariants and straightforward single-table lookups, splitting command and query models doubles class count and mapping code for little gain. Apply logical separation incrementally only where aggregate boundaries genuinely conflict with read requirements.
 
 ## Compose filters with Spring Data Specifications
 
-A search screen often needs optional filters. `Specification<T>` turns a domain condition into a criteria predicate. `JpaSpecificationExecutor<T>` runs those predicates through the repository. The Kotlin `SpecBuilder` in this example gives the calling code one place to skip absent inputs and combine the rest.
+Search and admin screens rarely use a fixed set of filters. Spring Data JPA's `JpaSpecificationExecutor<T>` and `Specification<T>` let you compose optional criteria predicates dynamically. Chaining `and()` and `or()` manually becomes noisy when callers must guard against `null` inputs at every branch. Wrapping that assembly in a small Kotlin DSL (`SpecBuilder`) keeps filter composition declarative and easy to scan.
 
 ```kotlin
 // com/example/shop/order/query/SpecBuilder.kt
@@ -94,15 +98,17 @@ object OrderSummarySpecs {
 }
 ```
 
-Internally, `SimpleJpaRepository` applies each specification through `toPredicate()` using the supplied `Root`, `CriteriaQuery`, and `CriteriaBuilder`. In Hibernate 6 the criteria model is translated through its Semantic Query Model before SQL execution and parameter binding. A string path such as `root.get("ordererId")` can break after a property rename. For more complex criteria, a generated JPA metamodel or Querydsl makes that dependency explicit at compile time. [Spring Data JPA Specifications](https://docs.spring.io/spring-data/jpa/reference/3.5/jpa/specifications.html)
+Internally, `SimpleJpaRepository.applySpecificationToCriteria()` invokes each `Specification.toPredicate()` with the JPA `Root`, `CriteriaQuery`, and `CriteriaBuilder` to build a criteria tree. Starting `specs.fold` from `Specification.where(null)` acts as a neutral seed: if the user submits an empty search form, the builder returns an unrestricted specification instead of throwing or requiring special-case branching in the caller. Each factory function in `OrderSummarySpecs` stays small and composable across admin and customer search endpoints. In Hibernate 6, that criteria tree passes through the Semantic Query Model (SQM) and compiles into parameterized SQL. The main weakness of string-based paths such as `root.get("ordererId")` is fragility during refactoring: renaming a property breaks the query at runtime rather than compile time. Once filter combinations grow complex or span multiple joins, migrating to the generated JPA Metamodel or Querydsl catches broken field paths at compile time.
 
 ## Match the return type to the pagination contract
 
-- `Page<T>` exposes totals. Spring Data may execute a separate count query, so I reserve it for a screen that actually shows a count or the last page.
-- `Slice<T>` asks for one more row than the page size and can tell the caller whether another slice exists. That suits infinite scrolling without a total count.
-- `List<T>` returns the requested rows when the caller does not need page metadata.
+Spring Data JPA lets you pass `Sort` and `Pageable` into repository queries, and the return type you pick directly determines whether an extra count query runs:
 
-A JPQL constructor expression projects selected values directly into a DTO. Here, `OrderView` has a constructor for the mapped value types and exposes strings and an integer to the caller. The DAO joins the order and member and returns a slice in a stable order.
+- **`Page<T>`**: Computes total elements and total pages by issuing a separate `SELECT COUNT(*)` query. Reserve it for admin tables that explicitly display a total count or jump-to-last-page control.
+- **`Slice<T>`**: Queries `LIMIT size + 1` rows to detect whether a next page exists and skips the count query altogether. It is the right default for infinite scrolling and large lists.
+- **`List<T>`**: Fetches only the requested slice with no pagination metadata or count query.
+
+When a screen needs selected columns from multiple entities, a **JPQL constructor expression (`select new ...`)** maps the result set straight into a DTO. Here, `OrderView` defines a secondary constructor that unwraps `OrderNo`, `MemberId`, and `Money` into primitives, while `OrderViewDao` joins `Order` and `Member` and returns a `Slice<OrderView>`.
 
 ```kotlin
 // com/example/shop/order/query/OrderView.kt
@@ -159,11 +165,11 @@ interface OrderViewDao : Repository<OrderSummary, String> {
 }
 ```
 
-A DTO projection does not create managed Hibernate entities or dirty-checking snapshots for the projected rows. JPQL names the DTO class in a string, so a package or constructor change can break the query even when the Kotlin code compiles. I exercise the repository query in an integration test.
+Because a constructor expression instantiates plain DTOs rather than managed entities, Hibernate skips first-level cache registration and dirty-checking snapshots, keeping heap overhead low on large list queries. Notice also that `OrderViewDao` extends `Repository<OrderSummary, String>` rather than `JpaRepository`, preventing callers from accidentally invoking `save()` or `delete()` on a read-only DAO, and applies an explicit `order by o.number.number desc` so consecutive slices stay deterministic. The trade-off is that the DTO's fully qualified class name lives inside a JPQL string, so moving packages or changing constructor parameters will not fail compilation. Cover every JPQL DTO query with a `@DataJpaTest` integration test.
 
 ## Map a read-only query with Hibernate Subselect
 
-For a reusable join that I want to query as an entity, Hibernate can map the result of a SQL subquery with `@Subselect`. This example maps an order summary without creating a physical database view.
+If you want to query a reusable multi-table join through `Specification` and `Pageable` without creating and migrating a physical database view, Hibernate lets you map a SQL query directly to a read-only entity with `@Subselect`, `@Immutable`, and `@Synchronize`.
 
 ```kotlin
 // com/example/shop/order/query/OrderSummary.kt
@@ -207,14 +213,20 @@ class OrderSummary(
 )
 ```
 
-`@Immutable` makes updates to the mapped entity unnecessary and lets Hibernate omit its dirty-checking snapshot. `@Synchronize` lists the tables the SQL depends on so Hibernate can flush relevant changes before the query when auto-flush applies. With a shared stateful session, it still helps to avoid treating the mutable order and its read projection as two interchangeable managed representations. [Hibernate Subselect documentation](https://docs.hibernate.org/orm/6.6/javadocs/org/hibernate/annotations/Subselect.html)
+Two annotations make this pattern safe in a Hibernate session:
+- **`@Immutable`**: Tells `StatefulPersistenceContext` not to store a `loadedState` snapshot for dirty checking, saving memory and ensuring Hibernate never emits `UPDATE` SQL even if fields are mutated in memory.
+- **`@Synchronize`**: Lists the underlying tables (`purchase_order`, `order_line`, `product`) so `DefaultAutoFlushEventListener` flushes pending changes to those tables before querying `OrderSummary` within the same transaction, preventing stale reads.
 
 ## Check the generated queries and freshness
 
-> Run `EXPLAIN` against the SQL Hibernate generates. An outer filter against a subselect may produce a different plan than the same filter in a direct query.
+> Hibernate executes `@Subselect` by wrapping the SQL as an inline view (`FROM ( <subselect SQL> )`). Always verify the execution plan with `EXPLAIN` before shipping it to production.
 {: .prompt-warning }
 
-- Check predicate pushdown and index use with representative filters and sort orders. `GROUP BY`, `DISTINCT`, and `UNION` can cause an optimizer to materialize a derived table.
-- Capture the SQL for the list endpoint. Confirm that the `Slice` path fetches one extra row without running an unnecessary count.
-- With separate stores, test what the user sees immediately after a successful command. Returning the essential summary in the command response, or reading that record from the primary, can bridge synchronization lag.
-- Revisit the split when it introduces new mapping code without solving a measurable query or ownership problem.
+When the inner SQL contains `GROUP BY`, `DISTINCT`, or `UNION`, the database optimizer often cannot push outer `WHERE` or `ORDER BY` clauses into the derived table and instead materializes the entire subquery into a temporary table, bypassing indexes. Separately, if you move to physically separated write and read stores, synchronization lag means a newly created order may not appear immediately in the list view; return the essential summary in the command response for optimistic UI updates, or route immediate post-write single-item reads to the primary database.
+
+- [ ] Run `EXPLAIN` on `@Subselect` queries with realistic filters and sort orders to confirm predicate pushdown and index usage.
+- [ ] Inspect list-endpoint SQL to verify `Slice<T>` fetches one extra row without triggering an unnecessary `SELECT COUNT(*)`.
+- [ ] Avoid introducing CQRS into simple CRUD subdomains; start with logical separation in one database only where aggregate reads conflict.
+- [ ] On physically separated stores, plan how the UI handles replication lag immediately after a write command succeeds.
+
+{% linkpreview "https://docs.spring.io/spring-data/jpa/reference/jpa/specifications.html" %}

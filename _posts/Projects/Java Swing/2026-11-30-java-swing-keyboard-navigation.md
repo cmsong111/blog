@@ -26,7 +26,12 @@ alt_url: /en/posts/java-swing-keyboard-navigation/
 
 Swing은 `InputMap`에서 `KeyStroke`에 연결된 이름을 찾고, 그 이름으로 `ActionMap`의 `Action`을 실행합니다. 필터에서는 `Enter`와 `↓`를 둘 다 `open`에 연결했습니다. `WHEN_FOCUSED`에 등록하면 필터에 포커스가 있을 때만 메뉴가 열립니다. 검색창의 화살표나 다른 버튼의 `Enter`는 각 컴포넌트에서 원래 동작대로 처리합니다.
 
-Swing은 포커스가 있는 컴포넌트에서 키를 처리하지 못하면 상위 컨테이너와 현재 창의 바인딩도 검색합니다. 여러 자식이 공유하는 동작이라면 상위 컨테이너를, 어느 컴포넌트에서든 실행할 단축키라면 창 범위를 사용합니다. 같은 창에서 여러 위젯이 동일한 키를 등록하면 충돌할 수 있습니다. `JList`나 `JTabbedPane`에 필요한 동작이 이미 있다면 그 바인딩을 그대로 씁니다. [Oracle Swing 키 바인딩 문서](https://docs.oracle.com/javase/tutorial/uiswing/misc/keybinding.html)
+Swing은 포커스가 있는 컴포넌트에서 키를 처리하지 못하면 상위 컨테이너와 현재 창의 바인딩도 검색합니다. 여러 자식이 공유하는 동작이라면 상위 컨테이너(`WHEN_ANCESTOR_OF_FOCUSED_COMPONENT`)를, 어느 컴포넌트에서든 실행할 단축키라면 창 범위(`WHEN_IN_FOCUSED_WINDOW`)를 사용합니다. 같은 창에서 여러 위젯이 동일한 키를 등록하면 충돌할 수 있습니다. `JList`나 `JTabbedPane`에 필요한 동작이 이미 있다면 그 바인딩을 그대로 씁니다. [Oracle Swing 키 바인딩 문서](https://docs.oracle.com/javase/tutorial/uiswing/misc/keybinding.html)
+
+키 이벤트를 직접 다루는 `KeyListener` 대신 `InputMap`과 `ActionMap`을 고른 이유는 두 가지입니다. 첫째, `KeyListener`는 포커스가 자식 컴포넌트로 넘어가면 이벤트를 놓치기 쉽고 Look and Feel 기본 단축키와 충돌할 여지가 큽니다. 둘째, `ActionMap`에 동작을 분리해 두면 창을 띄우지 않는 헤드리스 단위 테스트에서도 액션 이름으로 로직을 직접 실행해 검증할 수 있습니다. 반대로 커스텀 `TabBar`처럼 표준 `JTabbedPane`을 쓰지 않고 직접 그리는 컴포넌트를 만들면 디자인 토큰과 포커스 링을 원하는 대로 통제할 수 있는 대신, 방향키·`Home`·`End` 바인딩과 접근성 역할(`PAGE_TAB_LIST`)까지 직접 책임져야 합니다.
+
+> `Enter`나 화살표 키처럼 텍스트 입력·목록 이동과 겹치는 키를 `WHEN_IN_FOCUSED_WINDOW` 범위에 등록하면, 사용자가 검색창(`JTextField`)에서 커서를 옮기거나 다른 버튼을 누를 때도 전역 바인딩이 가로채 의도치 않은 화면 전환이 일어날 수 있습니다. 위젯 고유 동작은 반드시 `WHEN_FOCUSED`에 한정해 바인딩해야 합니다.
+{: .prompt-warning }
 
 아래 코드를 `ListKeys.java`로 저장하고 `java ListKeys.java`로 실행합니다. 목록에 포커스를 옮기고 화살표로 음식점을 고릅니다. `Enter`를 누르면 하단 레이블에 선택한 이름이 표시됩니다. 선택한 행이 없으면 레이블은 그대로입니다.
 
@@ -88,6 +93,14 @@ _그림 2. 목록에서 `Enter`로 상세를 열었습니다. 탭에 포커스�
 ./gradlew test --tests 'org.example.rsis.ui.components.ComponentsTest.restaurantListSelectsByIdAndOpensOnEnter'
 ```
 
-- [ ] 검색창에서 필터로 이동해 `Enter`로 열고, 화살표로 값을 선택합니다. 다시 열어 `Escape`로 닫는 경로도 확인합니다.
-- [ ] 목록에서 행을 바꾼 뒤 `Enter`로 상세를 열고, 탭 바에 포커스를 둔 다음 화살표로 탭을 옮깁니다.
-- [ ] `Shift+Tab`으로도 되돌아갈 수 있고, 포커스가 떠나면 선택 표시만 남습니다.
+## 적용 전 확인 체크리스트
+
+커스텀 Swing 위젯에 키보드 탐색과 접근성 속성을 붙인 뒤에는 헤드리스 테스트와 실제 데스크톱 실행에서 아래 네 가지를 함께 확인합니다.
+
+- [ ] `Tab`과 `Shift+Tab`으로 검색창, 필터 칩, 결과 목록, 상세 탭 사이를 양방향으로 막힘없이 이동할 수 있습니다.
+- [ ] 필터 칩에서 `Enter` 또는 `↓`로 메뉴를 열고 화살표로 값을 고르며, `Escape`로 닫은 뒤에도 키보드 탐색을 이어갈 수 있습니다.
+- [ ] 결과 목록에서 화살표로 행을 바꾸고 `Enter`로 상세를 열며, 상세 탭 바에서 `←`/`→`/`Home`/`End`로 탭이 전환됩니다.
+- [ ] 포커스 이동에 따라 포커스 링이 또렷하게 따라오고, 포커스가 떠나도 선택 상태 표시는 유지됩니다.
+
+{% linkpreview "https://docs.oracle.com/javase/tutorial/uiswing/misc/keybinding.html" %}
+{% linkpreview "https://docs.oracle.com/en/java/javase/17/docs/api/java.desktop/javax/accessibility/AccessibleContext.html" %}

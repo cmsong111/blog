@@ -19,9 +19,16 @@ image:
 
 ## How Chirpy reads `_config.yml`
 
-In Jekyll, `_config.yml` populates the global `site` Liquid object at build time. Chirpy's layouts, SEO tags (`jekyll-seo-tag`), RSS feed, and sidebar partials all read directly from it.
+In Jekyll, `_config.yml` populates the global `site` Liquid object once at build startup. Chirpy's layouts, `jekyll-seo-tag` metadata templates, Atom feed generator, sidebar partials, and analytics hooks all read directly from that `site` namespace. Because Jekyll evaluates the configuration file once when the process boots, changing `_config.yml` affects every generated HTML page across the site—and requires restarting the local dev server rather than relying on live reload.
 
-The default `_config.yml` in `chirpy-starter` contains over 200 lines of comments and optional integrations, which makes it easy to miss what actually matters on day one. I group the initial setup into four concrete areas:
+The default `_config.yml` in `chirpy-starter` spans more than 200 lines of comments, CDN toggles, PWA settings, and optional third-party integrations. Trying to tune every knob on day one usually leads to broken asset paths or half-configured widgets. Instead, I group initial setup into four high-impact areas and leave advanced options (such as image CDN overrides or custom domain routing) until the base site builds cleanly.
+
+| Config block | Core keys | Where it applies | Operational note |
+| :--- | :--- | :--- | :--- |
+| **Locale & branding** | `lang`, `timezone`, `title`, `url` | `<html lang>`, post dates, canonical URLs, RSS | Omit any trailing `/` on `url` |
+| **Profile & social** | `author`, `social.links`, `avatar` | Left sidebar, footer credit, JSON-LD author | First `social.links` entry is the profile link |
+| **Comments** | `comments.provider`, `utterances.repo` | Post footer comment box | Requires a public repo + installed GitHub App |
+| **Analytics & views** | `analytics`, `pageviews.provider` | Post header view counter, traffic scripts | Injected only when `JEKYLL_ENV=production` |
 
 ```mermaid
 flowchart TD
@@ -30,6 +37,8 @@ flowchart TD
     A --> D["3. Reader comments (Utterances)"]
     A --> E["4. Analytics (GoatCounter / GA4)"]
 ```
+
+Separating configuration into these four blocks also makes troubleshooting predictable. When a canonical URL breaks, you check the branding block; when a view counter stays blank in production, you inspect the analytics block and the build environment variable rather than diffing the entire file.
 
 ---
 
@@ -47,8 +56,8 @@ lang: ko # Use "en" for an English site
 timezone: Asia/Seoul # Set to your IANA timezone (e.g., America/New_York, UTC)
 ```
 
-- **`lang`**: Controls both `<html lang="...">` and the `_data/locales/<lang>.yml` string table.
-- **`timezone`**: Determines how Jekyll interprets post timestamps (`date`) and whether a post is considered in the future when `future: false` is active.
+- **`lang`**: Controls both `<html lang="...">` and the `_data/locales/<lang>.yml` string table. If you set a locale that Chirpy does not bundle, the theme falls back to English strings, so check the supported codes in the gem's `_data/locales/` directory first.
+- **`timezone`**: Determines how Jekyll interprets post timestamps (`date`) and whether a post is considered in the future when `future: false` is active. Matching your local IANA timezone prevents a newly published morning post from being silently skipped by GitHub Actions runners running in UTC.
 
 ### Branding and canonical URL
 
@@ -164,7 +173,9 @@ analytics:
     id: G-XXXXXXXXXX # Replace with your GA4 Measurement ID
 ```
 
-Note that Chirpy only injects analytics scripts when `JEKYLL_ENV=production` is set. You will not see analytics network requests during local `bundle exec jekyll serve` runs, which keeps your own local previews from skewing traffic counts.
+Note that Chirpy only injects analytics scripts when `JEKYLL_ENV=production` is set. You will not see analytics network requests during local `bundle exec jekyll serve` runs, which keeps your own local previews from skewing traffic counts. To verify that the GoatCounter or GA4 script tags actually render before you push, run a production build locally (`JEKYLL_ENV=production bundle exec jekyll build`) and grep for your tracking ID inside `_site/index.html`.
+
+When deciding between running GoatCounter alone or pairing it with GA4, consider what questions you actually need answered. If you only want per-post view counts in the header and a lightweight daily referrer summary without cookie banners, GoatCounter is enough. Add GA4 only if you plan to inspect search landing funnels, compare reader retention across series, or link traffic metrics with Google Search Console and AdSense.
 
 ---
 
@@ -182,3 +193,9 @@ A few operational gotchas come up frequently right after editing `_config.yml`:
 - [ ] `author`, `social.links`, and `avatar` configured and verified in the sidebar
 - [ ] Utterances GitHub App installed on a public repository with `issue_term: pathname`
 - [ ] GoatCounter and/or GA4 IDs added and verified in a production build
+
+### References
+
+{% linkpreview "https://jekyllrb.com/docs/configuration/options/" %}
+{% linkpreview "https://utteranc.es/" %}
+{% linkpreview "https://www.goatcounter.com/" %}

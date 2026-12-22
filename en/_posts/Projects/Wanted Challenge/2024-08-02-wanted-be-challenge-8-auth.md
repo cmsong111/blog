@@ -16,7 +16,7 @@ image:
 
 ## Keeping account history after deletion
 
-`User` inherits `BaseTimeEntity`, which fills `createdAt` and `updatedAt` through JPA auditing. Hibernate 6.4's `@SoftDelete(columnName = "is_deleted")` turns deletion into an update and excludes deleted rows from ordinary entity queries. The record remains available to database foreign keys from existing posts and comments.
+Hard-deleting a `User` row in a bulletin board either breaks foreign keys from existing posts and comments or forces cascading deletes that wipe out historical discussions. To keep those references intact, `User` inherits `BaseTimeEntity` for JPA-audited `createdAt` and `updatedAt` timestamps and uses Hibernate 6.4's `@SoftDelete(columnName = "is_deleted")`. When `userRepository.delete(user)` runs, Hibernate issues an `UPDATE` that marks `is_deleted = true` instead of a `DELETE`, and automatically appends `is_deleted = false` to standard entity queries.
 
 ```kotlin
 // src/main/kotlin/org/project/portfolio/user/domain/User.kt
@@ -58,11 +58,11 @@ class User(
 }
 ```
 
-Roles use `FetchType.LAZY`. Login, refresh, and the account details response need the collection. A public profile can leave it unloaded. With `open-in-view: false`, I convert entities into DTOs inside the service transaction so the controller does not read roles from a detached entity or issue extra queries during serialization.
+I mapped `roles` with `@ElementCollection(fetch = FetchType.LAZY)` rather than `FetchType.EAGER`. Eager loading fires an extra `user_roles` query on every user lookup—even when rendering a public profile or author summary that never inspects roles. Keeping `roles` lazy restricts that extra read to login, token refresh, and private account details. Because `spring.jpa.open-in-view` is `false` across the project, every service converts the `User` entity into a response DTO inside the active transaction so JSON serialization never touches a detached `roles` proxy or throws `LazyInitializationException`.
 
 ## Validating Kotlin request properties
 
-For a primary-constructor property, `@field:` places a Jakarta Validation annotation on the backing field. Without an explicit target, Kotlin 1.9 can put an annotation that's valid on both a parameter and a field on the constructor parameter. Normal bean validation of the already-constructed request body may then miss it.
+When you annotate a Kotlin `data class` primary-constructor property with Jakarta Validation annotations, omitting the `@field:` use-site target creates a subtle bug. In Kotlin 1.9, the compiler resolves ambiguous targets in `param -> property -> field` order. Because Jakarta constraints are valid on parameters as well as fields, the annotation lands on the constructor parameter instead of the backing field, and Hibernate Validator skips it when validating an already-deserialized request DTO. Adding `@field:` forces the constraint onto the backing field where Bean Validation inspects it.
 
 ```kotlin
 // src/main/kotlin/org/project/portfolio/auth/presentation/request/RegisterForm.kt
@@ -100,7 +100,7 @@ data class RegisterForm(
 )
 ```
 
-The request model checks the email format and limits it to 254 characters. A phone-number pattern verifies format. The name rule accepts Korean or English letters and enforces a length of two to ten characters. Password changes use the same field targets and require both the current and the new password.
+Each constraint maps to a concrete domain or protocol limit: the 254-character email ceiling follows RFC 5321, the phone pattern validates Korean mobile numbers, and the name rule restricts input to 2–10 Korean or English letters. `PasswordChangeRequest` reuses the exact same `@field:` password policy for the new password alongside a non-blank check on the current password.
 
 ```kotlin
 // src/main/kotlin/org/project/portfolio/user/presentation/request/PasswordChangeRequest.kt
@@ -120,9 +120,11 @@ data class PasswordChangeRequest(
 )
 ```
 
-The schema's 72-character upper bound is intended to match BCrypt's 72-byte limit. A Bean Validation character count does not ensure a UTF-8 byte limit. The password policy needs a byte-length check before BCrypt if the API accepts multibyte passwords. The composition pattern has its own minimum, but the size constraint controls the effective minimum of eight characters.
+The 72-character password maximum reflects `BCryptPasswordEncoder`'s 72-byte input ceiling. Keep one edge case in mind: `@Size` counts UTF-16 code units (characters), not UTF-8 bytes. If your API permits multibyte characters in passwords, add an explicit UTF-8 byte-length check before calling BCrypt so passwords aren't truncated or rejected unexpectedly. Notice also that while the regex allows five or more characters, `@Size(min = 8, max = 72)` enforces the effective 8-character minimum.
 
 ## Refresh token rotation and endpoint behavior
+
+`AuthController` and `AuthService` handle registration, email availability checks, login, token refresh, and logout with explicit HTTP status codes for each branch.
 
 | Operation | Endpoint | Success | Expected failure |
 | :--- | :--- | :--- | :--- |
@@ -132,9 +134,9 @@ The schema's 72-character upper bound is intended to match BCrypt's 72-byte limi
 | Rotate refresh token | `POST /api/v1/auth/refresh` | `200 OK` with `TokenResponse` | `401 Unauthorized` |
 | Log out | `POST /api/v1/auth/logout` | `204 No Content` | `401 Unauthorized` |
 
-Registration returns a `Location` header pointing to `/api/v1/users/{id}`. Login gives the same failure message for an unknown email and an incorrect password, so its response does not disclose which condition failed. The email-check endpoint intentionally reports availability and needs its own abuse controls.
+Registration responds with `201 Created` and a `Location: /api/v1/users/{id}` header. Login intentionally returns the same error message whether the email doesn't exist or the password fails to match, preventing account enumeration on the login path. By contrast, `POST /api/v1/auth/register/email` exists specifically to check availability during sign-up, so in production it needs its own rate limiting or bot protection.
 
-Login generates a UUID for the refresh token and saves it in Redis for seven days. The code uses the field name `jit` for the identifier that is serialized as the JWT `jti` claim. Refresh decodes the `Refresh-Token` header, checks that the identifier still exists, deletes that identifier, and issues a replacement. Logout deletes the identifier without replacing it.
+For session renewal, I implemented **Refresh Token Rotation (RTR)** backed by Redis. On login, `AuthService` generates a random UUID, stores it in Redis with a seven-day TTL, and embeds it in the refresh JWT. (The Kotlin model names the property `jit`, which maps to the standard JWT `jti` claim.) When a client calls `POST /api/v1/auth/refresh` with the `Refresh-Token` header, the service decodes the token, verifies that the `jit` exists in Redis, deletes the old key, and saves a fresh UUID before issuing a new token pair. Logout deletes the `jit` immediately without issuing a replacement.
 
 ```kotlin
 // src/main/kotlin/org/project/portfolio/auth/application/AuthService.kt
@@ -191,11 +193,11 @@ class AuthService(
 }
 ```
 
-Two refreshes can both pass a separate existence check before either deletes the key. If parallel requests from one session are possible, consume the record with an atomic operation and make issuance conditional on success. A failure after consuming the old identifier can require the client to log in again. The [Resource Server configuration](/en/posts/wanted-be-challenge-8-security/) covers distinct access and refresh decoders.
+Notice the concurrency trade-off in `reissueAccessToken`: `existsById` followed by `deleteById` is two separate Redis round trips. If two tabs from the same session send refresh requests simultaneously, both can pass the existence check before either deletes the key. If strict single-use guarantees under concurrent traffic matter for your app, replace the check-and-delete pair with an atomic Redis operation (such as `GETDEL` or a Lua script) and issue new tokens only when that atomic consume succeeds. Keep in mind that if a network error drops the response after the old token is consumed, the client must log in again. See the [Resource Server configuration](/en/posts/wanted-be-challenge-8-security/) for how access and refresh JWT decoders are isolated.
 
 ## Separating private account data from public profiles
 
-`UserQueryService` runs under `@Transactional(readOnly = true)`. `UserCommandService` owns changes to the account. This isolates the query policy today and keeps a future read-replica decision in the service layer.
+Following the project's lightweight CQRS split, `UserQueryService` runs under class-level `@Transactional(readOnly = true)` while `UserCommandService` owns password changes and account closure. That keeps Hibernate from maintaining dirty-checking snapshots on read paths and leaves a clean boundary if reads move to a replica later.
 
 ```kotlin
 // src/main/kotlin/org/project/portfolio/user/application/UserQueryService.kt
@@ -216,12 +218,14 @@ class UserQueryService(
 }
 ```
 
+Response DTOs are separated by caller audience rather than reusing one `UserResponse` everywhere.
+
 | Audience | Endpoint | DTO | Fields |
 | :--- | :--- | :--- | :--- |
 | Account owner | `GET /api/v1/user` | `UserResponse` | `id`, `email`, `name`, `phone`, `profileImage`, `roles`, `createdAt`, `updatedAt` |
 | Public profile | `GET /api/v1/users/{userId}` | `UserPublicResponse` | `id`, `email`, `name`, `profileImage`, `createdAt` |
 
-The account endpoint reads its subject from `@AuthenticationPrincipal jwt: Jwt`. The public response omits the phone number, roles, and modification timestamp. Because this example includes email in the public DTO, verify that the field matches the product's privacy requirements.
+The private endpoint injects `@AuthenticationPrincipal jwt: Jwt` directly from Spring Security and looks up the owner by `jwt.subject`. The public profile omits phone numbers, roles, and modification timestamps. Because this challenge included `email` in `UserPublicResponse`, review that field against your own product's privacy policy before exposing it to unauthenticated callers.
 
 ```kotlin
 // src/main/kotlin/org/project/portfolio/user/presentation/UserController.kt
@@ -239,7 +243,7 @@ fun getUserPublicProfile(@PathVariable userId: Long): ResponseEntity<UserPublicR
 
 ## Releasing an email address on account closure
 
-Soft-deleted rows still occupy a regular `UNIQUE` index slot. Before deletion, `UserCommandService.deleteUser()` appends `.deleted.<timestamp>` to the archived email. That frees the original address without relying on a PostgreSQL-specific partial index in tests that run on H2.
+Combining `@Column(unique = true)` on `email` with `@SoftDelete` creates a classic re-registration trap: the archived row still sits in the table, so a standard `UNIQUE` index rejects any new sign-up with the same email. Instead of relying on a PostgreSQL-only partial unique index (`WHERE is_deleted = false`) that behaves differently in H2 tests, `UserCommandService.deleteUser()` appends `.deleted.<timestamp>` to the email right before calling `userRepository.delete(user)`. That frees the original email slot cleanly across both H2 and PostgreSQL.
 
 ```kotlin
 // src/main/kotlin/org/project/portfolio/user/application/UserCommandService.kt
@@ -268,12 +272,16 @@ class UserCommandService(
 }
 ```
 
-> Allow room for the deletion suffix when sizing the column. A 320-character column leaves headroom above a 254-character address. Closing an account also needs to revoke its outstanding refresh sessions. If existing access tokens must stop working before expiry, an application-level revocation check is needed.
+> **Operational caveats:** Allow room for the `.deleted.<timestamp>` suffix (22 characters) when sizing the `email` column—setting the column length to at least 320 characters prevents `Data truncation` errors on 254-character addresses. Closing an account should also revoke its active refresh tokens in Redis; if existing access tokens must stop working before their TTL expires, add a Redis-backed revocation check.
 {: .prompt-warning }
 
-- Compare the login response for unknown emails and incorrect passwords.
-- Use a refresh token twice and check that the second request fails. Repeat the test with concurrent requests before claiming single-use behavior.
-- Close an account at the email length limit, then register the same address again and verify the old posts still resolve.
-- Check the public response for private fields and verify that a detached role collection is never serialized.
+Before deploying the account and auth endpoints, verify these four behaviors:
+
+- [ ] Compare the login failure status and message for an unknown email versus a wrong password to confirm they match.
+- [ ] Submit the same refresh token twice and confirm the second request returns `401`; test concurrent refreshes if strict single-use behavior is required.
+- [ ] Close an account using a 254-character email, re-register with the same address, and verify that previous posts still resolve their author references.
+- [ ] Inspect the public profile payload for private fields and confirm that detached lazy `roles` collections never trigger serialization errors.
+
+{% linkpreview "https://docs.hibernate.org/orm/6.4/userguide/html_single/Hibernate_User_Guide.html" %}
 
 {% linkpreview "https://github.com/cmsong111/Wanted-PreOnBoarding-Backend-Challenge" %}

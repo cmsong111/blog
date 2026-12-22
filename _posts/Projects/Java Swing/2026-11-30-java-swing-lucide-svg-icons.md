@@ -142,6 +142,11 @@ RSIS는 앱 시작 스레드에서 SVG 원문을 읽어 둡니다. `AppIcons.ico
 
 RSIS는 앱에 포함한 SVG의 `stroke-width="2"`도 Figma에 맞춰 `1.65`로 바꿉니다. 이 치환은 배포 파일에서 사용하는 속성 표기에 맞춘 코드입니다. 외부 SVG를 받는 앱이라면 CSS나 상속으로 정한 선 색도 고려해야 합니다. 색상 선택기처럼 새 색이 계속 들어오면 캐시 항목도 늘어나므로 캐시에 상한을 두는 편이 좋습니다.
 
+이 방식의 트레이드오프도 분명합니다. 단순한 단색 선 아이콘에는 JSVG와 문자열 치환이 가볍고 유지보수하기 쉽지만, 그라데이션·다중 색상 일러스트나 사용자가 업로드한 임의의 SVG에는 맞지 않습니다. 색상이 제한된 앱 테마 팔레트가 아니라 동적으로 수백 가지 색을 조합하는 UI라면 문서 캐시 크기를 제한하거나 그리기 시점에 색을 주입하는 별도 어댑터를 검토해야 합니다.
+
+> 주의: `paintIcon()`에서 Swing이 넘긴 `Graphics` 인스턴스에 직접 안티앨리어싱을 켜고 `dispose()`하지 않으면 같은 컨테이너의 다른 컴포넌트 렌더링 상태까지 오염될 수 있습니다. 반드시 `(Graphics2D) g.create()`로 복사본을 만든 뒤 `finally` 블록에서 `dispose()`하세요. 또한 `currentColor` 단순 문자열 치환은 앱에 직접 번들한 일관된 SVG 파일에만 안전합니다.
+{: .prompt-warning }
+
 ## 아이콘 버튼에는 동작 이름 붙이기
 
 예제의 돋보기 버튼에는 툴팁과 접근 가능한 이름을 각각 지정합니다. 이름에 “음식점 검색”처럼 버튼을 실행했을 때 하는 일을 적습니다. RSIS 검색창에서 돋보기는 장식이고, 접근 가능한 이름은 입력을 받는 `JTextField`에 붙입니다. 상세 화면의 뒤로 가기 버튼에는 “검색 목록으로 돌아가기”처럼 이동할 곳을 적었습니다. [검색 입력 이름](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/ui/components/base/SearchField.java#L57-L75) · [상세 화면의 뒤로 가기 버튼](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/ui/screens/detail/StoreDetailScreen.java#L122-L124)
@@ -163,6 +168,11 @@ _그림 2. 같은 검색창을 다크 테마로 그렸습니다. 어두운 배�
 ./gradlew componentGallery
 ```
 
-- SVG와 라이선스 고지가 배포 JAR에 함께 들어가는지 확인합니다.
-- 밝고 어두운 배경에서 선 색을 확인하고, 확대 배율에서 논리 크기를 비교합니다.
-- 아이콘만 있는 버튼을 키보드로 실행하고 접근 가능한 이름을 확인합니다.
+- [ ] SVG 파일과 Lucide 라이선스 고지가 배포 JAR에 함께 포함되는지 확인합니다.
+- [ ] 밝은 배경과 어두운 배경, 그리고 확대 배율(HiDPI)에서 아이콘 선 색과 논리 크기를 비교합니다.
+- [ ] `paintIcon()`이 `Graphics2D` 복사본을 생성해 사용하고 `finally`에서 해제하는지 확인합니다.
+- [ ] 아이콘만 있는 버튼을 키보드로 탐색·실행하고 접근 가능한 이름이 동작을 설명하는지 확인합니다.
+
+{% linkpreview "https://docs.oracle.com/en/java/javase/17/docs/api/java.desktop/javax/swing/Icon.html" %}
+
+{% linkpreview "https://github.com/weisJ/jsvg" %}

@@ -188,6 +188,15 @@ server:
 > **보안 주의사항**: `forward-headers-strategy: framework`는 외부에서 조작한 `X-Forwarded-For` 헤더를 덮어쓰는 신뢰된 프록시 뒤에서만 사용해야 합니다. 또한 정산처럼 엄격한 무결성이 필요한 도메인이라면 IP + User-Agent 방식 외에 로그인 계정 기반 집계를 함께 검토해야 합니다.
 {: .prompt-warning }
 
-조회수 중복 방지는 Redis 원자 연산(`SET NX EX`), JPA `@Modifying` 정합성 관리, 장애 격리, 프록시 IP 복원을 함께 챙겨야 운영 환경에서 안정적으로 동작합니다. 전체 코드는 아래 저장소에서 확인할 수 있습니다.
+조회수 중복 방지는 Redis 원자 연산(`SET NX EX`), JPA `@Modifying` 정합성 관리, 장애 격리, 프록시 IP 복원을 함께 챙겨야 운영 환경에서 안정적으로 동작합니다. 배포 전에는 아래 4가지를 점검합니다.
+
+- [ ] 동일 게시글·IP·User-Agent로 동시 요청을 보냈을 때 TTL 만료 전 조회수가 1회만 증가하는지 확인
+- [ ] 게시글 ID나 클라이언트 식별값이 달라지면 별도 키로 독립 집계되는지 검증
+- [ ] 게시글 상세 조회 전후의 `updatedAt`을 비교해 단순 조회로 수정 시각이 오염되지 않는지 확인
+- [ ] Redis 연결을 중단한 상태에서 정상 게시글은 `200`, 없는 게시글은 `404`를 반환하는지 검증
+
+전체 코드는 아래 저장소에서 확인할 수 있습니다.
+
+{% linkpreview "https://redis.io/docs/latest/commands/set/" %}
 
 {% linkpreview "https://github.com/cmsong111/Wanted-PreOnBoarding-Backend-Challenge" %}

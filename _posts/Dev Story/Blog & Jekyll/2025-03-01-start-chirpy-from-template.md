@@ -32,7 +32,11 @@ image:
 3. **개발자 친화성**: 로컬 IDE(VS Code)에서 마크다운으로 작성하고 터미널에서 즉시 프리뷰할 수 있는가?
 4. **유지비용 무료**: 트래픽이나 스토리지에 따른 호스팅 비용이 일절 들지 않는가?
 
-이 모든 조건을 완벽하게 충족하는 솔루션은 **GitHub Pages**였습니다.
+이 네 가지 조건을 모두 충족하는 선택지는 **GitHub Pages**였습니다.
+
+### GitHub Pages와 Jekyll을 피해야 하는 경우
+
+GitHub Pages 기반 정적 블로그가 모든 상황에 맞는 것은 아닙니다. 비개발자 동료와 웹 대시보드에서 공동 편집해야 하거나, 회원 인증·폼 저장처럼 서버 사이드 상태 관리가 필요하다면 정적 호스팅만으로는 한계가 뚜렷합니다. 또한 이미 React나 TypeScript 프런트엔드 스택에 익숙하고 본문에 인터랙티브 MDX 컴포넌트를 적극 넣고 싶다면 Astro나 Next.js 기반 정적 사이트 생성기가 더 자연스럽습니다. 반면 마크다운 중심의 기술 기록과 Git 히스토리 관리가 핵심이라면 Jekyll 조합이 유지보수 부담이 가장 적습니다.
 
 ---
 
@@ -66,7 +70,8 @@ flowchart TD
    - 개인 루트 도메인 사용 시: **`<본인의-GitHub-아이디>.github.io`**
    - 예: `cmsong111.github.io`
 
-> 💡 **저장소 네이밍 팁**: 저장소 이름을 `<username>.github.io`로 생성하면 서브 디렉토리 없이 `https://<username>.github.io/` 주소로 블로그가 바로 연결됩니다.
+> **저장소 네이밍 팁**: 저장소 이름을 `<username>.github.io`로 생성하면 서브 디렉토리 없이 `https://<username>.github.io/` 주소로 블로그가 바로 연결됩니다. 다른 이름을 사용하면 `/<repo-name>/` 하위 경로로 배포되므로 `_config.yml`의 `baseurl`을 별도로 지정해야 합니다.
+{: .prompt-tip }
 
 ---
 
@@ -150,8 +155,27 @@ _그림 3. 로컬 개발 서버(`localhost:4000`)에서 렌더링된 Chirpy 테�
 
 ---
 
-## 6. 마무리
+## 6. 운영 시 주의사항과 체크리스트
 
-이제 나만의 기술 블로그를 운영하기 위한 가장 기본적이면서도 견고한 뼈대가 완성되었습니다.
+초기 배포 자체는 단순하지만, 실제 운영에 들어가기 전에 몇 가지 함정을 미리 짚어 두면 이후 테마 업그레이드나 CI 빌드 실패를 예방할 수 있습니다.
 
-`main` 브랜치에 글을 작성하여 푸시하기만 하면 GitHub Actions가 알아서 검증과 빌드를 거쳐 전 세계에 무료로 배포해 주는 완전 자동화 시스템을 갖추게 되었습니다.
+> **테마 자체를 유지보수할 목적이 아니라면 `jekyll-theme-chirpy` 원본 저장소를 직접 포크(Fork)하지 않습니다.** 원본을 통째로 포크하면 테마 내부 파일과 내 포스트가 한 저장소에 뒤섞여 향후 새 버전으로 업그레이드할 때마다 대규모 충돌이 발생합니다. `chirpy-starter` 기반의 Gem 구조를 유지하고, 수정이 필요한 파일만 선택적으로 오버라이드하는 편이 안전합니다.
+{: .prompt-warning }
+
+- **`fetch-depth: 0` 옵션 유지**: `pages-deploy.yml`의 체크아웃 단계에서 `fetch-depth: 0`을 제거하면 Git 커밋 히스토리를 읽지 못해 포스트별 `last_modified_at` 수정 일자가 깨집니다.
+- **`Gemfile.lock` 플랫폼 호환성 점검**: Apple Silicon macOS에서 `bundle install`을 실행한 뒤 Ubuntu 기반 GitHub Actions 러너로 푸시할 때 플랫폼 불일치 오류가 나면 `bundle lock --add-platform x86_64-linux`로 Linux 플랫폼을 추가합니다.
+- **로컬 사전 검증 습관화**: CI 단계의 `htmlproofer`는 깨진 내부 링크나 누락된 이미지 경로를 의도적으로 실패 처리합니다. 큰 수정 뒤에는 `bundle exec jekyll build`로 빌드 오류를 먼저 확인하고 푸시합니다.
+
+### 초기 구축 점검 체크리스트
+
+- [ ] 원본 테마 포크가 아닌 `chirpy-starter` 템플릿으로 `<username>.github.io` 저장소 생성 완료
+- [ ] 저장소 `Settings → Pages`에서 배포 소스를 **GitHub Actions**로 전환 완료
+- [ ] 첫 `pages-deploy.yml` 워크플로가 초록색으로 통과하고 배포 URL 접속 확인
+- [ ] 로컬 환경에서 `bundle exec jekyll serve --livereload`로 실시간 미리보기 확인
+
+기본 저장소와 자동 배포 파이프라인이 준비되었다면, 이어서 [`_config.yml` 환경 설정 가이드](/posts/config-chirpy/)에서 사이트 브랜딩, 다국어, 댓글, 방문자 통계를 구성합니다.
+
+### 참고 자료
+
+{% linkpreview "https://chirpy.cotes.page/posts/getting-started/" %}
+{% linkpreview "https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site" %}

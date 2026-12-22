@@ -16,11 +16,16 @@ image:
 
 ## 1. Chirpy 설정의 중심, `_config.yml`
 
-Jekyll에서 `_config.yml`은 사이트 전역 변수(Global Variables)와 테마의 동작 옵션을 정의하는 가장 핵심적인 구성 파일입니다.
+Jekyll에서 `_config.yml`은 빌드 시점에 전역 `site` Liquid 객체를 채우는 핵심 구성 파일입니다. Chirpy의 레이아웃, `jekyll-seo-tag`가 생성하는 메타태그, RSS 피드, 사이드바 프로필과 소셜 링크까지 거의 모든 전역 동작이 이 파일의 키값을 참조합니다.
 
-초기 스타터 템플릿의 `_config.yml`에는 수많은 주석과 옵션이 포함되어 있어 처음 접할 때 다소 막막할 수 있습니다. 
+초기 `chirpy-starter` 템플릿의 `_config.yml`에는 200줄이 넘는 주석과 선택 옵션이 한꺼번에 들어 있어 처음 열었을 때 어디부터 손대야 할지 막막하기 쉽습니다. 모든 옵션을 한 번에 건드리기보다, 블로그를 '내 공간'으로 전환하는 데 꼭 필요한 **4가지 핵심 영역(브랜딩·로케일, 사이드바 프로필, 댓글, 방문자 분석)**부터 순차적으로 정리하는 편이 안전합니다.
 
-이번 글에서는 블로그를 온전히 '내 것'으로 만들기 위해 필요한 **4가지 핵심 영역(브랜딩, 다국어, 댓글, 통계)**에 집중하여 설정을 완성해 보겠습니다.
+| 설정 블록 | 주요 키 | 적용 범위 | 비고 |
+| :--- | :--- | :--- | :--- |
+| **로케일 · 브랜딩** | `lang`, `timezone`, `title`, `url` | `<html lang>`, 날짜 계산, SEO·RSS | `url` 끝에 `/` 생략 필수 |
+| **프로필 · 소셜** | `author`, `social.links`, `avatar` | 좌측 사이드바, JSON-LD 작성자 스키마 | 첫 번째 `links` 항목이 프로필 링크 |
+| **댓글 시스템** | `comments.provider`, `utterances.repo` | 포스트 하단 댓글 위젯 | Public 저장소 및 App 설치 필요 |
+| **방문자 분석** | `analytics`, `pageviews.provider` | 조회수 표시, 트래픽 수집 스크립트 | `JEKYLL_ENV=production`에서만 주입 |
 
 ```mermaid
 flowchart TD
@@ -29,6 +34,9 @@ flowchart TD
     A --> D["3. 독자 소통 (Utterances 댓글)"]
     A --> E["4. 웹 분석 도구 (GoatCounter / GA4)"]
 ```
+
+> `_config.yml`은 `bundle exec jekyll serve --livereload` 실행 중에 자동 반영되지 않습니다. 설정을 수정한 뒤에는 로컬 서버를 중단하고 다시 시작해야 변경 사항이 적용됩니다.
+{: .prompt-info }
 
 ---
 
@@ -59,6 +67,9 @@ description: >
   백엔드 엔지니어링, 아키텍처 고민, 그리고 오픈소스 블로그 운영 기록을 담는 기술 아카이브입니다.
 url: "https://namju.kim" # 배포할 도메인 주소 (슬래시 제외)
 ```
+
+> `url` 값 끝에 슬래시(`/`)를 붙이지 않도록 주의합니다(`"https://namju.kim/"` 대신 `"https://namju.kim"`). Jekyll이 `/`로 시작하는 내부 경로와 `site.url`을 결합할 때 이중 슬래시(`https://namju.kim//posts/...`)가 만들어져 canonical URL과 OpenGraph 이미지 경로가 깨질 수 있습니다.
+{: .prompt-warning }
 
 ---
 
@@ -95,10 +106,17 @@ _그림 1. 작성자 메타데이터, 아바타 이미지, 소셜 링크가 적�
 
 기술 블로그의 피드백과 질문을 주고받기 위해 댓글 시스템이 필수적입니다.
 
-Chirpy는 Disqus, Giscus, Utterances 등 다양한 댓글 프로바이더를 기본 지원합니다. 이 중 **Utterances**는 다음과 같은 큰 장점이 있습니다:
+Chirpy는 Disqus, Giscus, Utterances 세 가지 댓글 프로바이더를 기본 지원합니다. 각 방식은 저장소 구조와 독자 접근성에서 뚜렷한 차이가 있습니다.
 
-- **가벼움과 무광고**: 불필요한 추적 스크립트나 광고가 일절 없습니다.
-- **GitHub Issues 기반**: 댓글이 GitHub 저장소의 Issue로 등록되므로, 개발자에게 익숙한 마크다운과 알림 시스템을 그대로 활용할 수 있습니다.
+| 프로바이더 | 저장 백엔드 | 장점 | 트레이드오프 |
+| :--- | :--- | :--- | :--- |
+| **Utterances** | GitHub Issues | 가볍고 광고 없음, 마크다운·코드 블록 지원 | GitHub 계정 필수, 저장소 Issues와 댓글이 섞임 |
+| **Giscus** | GitHub Discussions | 대댓글(스레드)과 이모지 반응 지원, Issues와 분리 | GitHub 계정 필수, 저장소 Discussions 활성화 필요 |
+| **Disqus** | 외부 SaaS | 비개발자도 소셜 로그인으로 댓글 작성 가능 | 무거운 스크립트, 추적 쿠키, 무료 플랜 광고 노출 |
+
+### Utterances를 쓰지 말아야 하는 경우
+
+주요 독자층이 GitHub 계정이 없는 비개발자라면 Utterances는 댓글 진입 장벽이 높습니다. 또한 블로그 저장소의 Issues 탭을 버그 추적이나 작업 관리 용도로 이미 활발하게 쓰고 있고, 댓글에 스레드형 대댓글과 이모지 반응까지 원한다면 **Giscus**가 더 적합합니다. 저는 개발자 독자 비중이 높고 설정이 가장 단순한 **Utterances**를 선택했습니다.
 
 ### Step 1. Utterances GitHub App 설치
 1. [Utterances GitHub App](https://github.com/apps/utterances) 페이지에 접속하여 `Install`을 클릭합니다.
@@ -152,14 +170,23 @@ analytics:
 
 ---
 
-## 6. 마무리 및 다음 연재 안내
+## 6. 운영 시 주의사항 및 체크리스트
 
-이로써 `_config.yml` 파일 하나로 다국어 지원, 브랜딩, 댓글 소통 창구, 방문자 통계까지 기술 블로그 운영에 필요한 기본 기능이 모두 완성되었습니다.
+`_config.yml`을 수정한 직후 실제 운영 환경에서 자주 마주치는 점검 포인트는 다음과 같습니다.
 
-> 📌 **이후 연재 로드맵 안내**:
-> - **목차(TOC) 커스터마이징**: 긴 글에서 목차가 접히지 않도록 고정하는 방법은 **[3편 포스트](/posts/chirpy-toc-always-open/)**에서 다룹니다.
-> - **커스텀 도메인(내 도메인 연결) & SSL**: `username.github.io` 대신 나만의 도메인을 연결하는 방법은 **[6편 포스트](/posts/github-pages-custom-domain-https/)**에서 다룹니다.
-> - **검색엔진(구글·네이버) 등록 & SEO 최적화**: 서치 콘솔 등록과 OpenGraph 소셜 카드는 **[7편 포스트](/posts/jekyll-seo-search-consoles-social-preview/)**에서 A부터 Z까지 상세히 다룹니다.
-> - **구글 애드센스 광고 연동**: 블로그 수익화를 위한 애드센스 심사 및 배치는 **[8편 포스트](/posts/jekyll-chirpy-google-adsense-setup/)**에서 다룹니다.
+- **로컬 개발 서버 재시작 필수**: `jekyll serve --livereload`는 마크다운과 SCSS 변경만 감지하며 `_config.yml`은 다시 읽지 않습니다. 설정 수정 후에는 `Ctrl+C`로 서버를 내렸다가 다시 올려야 반영됩니다.
+- **`JEKYLL_ENV=production` 조건 확인**: Chirpy는 로컬 미리보기 트래픽이 통계를 오염시키지 않도록 `JEKYLL_ENV=production`일 때만 GoatCounter와 GA4 스크립트를 주입합니다. 분석 스크립트 삽입 여부는 `JEKYLL_ENV=production bundle exec jekyll build` 결과물에서 확인합니다.
+- **다음 확장 작업 분리**: 기본 `_config.yml`이 안정적으로 동작한 뒤에는 [커스텀 도메인 및 HTTPS 연결](/posts/github-pages-custom-domain-https/), [검색엔진 등록과 OpenGraph 설정](/posts/jekyll-seo-search-consoles-social-preview/), [우측 목차(TOC) 항상 펼침 고정](/posts/chirpy-toc-always-open/)으로 단계를 나누어 적용하는 편이 원인 파악에 유리합니다.
 
-다음 3편에서는 Chirpy 테마를 사용하면서 많은 분들이 답답해하는 **우측 목차(TOC) 자동 접힘 현상**을 SCSS 오버라이드로 해결한 트러블슈팅 경험을 공유하겠습니다.
+### 환경 설정 점검 체크리스트
+
+- [ ] `lang`, `timezone`, `title`, `tagline`, `description`, `url`(끝 슬래시 제외) 입력 완료
+- [ ] `author`, `social.links`, `avatar` 설정 후 사이드바 프로필과 링크 동작 확인
+- [ ] Public 저장소에 Utterances GitHub App 설치 및 `issue_term: pathname` 지정 완료
+- [ ] GoatCounter 또는 GA4 측정 ID를 추가하고 프로덕션 빌드 HTML에서 스크립트 주입 확인
+
+### 참고 자료
+
+{% linkpreview "https://jekyllrb.com/docs/configuration/options/" %}
+{% linkpreview "https://utteranc.es/" %}
+{% linkpreview "https://www.goatcounter.com/" %}

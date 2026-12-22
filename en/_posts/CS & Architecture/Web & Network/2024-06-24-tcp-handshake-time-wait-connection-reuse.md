@@ -19,7 +19,9 @@ TCP synchronizes sequence numbers (ISN) in both directions through a `SYN` -> `S
 1. **SYN Queue**: Holds half-open `SYN_RECV` connections where the server has received `SYN` and sent `SYN-ACK`. Its capacity is influenced by `net.ipv4.tcp_max_syn_backlog`.
 2. **Accept Queue**: Holds fully established sockets after the final `ACK` arrives. Its size is capped at `min(backlog, net.core.somaxconn)`, and entries only drain when the server process calls `accept()`.
 
-When traffic spikes and the Accept Queue fills up, Linux can drop a new `SYN` or, with the default `tcp_abort_on_overflow = 0`, leave a final `ACK` unprocessed. Retransmissions can delay connection setup.
+When traffic spikes and the Accept Queue fills up, Linux can drop a new `SYN` or, with the default `tcp_abort_on_overflow = 0`, leave a final `ACK` unprocessed. Retransmissions can delay connection setup by 1 second, then 3 seconds, depending on the client's RTO backoff.
+
+Notice how the application and kernel caps interact: even if you raise `net.core.somaxconn` to 4096, a Tomcat or Nginx listener that calls `listen(fd, 128)` still caps its Accept Queue at 128. Both the application `backlog` setting and the kernel `somaxconn` limit must be raised together when tuning for bursty inbound traffic. If the SYN Queue fills under a flood, Linux falls back to SYN cookies (`net.ipv4.tcp_syncookies = 1`) rather than dropping every new handshake, though SYN cookies disable some TCP options such as window scaling.
 
 ## The 4-way close and why TIME_WAIT remains after close
 
@@ -60,7 +62,7 @@ In incident rooms, `TIME_WAIT` and `CLOSE_WAIT` get mixed up constantly, even th
 
 A backend service that calls external APIs at high volume frequently acts as the Active Close side. For each outbound connection, Linux allocates an ephemeral port from `net.ipv4.ip_local_port_range` (default `32768 60999`, giving 28,232 ports).
 
-Opening 500 connections per second from one source IP to one destination and closing each from the client side would require around 30,000 ephemeral ports over 60 seconds. This is an estimate. Actual counts depend on close behavior and reuse. When automatic port allocation runs out, Linux `connect()` can return `EADDRNOTAVAIL`.
+Opening 500 connections per second from one source IP to one destination and closing each from the client side would require around 30,000 ephemeral ports over 60 seconds. This is an estimate. Actual counts depend on close behavior and reuse. Because TCP identifies a connection by its full 4-tuple `(src IP, src port, dst IP, dst port)`, port exhaustion happens per `(dst IP, dst port)` target—not globally across every external host your service talks to. Calling one internal API gateway or NATed database endpoint at high volume hits the wall much sooner than traffic spread across dozens of destinations. When automatic port allocation runs out, Linux `connect()` can return `EADDRNOTAVAIL`.
 
 These Linux diagnostic commands use an example destination IP. Replace it with the address you are investigating.
 
@@ -134,10 +136,11 @@ class HttpClientConfig {
 
 **Local run.** I used this configuration with Java 21, Kotlin 1.9.25, Spring Framework 6.2.19, and HttpClient 5.5.2 to send two GETs to the same test server. Both returned 200 and arrived from the same client-side port. Closing the Spring context shut down the pool. The `ss` commands and port exhaustion estimate above are separate Linux diagnostics.
 
-Two settings here matter most in practice:
+Three settings here matter most in practice:
 
 - **`maxConnPerRoute`**: Apache HttpClient's default per-route cap is tiny (5 connections). If most of your outbound traffic hits one partner API or internal gateway, raise `maxConnPerRoute` to match your concurrency target.
 - **`evictIdleConnections`**: Set your client idle eviction shorter than the upstream server's Keep-Alive timeout (for example, 30 s when Nginx is at 65 s or AWS ALB is at 60 s). This reduces the chance of borrowing a socket the upstream has already closed.
+- **`timeToLive`**: Cap the total lifetime of a pooled socket (3 minutes above) even when it stays busy. Behind cloud load balancers or Kubernetes services whose backend IPs rotate via DNS, an unbounded connection lifetime pins traffic to old nodes until a socket error forces a reconnect.
 
 ## When not to rely on kernel tweaks and production pitfalls
 
@@ -155,8 +158,10 @@ Keep this diagnostic checklist handy during network incidents:
 
 ## References
 
-- [RFC 9293 - Transmission Control Protocol](https://datatracker.ietf.org/doc/html/rfc9293)
-- [Linux Kernel IP Sysctl Documentation](https://docs.kernel.org/networking/ip-sysctl.html)
+{% linkpreview "https://datatracker.ietf.org/doc/html/rfc9293" %}
+
+{% linkpreview "https://docs.kernel.org/networking/ip-sysctl.html" %}
+
 - [Spring Framework 6.1 - HttpComponentsClientHttpRequestFactory](https://docs.spring.io/spring-framework/docs/6.1.x/javadoc-api/org/springframework/http/client/HttpComponentsClientHttpRequestFactory.html#destroy())
 - [iproute2 - ss](https://man7.org/linux/man-pages/man8/ss.8.html)
 - [Linux 6.12 - SNMP counters](https://docs.kernel.org/6.12/networking/snmp_counter.html#tcpextlistenoverflows-and-tcpextlistendrops)

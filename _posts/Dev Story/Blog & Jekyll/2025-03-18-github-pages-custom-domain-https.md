@@ -190,6 +190,16 @@ _그림 3. 브라우저에서 확인한 `namju.kim`의 Let's Encrypt TLS 인증�
 
 1. **DNS TTL 전파 시간 대기**: 도메인 레코드 변경 사항이 전 세계 DNS 서버에 반영되는 데는 TTL(Time To Live) 설정에 따라 다소 시간이 걸립니다. `Enforce HTTPS` 옵션이 바로 활성화되지 않더라도 여유를 갖고 기다리는 것이 좋습니다.
 2. **www 서브도메인 리다이렉트**: Apex 도메인(`namju.kim`)과 `www.namju.kim` 중 주로 사용할 도메인을 GitHub Pages의 Custom domain에 등록해두면, GitHub Pages 라우터가 나머지 도메인으로 들어온 트래픽을 기본 도메인으로 자동 리다이렉트해줍니다.
-3. **검색 엔진 재등록 및 사이트맵 제출**: 커스텀 도메인으로 변경한 이후에는 구글 서치 콘솔(Google Search Console)과 네이버 서치어드바이저에 새로운 도메인 주소로 속성을 추가하고 `sitemap.xml`을 다시 제출해야 검색 색인 누락 없이 유기적인 방문자 트래픽을 유지할 수 있습니다.
+3. **검색 엔진 재등록 및 사이트맵 제출**: 커스텀 도메인으로 변경한 이후에는 구글 서치 콘솔(Google Search Console)과 네이버 서치어드바이저에 새로운 도메인 주소로 속성을 추가하고 `sitemap.xml`을 다시 제출해야 검색 색인 누락 없이 유기적인 방문자 트래픽을 유지할 수 있습니다. 구체적인 등록 절차는 [Jekyll 검색 엔진 최적화(SEO) 및 포털 등록 가이드](/posts/jekyll-seo-search-consoles-social-preview/)에서 정리했습니다.
 
-나만의 독자 도메인으로 브랜드 정체성을 확립하고, 더 지속 가능하고 전문적인 기술 블로그를 운영해보시길 추천합니다.
+### 도메인 전환 점검 체크리스트
+
+- [ ] Apex 도메인(`@`)에 GitHub Pages A 레코드 4개, `www`에 CNAME 레코드 등록 완료
+- [ ] 기존 도메인 업체의 파킹 A / AAAA 레코드 삭제 확인
+- [ ] 저장소 `Settings → Pages`에 Custom domain 저장 및 **Enforce HTTPS** 활성화 확인
+- [ ] `_config.yml`의 `url`·`baseurl` 수정 후 `dig`와 브라우저 자물쇠(Let's Encrypt) 검증 완료
+
+### 참고 자료
+
+{% linkpreview "https://docs.github.com/en/pages/configuring-a-custom-domain-for-your-github-pages-site/managing-a-custom-domain-for-your-github-pages-site" %}
+{% linkpreview "https://docs.github.com/en/pages/getting-started-with-github-pages/securing-your-github-pages-site-with-https" %}

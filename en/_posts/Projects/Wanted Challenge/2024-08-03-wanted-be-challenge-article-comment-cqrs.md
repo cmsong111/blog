@@ -17,7 +17,7 @@ image:
 
 ## Separating query and command services
 
-`ArticleQueryService` and `CommentQueryService` assemble response models. `ArticleCommandService` and `CommentCommandService` handle state changes. Sharing a single database kept the consistency model simple. A separate projection store would also require synchronization, recovery, and decisions about stale reads.
+In a bulletin board, read endpoints and write endpoints stress the database in very different ways. List and detail views suffer from N+1 queries across authors, images, and tags, while create and update flows mix external image uploads with transactional persistence. I split the application layer into `ArticleQueryService` / `ArticleCommandService` and `CommentQueryService` / `CommentCommandService` while keeping both sides on the same PostgreSQL database.
 
 ```mermaid
 flowchart TD
@@ -34,13 +34,15 @@ flowchart TD
     M -->|"TransactionTemplate"| D
 ```
 
+I intentionally stopped at service-level (lightweight) CQRS instead of introducing a separate read database or event sourcing. Splitting physical stores brings projection synchronization, backfill pipelines, and eventual-consistency trade-offs that this board's traffic doesn't warrant. Splitting the service classes alone still gives each path an explicit transaction policy and cleaner constructor dependencies.
+
 | Aspect | Query service | Command service |
 | :--- | :--- | :--- |
 | Transaction | `@Transactional(readOnly = true)` at class level | Writable `@Transactional` or `TransactionTemplate` |
-| Hibernate behavior | Read-only flush policy and reduced dirty checking | Dirty checking of managed entities |
-| Collaborators | Repositories and `StringRedisTemplate` | Repositories, `StorageService`, and `Clock` |
+| Hibernate behavior | Skips dirty-checking snapshots and uses `MANUAL` flush mode | Full dirty checking on managed entities |
+| Collaborators | Repositories and `StringRedisTemplate` | Repositories, `StorageService`, `ApplicationEventPublisher`, and `Clock` |
 
-When a command uploads images, I complete the external call before opening the database transaction. `TransactionTemplate` covers persistence and leaves the upload outside the connection's checkout window. [The ImgBB integration](/en/posts/wanted-be-challenge-imgbb-http-exchange/) shows that boundary in more detail.
+On the command side, `ArticleCommandService` uploads every attachment through `StorageService` before opening a database transaction. Wrapping only the persistence block in `TransactionTemplate` keeps HikariCP connections out of slow remote HTTP calls. [The ImgBB integration](/en/posts/wanted-be-challenge-imgbb-http-exchange/) walks through that transaction boundary and its partial-failure trade-offs in detail.
 
 ```kotlin
 // src/main/kotlin/org/project/portfolio/article/application/ArticleCommandService.kt
@@ -86,7 +88,7 @@ class ArticleCommandService(
 
 ## Mapping ordered images and distinct tags
 
-Images use `List<String>` with `@OrderColumn(name = "image_order")`. The position belongs to the persistent data because the response displays images in order. Tags use `MutableSet<String>`, where the model requires uniqueness and has no ordering rule.
+`Article` owns two value collections with different semantics. Uploaded images must render in the exact order the author attached them, so I mapped `images` as `List<String>` with `@OrderColumn(name = "image_order")`. Tags must be unique and have no display order requirement, so I mapped `tags` as `MutableSet<String>`.
 
 ```kotlin
 // src/main/kotlin/org/project/portfolio/article/domain/Article.kt
@@ -127,9 +129,17 @@ class Article(
 }
 ```
 
-An unordered collection mapped as a Hibernate bag may be deleted and reinserted when the ORM cannot target individual rows. A set gives Hibernate element identities to compare with its snapshot. Mutating the managed set through `clear()` and `addAll()` preserves Hibernate's collection wrapper so it can compute changes from the before and after contents. SQL behavior still depends on the mapping, so inspect it when the collection size matters.
+Choosing the right Kotlin collection type directly affects the SQL Hibernate generates on updates:
 
-I kept title and body filtering in one repository query and normalized blank search input in the service with `keyword?.trim()?.takeIf { it.isNotEmpty() }`.
+| Mapping | Hibernate collection type | Update SQL behavior | Best fit |
+| :--- | :--- | :--- | :--- |
+| `List` (no `@OrderColumn`) | `PersistentBag` | Can delete every row and reinsert the whole collection | Avoid for mutable element collections |
+| `List` + `@OrderColumn` | `PersistentList` | Persists and updates explicit position indices | Ordered lists like attached images |
+| `MutableSet` | `PersistentSet` | Diffs against snapshot and emits row-level `DELETE`/`INSERT` | Unordered, unique values like tags |
+
+Because `tags` is a `MutableSet`, mutating the existing Hibernate-managed `PersistentSet` via `clear()` and `addAll()` keeps the collection wrapper intact. At flush time, Hibernate compares the final set against its initial snapshot and deletes or inserts only the changed rows instead of wiping the whole `article_tags` group. Always verify the emitted SQL when collection size grows, because mapping details still control the exact query plan.
+
+For keyword search across titles and bodies, I placed a single JPQL query (`searchByKeyword`) in `ArticleRepository` and normalized blank inputs in the service with `keyword?.trim()?.takeIf { it.isNotEmpty() }`.
 
 ```kotlin
 // src/main/kotlin/org/project/portfolio/article/domain/ArticleRepository.kt
@@ -147,14 +157,14 @@ fun searchByKeyword(
 ): Page<Article>
 ```
 
-A leading wildcard in `%keyword%` rules out an ordinary B-tree prefix range scan. If substring search grows expensive, examine the actual query plan before choosing a PostgreSQL `pg_trgm` index or a full-text engine. The appropriate index depends on whether the product needs literal substrings or ranked terms.
+The trade-off with `LIKE '%keyword%'` is well known: a leading wildcard prevents PostgreSQL from using a standard B-tree index range scan. For a small board, one JPQL query keeps search simple and avoids extra infrastructure. Once table size makes substring scans slow, inspect `EXPLAIN ANALYZE` before choosing between a PostgreSQL `pg_trgm` GIN index (for literal substrings) and a dedicated full-text search engine (for tokenized relevance ranking).
 
 ## Batching collections and author lookups
 
-I store `authorId: Long` on articles and comments instead of creating an ORM association to the user aggregate. A view still needs each author's details and every article's tags and images. Those are two distinct N+1 paths.
+To keep DDD aggregate boundaries loose, `Article` and `Comment` store `authorId: Long` instead of holding a `@ManyToOne` reference to `User`. Even without that ORM association, list responses still need each author's summary plus each article's lazy `images` and `tags` collections. That creates two distinct N+1 paths that need separate fixes:
 
-1. Hibernate groups lazy collection loads with `default_batch_fetch_size: 100`. The exact number of collection queries depends on which owners are already present in the persistence context.
-2. The query service deduplicates author IDs and loads them with `findAllById`. It indexes the result by ID and performs the join in memory while building the response.
+1. **Collection N+1 (`images`, `tags`):** Setting `default_batch_fetch_size: 100` in `application.yml` tells Hibernate to batch lazy collection initializations into `IN (...)` queries of up to 100 article IDs at a time.
+2. **Author N+1 (`authorId`):** In `ArticleQueryService`, I collect distinct `authorId` values from the current page, load all matching users in a single `userRepository.findAllById(authorIds)` call, index them into a `Map<Long, User>` with `associateBy { it.id }`, and join them in memory while building DTOs.
 
 ```yaml
 # src/main/resources/application.yml
@@ -217,11 +227,11 @@ class ArticleQueryService(
 }
 ```
 
-The detail query combines the article author and each comment author into one ID set. With `open-in-view: false`, the query service also maps the lazy collections into the DTO before it returns. This keeps serialization independent of the persistence context.
+Notice that `getArticle` combines the article author and all comment authors into a single deduplicated `userIds` list so `users` is queried only once instead of issuing separate batches for the post and its replies. Because `open-in-view` is `false`, every lazy collection (`images`, `tags`) must be accessed inside the `@Transactional(readOnly = true)` service method while building `ArticleSummaryResponse` or `ArticleResponse`. Finishing DTO conversion inside the read transaction guarantees Jackson never touches a detached Hibernate proxy during HTTP response serialization and avoids `LazyInitializationException`. It also keeps the persistence context short-lived so database connections return to HikariCP immediately after query execution rather than waiting for slow clients to read the JSON stream.
 
 ## Serving comments as a page
 
-Loading every comment with the article detail becomes expensive as discussion grows. I moved the paged responses to `GET /api/v1/articles/{articleId}/comments`. The details endpoint can now stay bounded even when a post has many comments.
+Embedding every comment directly inside the article detail payload works on small threads, but payloads grow unbounded as discussions get longer. To keep response sizes predictable, I added a dedicated paged comments endpoint at `GET /api/v1/articles/{articleId}/comments`.
 
 ```kotlin
 // src/main/kotlin/org/project/portfolio/article/presentation/CommentController.kt
@@ -274,11 +284,11 @@ class CommentQueryService(
 }
 ```
 
-`CommentQueryService` calls `existsById` first so a missing article gets a `404` instead of an empty page. It fetches the comments for the requested page and loads the page's authors in one batch. The controller wraps the result in `PagedModel` to avoid exposing the internal JSON shape of `PageImpl` as a response contract.
+`CommentQueryService` checks `articleRepository.existsById(articleId)` before querying comments so requests for a nonexistent article receive `404 Not Found` rather than a misleading empty `200 OK` page. Because `Article` uses `@SoftDelete(columnName = "is_deleted")`, that existence check automatically filters out soft-deleted posts too. The service then applies the same `findAllById` batch lookup for comment authors so a page of 20 comments from 20 different users still triggers only one `users` query. On the controller side, wrapping `Page<CommentResponse>` in Spring Data's `PagedModel` stabilizes the serialized JSON contract (`content` and `page` metadata) and eliminates Spring Data's warning about serializing `PageImpl` directly.
 
 ## Testing the ten-day editing rule
 
-I put the comparison in `Article.isEditableAt(now)` and injected a `Clock`. Production uses `Clock.systemUTC()`. A unit test can pick an exact instant with `Clock.fixed(...)`, regardless of when the test runs.
+One domain requirement was that authors can edit an article only for the first ten days after creation. Calling `Instant.now()` directly inside an entity or service ties unit tests to the system clock and makes boundary conditions awkward to verify. Instead, I registered a `Clock.systemUTC()` bean in `ClockConfig` and encapsulated the rule in `Article.isEditableAt(now)`.
 
 ```kotlin
 // src/main/kotlin/org/project/portfolio/config/ClockConfig.kt
@@ -327,12 +337,18 @@ class ArticleValidator(
 }
 ```
 
-The update endpoint calls `@articleValidator.isEditable(#articleId, authentication.name)` from its `@PreAuthorize` rule. The rule also allows administrators. An unauthorized or expired edit returns `403` before the command spends time uploading images. If the decision must stay valid throughout a lengthy write, recheck the invariant in the command's transaction.
+In `ArticleController.updateArticle`, `@PreAuthorize("isAuthenticated() and (hasRole('ROLE_ADMIN') or @articleValidator.isEditable(#articleId, authentication.name))")` evaluates ownership and the ten-day window before the controller invokes `ArticleCommandService`. That rejects unauthorized or expired edits with `403` before wasting bandwidth uploading replacement images. In unit tests, injecting `Clock.fixed(...)` lets me assert the exact boundary around day 10 deterministically. If the ten-day invariant must also hold across a long-running upload, recheck `article.isEditableAt(Instant.now(clock))` inside the command's database transaction as well.
 
-> Store creation times as unambiguous instants and keep database/session time-zone settings consistent with UTC. Test one instant just before the editing deadline, the deadline itself, and an instant just after it.
+> **Operational caveat:** Keep `Clock.systemUTC()` aligned with the database session time zone (`UTC`) so timestamp comparisons don't drift across environments. Always test an instant just before the ten-day cutoff, the exact boundary, and an instant just after it.
 {: .prompt-warning }
 
-- Inspect SQL for a page with multiple authors and collections to verify that additional lookups are batched.
-- Compare the SQL for adding one tag with the SQL for editing image order.
-- Call the paged comments endpoint for both a missing article and an existing article with no comments.
-- Deny an expired edit before making a storage request and test the administrator exception separately.
+Before deploying the article and comment endpoints, verify these four items:
+
+- [ ] Inspect Hibernate SQL logs for an article page with multiple authors, images, and tags to confirm collections and authors load in batched `IN` queries.
+- [ ] Compare the emitted SQL when adding or removing a single tag (`MutableSet`) versus reordering images (`@OrderColumn`).
+- [ ] Call `GET /api/v1/articles/{articleId}/comments` for both a missing article (`404`) and an existing article with zero comments (empty `PagedModel`).
+- [ ] Verify that an expired edit returns `403` before any `StorageService` upload runs, and test the `ROLE_ADMIN` bypass separately.
+
+{% linkpreview "https://docs.spring.io/spring-data/jpa/reference/jpa/query-methods.html" %}
+
+{% linkpreview "https://github.com/cmsong111/Wanted-PreOnBoarding-Backend-Challenge" %}

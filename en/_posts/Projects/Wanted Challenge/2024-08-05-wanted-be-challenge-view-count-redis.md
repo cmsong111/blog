@@ -17,15 +17,17 @@ image:
 
 ## Choosing the deduplication window
 
+Preventing duplicate article views from repeated page refreshes comes down to choosing where to remember recent visits and how much write load you're willing to pay for an approximate counter.
+
 | Approach | Storage | Advantage | Limitation |
 | :--- | :--- | :--- | :--- |
-| Cookie or localStorage | Client | No server-side record per visit | A client can discard the record or request the endpoint directly |
-| Relational view log | Database | Durable history for aggregation | Each qualifying visit inserts a row, and retention requires cleanup |
-| Redis keys with a TTL | In-memory store | Atomic claims and automatic expiration | Adds an infrastructure dependency to the count path |
+| Cookie or localStorage | Client | No server-side record per visit | Easily bypassed by clearing cookies or calling the API with `curl` |
+| Relational view log | Database | Durable history for analytics and auditing | Inserts a row on every qualifying view and requires retention cleanup |
+| Redis keys with a TTL (`SETNX`) | In-memory store | Atomic claims and automatic expiration | Adds an infrastructure dependency that needs fault isolation |
 
-I used a 24-hour Redis key to avoid keeping a permanent database log for a number displayed next to an article. The window starts when the first qualifying request writes the key. A visit 12 hours later won't move the deadline.
+I chose Redis keys with a 24-hour TTL because an article view counter doesn't need permanent per-visit rows in PostgreSQL, and automatic expiration avoids writing cleanup batch jobs. The 24-hour window starts when the first qualifying request writes the key; another visit 12 hours later doesn't extend the expiration.
 
-The key includes the article ID, IP address, and a digest of the User-Agent. An IP address alone would group everyone behind the same public Wi-Fi router. A User-Agent narrows that grouping, although visitors on the same network can still share the same browser signature.
+To identify a visitor without forcing login, I combined the article ID, client IP address, and a hash of the `User-Agent` header. Relying on IP address alone collapses everyone behind the same office NAT or public Wi-Fi router into one visitor. Including `User-Agent` narrows that grouping, though visitors behind the same router on identical browsers can still collide.
 
 ```kotlin
 // article/domain/ArticleView.kt
@@ -56,18 +58,19 @@ data class ArticleView(
 }
 ```
 
-Replacing an IPv6 address's colons keeps the address distinct from the key's separators. Keeping the first 10 hexadecimal digits of the SHA-256 digest bounds the size of a long User-Agent string. Two visitors can still collide or change their identity by changing clients, so I treat this as approximate engagement data.
+Two small details in `ArticleView.createKey` keep Redis keys clean: replacing colons (`:`) with dots (`.`) prevents IPv6 addresses from colliding with Redis's namespace delimiter, and taking the first 10 hex characters of the SHA-256 digest compresses verbose `User-Agent` strings to keep key memory bounded. Because visitors can still collide or switch clients, I treat this counter as approximate engagement data rather than an audit log.
 
 ## Making the claim atomic
 
-The first implementation used `@RedisHash` and a `CrudRepository`. It called `findByIdOrNull` and saved a record when it found none. Two threads can both read a miss before either saves. That time-of-check to time-of-use race lets both requests increment the count.
+My first implementation used Spring Data Redis's `@RedisHash` and `CrudRepository`, checking `findByIdOrNull` and then calling `save` on a miss. That approach has two flaws under real traffic:
 
-The repository mapping also maintains an auxiliary set alongside the Redis hash. That set can outlive an individual hash entry and costs memory and additional work. A single string key is enough to represent this expiring claim.
+1. **TOCTOU (Time-of-Check to Time-of-Use) race condition:** When two concurrent requests arrive for the same article and client, both threads can read `null` before either writes the key, letting both requests increment the database view count.
+2. **Extra memory and round trips:** `@RedisHash` creates an auxiliary Redis `SET` index without a TTL alongside the data `HASH`, which lingers in memory even after individual hash entries expire.
 
 ![Redis showing the hash and auxiliary set created by a Redis repository](/assets/images/2024-08-05/screenshot-03.png)
-_Figure 1. The repository mapping creates a hash and a separate set._
+_Figure 1. The `@RedisHash` repository mapping creates a data hash alongside an auxiliary set without a TTL._
 
-I kept the JSON `RedisTemplate` for general caching and used the auto-configured `StringRedisTemplate` for view markers. `opsForValue().setIfAbsent(viewKey, "1", Duration.ofHours(24))` issues `SET key "1" NX EX 86400`. Redis checks the key's absence, writes the value, and assigns the expiration in one operation. One caller gets `true` for a given absent key. Requests arriving before expiration skip the write to the database. [Redis SET command](https://redis.io/docs/latest/commands/set/)
+To eliminate both issues, I kept the JSON-serialized `RedisTemplate` in `RedisConfig` for general caching and switched view flags to Spring Boot's auto-configured `StringRedisTemplate`. Calling `opsForValue().setIfAbsent(viewKey, "1", Duration.ofHours(24))` executes a single atomic Redis command (`SET key "1" NX EX 86400`). Because Redis executes commands on a single-threaded event loop, only one concurrent caller receives `true` for an absent key, while every subsequent request within 24 hours gets `false` and skips the database write.
 
 ```mermaid
 flowchart TD
@@ -82,7 +85,9 @@ flowchart TD
 
 ## Incrementing the counter in the database
 
-Two different clients can both have valid Redis claims for the same article. The database update still needs to handle that concurrency. With `article.viewCount++`, both transactions might read the same old value, and the later write can overwrite the earlier one. Updating the managed entity can also fire Spring Data JPA auditing and change `updatedAt` on a plain article read.
+Even after Redis deduplicates repeat requests from the same client, two distinct visitors can still pass `SETNX` for the same article at the exact same moment. Updating the counter via JPA dirty checking (`article.viewCount++`) fails in two ways: two concurrent transactions can read the same initial value and overwrite each other (lost update), and mutating a managed `Article` triggers `BaseTimeEntity`'s `@LastModifiedDate`, polluting `updatedAt` on plain read traffic.
+
+Instead, I moved the increment to a JPQL bulk update in `ArticleRepository`:
 
 ```kotlin
 // article/domain/ArticleRepository.kt
@@ -99,11 +104,13 @@ interface ArticleRepository : JpaRepository<Article, Long> {
 }
 ```
 
-The JPQL update tells the database to add one to the current value in the row. It also bypasses entity auditing, so the modification date keeps describing content changes. Bulk updates bypass the persistence context as well. `flushAutomatically = true` writes pending entity changes before the update, and `clearAutomatically = true` detaches loaded instances afterward. A subsequent load can see the new count instead of returning an already-managed Article with a stale field. [Spring Data JPA modifying queries](https://docs.spring.io/spring-data/jpa/reference/jpa/query-methods.html#jpa.modifying-queries)
+Running `set a.viewCount = a.viewCount + 1` in SQL delegates atomicity to the database row lock and bypasses JPA Auditing, so `updatedAt` keeps reflecting actual content edits instead of shifting every time someone opens the page. Because JPQL bulk updates execute directly against the database and bypass Hibernate's first-level (L1) cache, both `@Modifying` flags matter: `flushAutomatically = true` flushes any pending persistence-context writes before the update runs so earlier changes aren't lost or out of order, and `clearAutomatically = true` detaches loaded entities immediately afterward so a subsequent read in the same persistence context fetches the incremented `viewCount` from PostgreSQL instead of returning a stale cached instance.
+
+One trade-off of `clearAutomatically = true` is that any managed entity loaded earlier in the same transaction becomes detached after `increaseViewCount` runs. In this design, `increaseArticleViewCount` runs in its own short write transaction and only checks `existsById` beforehand, so clearing the L1 cache has no side effects on other managed entities.
 
 ## Keeping the article read available
 
-I validate that the article exists before trying Redis so a missing article still returns `404`. If Redis is unavailable, the view count is secondary to returning the article. The sample logs failures from the count attempt and lets the controller proceed with its separate read.
+Incrementing a view count is secondary to serving the article body. If Redis goes down or times out, `GET /api/v1/articles/{articleId}` shouldn't fail with `500 Internal Server Error`. In `ArticleQueryService`, I placed `existsById` outside the `try-catch` block so missing articles still return `404 Not Found`, and isolated Redis failures inside `try-catch` with a warning log.
 
 ```kotlin
 // article/application/ArticleQueryService.kt
@@ -147,7 +154,7 @@ class ArticleQueryService(
 }
 ```
 
-The catch block in this sample also surrounds the database increment. A database failure can mark the write transaction rollback-only, which can still surface when Spring tries to commit it. Redis and JPA also commit independently. If the Redis claim succeeds and the SQL update fails, that visit can be undercounted until the key expires. Both behaviors matter when deciding whether this count is important enough to move to a durable pipeline.
+Keep two edge cases in mind with this `try-catch` boundary. First, it wraps both the Redis call and `articleRepository.increaseViewCount(articleId)`; if a database exception marks the active transaction rollback-only, Spring can still raise an error when committing the transaction. Second, Redis and PostgreSQL don't share a distributed transaction—if `setIfAbsent` succeeds and the SQL update fails, that visitor's view won't be retried until the 24-hour key expires. For a board counter that trade-off is acceptable; for metered billing or strict analytics, use a durable event pipeline instead.
 
 ```kotlin
 // article/presentation/ArticleController.kt
@@ -168,11 +175,11 @@ fun getArticle(
 }
 ```
 
-The controller calls the two service methods separately through the Spring proxy. That preserves the writable `@Transactional` boundary around the increment and the service's `readOnly = true` boundary around the article lookup. Calling the write method from another method on the same service instance would skip proxy interception.
+Calling `increaseArticleViewCount` and `getArticle` separately from `ArticleController` is deliberate. Because `ArticleQueryService` is annotated with class-level `@Transactional(readOnly = true)`, invoking the writable `@Transactional` method from inside `getArticle` would bypass Spring's AOP proxy (self-invocation) and run under the read-only transaction. Invoking both methods from the controller keeps the writable increment and the read-only detail query in clean, separate transaction boundaries.
 
 ## Testing the counter behind a proxy
 
-Behind Nginx or an AWS Application Load Balancer, `request.remoteAddr` can identify the proxy. Spring Boot can process forwarded headers if the proxy sets them and the application is configured to use them. [Spring Boot proxy configuration](https://docs.spring.io/spring-boot/3.5/how-to/webserver.html#howto.webserver.use-behind-a-proxy-server)
+Behind Nginx or an AWS Application Load Balancer, `request.remoteAddr` defaults to the proxy's internal IP address, which groups every visitor under the same deduplication key and suppresses legitimate views from different networks. Enabling `server.forward-headers-strategy: framework` in `application-prod.yml` activates Spring's `ForwardedHeaderFilter` so `request.remoteAddr` resolves the real client IP from `X-Forwarded-For` without rewriting controller code. Keep this setting scoped to the production profile (or environments behind a reverse proxy) so local development and direct test calls don't trust arbitrary forwarded headers by default.
 
 ```yaml
 # src/main/resources/application-prod.yml
@@ -180,12 +187,16 @@ server:
   forward-headers-strategy: framework
 ```
 
-> The trusted proxy must sanitize incoming forwarding headers before adding its own values. Client-supplied `X-Forwarded-For` otherwise changes the apparent identity used for counting. For billing or other features where counts need an audit trail, use a durable identity and recorded events.
+> **Security caveat:** Only enable `forward-headers-strategy: framework` behind a trusted reverse proxy that overwrites client-supplied `X-Forwarded-For` headers. Otherwise a caller can spoof `X-Forwarded-For` on every request to inflate view counts. If strict integrity is required (such as revenue-sharing or settlement counts), pair this with authenticated account-based tracking.
 {: .prompt-warning }
 
-- Send concurrent requests with the same article ID, address, and User-Agent. Expect a single increment before the key expires.
-- Change the article ID or the client identity and verify that the second claim is independent.
-- Compare the article's modification timestamp before and after a view to check that it retains its previous value.
-- Stop Redis and verify that an existing article still loads and a missing one still returns `404`.
+Before deploying view-count deduplication to production, verify these four behaviors:
+
+- [ ] Send concurrent requests with the same article ID, IP, and `User-Agent`, confirming `viewCount` increments only once before the 24-hour TTL expires.
+- [ ] Change either the article ID or client identity and verify that each combination tracks independently.
+- [ ] Compare `updatedAt` before and after a detail request to confirm viewing an article doesn't modify its timestamp.
+- [ ] Stop Redis and verify that an existing article still returns `200 OK` while a nonexistent article ID still returns `404 Not Found`.
+
+{% linkpreview "https://redis.io/docs/latest/commands/set/" %}
 
 {% linkpreview "https://github.com/cmsong111/Wanted-PreOnBoarding-Backend-Challenge" %}

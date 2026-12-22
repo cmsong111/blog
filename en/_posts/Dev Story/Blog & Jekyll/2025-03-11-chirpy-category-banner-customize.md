@@ -27,6 +27,12 @@ For standalone notes, a plain chronological list works fine. Once I began publis
 
 Jekyll's built-in **Data Files (`_data/`)** solve the maintenance problem cleanly. By placing one YAML file per featured category under `_data/tags/` and reading `site.data.tags[page.title]` inside `_layouts/category.html`, adding a new series banner takes a single YAML file with zero template edits.
 
+| Approach | Maintainability | Cost to add a new series | Fallback behavior |
+| :--- | :--- | :--- | :--- |
+| **Default Chirpy layout** | Auto-updates with theme gem | None | Plain title + post list only |
+| **Hardcoded `if/elsif` blocks in layout** | Template grows brittle over time | Edit `_layouts/category.html` every time | Easy to miss branches or break HTML |
+| **Data-driven `_data/tags/*.yaml`** | Separates content from layout markup | Drop in one YAML file | Falls back cleanly when no file matches |
+
 ```mermaid
 flowchart TD
     A["Category page request"] --> B["_layouts/category.html"]
@@ -39,13 +45,13 @@ flowchart TD
 
 ### When not to customize category layouts
 
-If your blog has only a handful of broad categories (`Backend`, `Notes`) with unrelated one-off posts, reversing the sort order to oldest-first hurts discoverability—readers expect the newest posts at the top. In that case, apply chronological sorting only when a series metadata file exists (`{% raw %}{% if tag %}{% endraw %}`), and keep reverse-chronological order for general categories.
+If your blog has only a handful of broad categories (`Backend`, `Notes`) with unrelated one-off posts, reversing the sort order to oldest-first hurts discoverability—readers expect the newest posts at the top. In that case, apply chronological sorting only when a series metadata file exists (`{% raw %}{% if tag %}{% endraw %}`), and keep reverse-chronological order for general categories. Similarly, if you rarely publish multi-part series, keeping Chirpy's default `_layouts/category.html` avoids carrying a custom layout file across future gem upgrades.
 
 ---
 
 ## Step 1: Design the metadata schema (`_data/tags/*.yaml`)
 
-Jekyll automatically parses every YAML and JSON file inside `_data/` and exposes it under the global `site.data` object. To keep each category's metadata isolated, create a `_data/tags/` directory and name each file to match the category's exact title:
+Jekyll automatically parses every YAML and JSON file inside `_data/` and exposes it under the global `site.data` object. Subdirectories become nested hashes, and file extensions (`.yaml` or `.yml`) are stripped to form each key—so `_data/tags/spring-boot.yaml` is accessible in Liquid as `site.data.tags["spring-boot"]`. To keep each category's metadata isolated and predictable across builds, create a `_data/tags/` directory and name each file to match the category key:
 
 ```text
 _data/
@@ -136,9 +142,9 @@ layout: page
 
 Three Liquid details make this layout work cleanly:
 
-1. **Graceful fallback**: When no YAML file matches `page.title`, `tag` evaluates to `nil` and the entire `.tag-info` block is skipped.
-2. **`markdownify` filter**: `{% raw %}{{ tag.description | markdownify }}{% endraw %}` runs Jekyll's Kramdown parser on the YAML string, turning `###` headings, lists, and inline links into proper HTML.
-3. **Chronological ordering (`sort: "date"`)**: Sorting ascending lets readers work through a multi-part series from Part 1 onward instead of reading backwards.
+1. **Graceful fallback**: When no YAML file matches `page.title`, `tag` evaluates to `nil` and the entire `.tag-info` block is skipped. General categories keep Chirpy's clean default header with no empty containers or broken image elements.
+2. **`markdownify` filter**: `{% raw %}{{ tag.description | markdownify }}{% endraw %}` runs Jekyll's Kramdown parser on the YAML string, turning `###` headings, bullet lists, and inline links into proper HTML without embedding raw HTML tags inside your data files.
+3. **Chronological ordering (`sort: "date"`)**: Sorting ascending lets readers work through a multi-part series from Part 1 onward instead of reading backwards. If you want chronological ordering only for featured series while keeping newest-first for general categories, assign `sorted_posts` inside the `{% raw %}{% if tag %}{% endraw %}` branch and fall back to `page.posts` otherwise.
 
 ---
 
@@ -176,7 +182,9 @@ _Figure 3. A standard category without a `_data/tags/` file falls back cleanly t
 
 ---
 
-## Caveats and checklist
+## Operational caveats
+
+Before rolling this layout out to production, check four common pitfalls:
 
 > **Key lookup is case-sensitive.** `site.data.tags[page.title]` looks up the YAML filename stem verbatim. If your category name contains spaces or uppercase letters (such as `Spring Boot`), either normalize the key with `page.title | slugify` in Liquid (`{% raw %}{% assign key = page.title | slugify %}{% endraw %}`) or match the filename casing exactly.
 {: .prompt-warning }
@@ -186,6 +194,16 @@ _Figure 3. A standard category without a `_data/tags/` file falls back cleanly t
 
 - **Watch Chirpy theme upgrades**: Overriding `_layouts/category.html` means you own that template file. Whenever you bump `jekyll-theme-chirpy`, diff your override against the gem's upstream `_layouts/category.html` so you don't miss accessibility or class-name updates.
 - **Escape Liquid examples in posts**: If you document Liquid snippets in your own blog posts, wrap them in Liquid `raw` / `endraw` tags so Jekyll doesn't evaluate them during build.
+
+---
+
+## Summary and checklist
+
+Separating series metadata into `_data/tags/*.yaml` and reading it from `_layouts/category.html` turns bare Jekyll category listings into structured landing pages without hardcoding HTML per category:
+
+- **Clean separation of concerns**: Add or update a series banner by editing a single YAML file.
+- **Rich Markdown formatting**: Use Jekyll's `markdownify` filter to render headings, summaries, and links directly from YAML.
+- **Predictable fallback**: Categories without a matching data file continue rendering Chirpy's standard layout unchanged.
 
 ### Verification checklist
 

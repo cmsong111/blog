@@ -43,7 +43,7 @@ curl -i -X POST https://api.example.com/api/payments \
   -d '{"orderId": "ORD-20240729-01", "amount": 25000}'
 ```
 
-The server checks the key in its own scope alongside the request data and prevents concurrent execution of the same operation. The IETF draft proposes `409 Conflict` while the original request is still in flight and `422 Unprocessable Content` if the same key arrives with a different payload. Once an operation has completed, the server can return its stored result. The API contract defines retention and what happens to retries after expiration.
+The server checks the key in its own scope alongside the request data and prevents concurrent execution of the same operation. Always scope stored keys by authenticated tenant or user ID (for example, `(userId, endpoint, idempotencyKey)`) rather than globally, so one client cannot probe or collide with another client's key. The IETF draft proposes `409 Conflict` while the original request is still in flight and `422 Unprocessable Content` if the same key arrives with a different payload. Once an operation has completed, the server can return its stored result. The API contract defines retention and what happens to retries after expiration.
 
 ## Same-Origin Policy and CORS preflight mechanics
 
@@ -141,21 +141,23 @@ curl -i -X OPTIONS http://localhost:8080/api/orders \
 > **Warning**: CORS is a **browser enforcement mechanism**, not a server firewall. `curl`, Postman, and server-to-server HTTP clients ignore CORS headers completely. Never treat CORS as a substitute for authentication, authorization, or CSRF protection.
 {: .prompt-warning }
 
-1. **Cookies and wildcard origins.** With Fetch credentials mode `include`, the response needs an explicit `Access-Control-Allow-Origin` and `Access-Control-Allow-Credentials: true`. Setting `Authorization` in the script does not change the credentials mode.
+1. **Cookies and wildcard origins.** With Fetch credentials mode `include`, the response needs an explicit `Access-Control-Allow-Origin` and `Access-Control-Allow-Credentials: true`. Setting `Authorization` in the script does not change the credentials mode. When a server dynamically reflects an allowed origin from a whitelist behind a CDN, include `Vary: Origin` so the edge doesn't serve Origin A's CORS header to Origin B.
 2. **Assuming CORS blocks CSRF on cookie-based sessions**: Simple `POST` requests (such as form submissions) reach your server without a preflight check. If your API relies on session cookies, enforce `SameSite` cookie attributes and CSRF token validation.
 3. **Duplicate CORS headers from a reverse proxy and the backend**: If both Nginx and Spring Boot append `Access-Control-Allow-Origin`, the duplicated header causes browsers to reject the response. Own CORS headers in **one layer only**—either the API gateway or the application.
 
 ### Idempotency and CORS checklist
 
 - [ ] Restrict automatic client retries to idempotent methods (`GET`, `PUT`, `DELETE`) or `POST` endpoints protected by `Idempotency-Key`.
-- [ ] Validate payload consistency and set a bounded TTL on stored idempotency keys.
+- [ ] Validate payload consistency, scope keys per caller, and set a bounded TTL on stored idempotency keys.
 - [ ] Wire CORS through `SecurityFilterChain` (`http.cors {}`) so preflight `OPTIONS` requests aren't blocked by auth filters.
-- [ ] Avoid `*` with `allowCredentials = true`, and add `Idempotency-Key` to `allowedHeaders` when browsers send it.
-- [ ] Emit CORS headers from a single layer (gateway or backend, never both).
+- [ ] Emit CORS headers from a single layer (gateway or backend, never both) and include `Vary: Origin` when echoing allowed origins.
 
 ## References
 
-- [RFC 9110 - HTTP Semantics](https://httpwg.org/specs/rfc9110.html#common.method.properties)
+{% linkpreview "https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CORS" %}
+
+{% linkpreview "https://httpwg.org/specs/rfc9110.html" %}
+
 - [WHATWG Fetch Standard - CORS](https://fetch.spec.whatwg.org/#http-cors-protocol)
 - [Spring Security Reference - CORS](https://docs.spring.io/spring-security/reference/servlet/integrations/cors.html)
 - [IETF Internet-Draft - The Idempotency-Key HTTP Header Field](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/)

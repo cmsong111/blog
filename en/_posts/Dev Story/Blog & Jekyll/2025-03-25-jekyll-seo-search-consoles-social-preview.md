@@ -35,6 +35,16 @@ flowchart TD
     Config -.->|"og:image / og:description"| SNS
 ```
 
+### Comparing the three search consoles in Chirpy
+
+Each search console hooks into Chirpy slightly differently for ownership verification and sitemap submission:
+
+| Search console | Chirpy configuration location | Verification method | Sitemap submission format | Notable detail |
+| :--- | :--- | :--- | :--- | :--- |
+| **Google Search Console** | `_config.yml` (`webmaster_verifications.google`) | HTML meta tag or DNS TXT | `sitemap.xml` (relative path) | Includes URL Inspection and Test Live URL |
+| **Bing Webmaster Tools** | `_config.yml` (`webmaster_verifications.bing`) | Import from GSC or HTML meta tag | `https://<domain>/sitemap.xml` | One-click import syncs verified properties and sitemaps |
+| **Naver Search Advisor** | `_includes/metadata-hook.html` | Custom HTML meta tag | `sitemap.xml` (relative path) | Not built into Chirpy's `_config.yml` keys; essential for Korean traffic |
+
 ### Prerequisites
 
 Before starting, make sure:
@@ -234,3 +244,9 @@ When both `curl` and Live URL testing succeed, `Couldn't fetch` usually comes do
 - [ ] `robots.txt` checked for accidental `Disallow: /` and `sitemap.xml` submitted
 - [ ] `url` and `social_preview_image` configured in `_config.yml`, with per-post `image` blocks in Front Matter
 - [ ] `curl` check run against live HTML and `sitemap.xml` after deployment
+
+### References
+
+{% linkpreview "https://developers.google.com/search/docs/fundamentals/seo-starter-guide" %}
+{% linkpreview "https://github.com/jekyll/jekyll-seo-tag" %}
+{% linkpreview "https://www.bing.com/webmasters/about" %}

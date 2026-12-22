@@ -17,9 +17,11 @@ image:
 
 ## 도메인 결합을 끊는 이벤트 발행 설계
 
-댓글 작성이나 9일차 마감 시점에 `CommentCommandService`가 `NotificationCommandService`를 직접 호출하면 `article`이 `notification`에 강하게 결합되고, 알림 저장·SSE 전송 지연이나 예외가 댓글 트랜잭션에 전파됩니다.
+댓글 작성이나 9일차 수정 마감 시점에 `CommentCommandService`가 `NotificationCommandService`를 직접 호출하면 두 가지 구조적 문제가 생깁니다. 첫째, `article` 도메인이 `notification` 도메인에 컴파일 타임으로 강하게 결합되어 알림 로직이 바뀔 때마다 댓글 서비스와 테스트까지 함께 흔들립니다. 둘째, 알림 DB 저장이나 SSE 전송에서 발생하는 지연과 예외가 댓글 작성 트랜잭션에 그대로 전파됩니다. 사용자가 댓글을 등록했는데 알림 전송 실패 때문에 댓글까지 롤백되는 상황은 부자연스럽습니다.
 
-이를 끊기 위해 `ApplicationEventPublisher`로 도메인 이벤트를 발행하고 `notification` 리스너가 구독하도록 의존을 역전했습니다. 이벤트에는 엔티티 대신 필요한 필드만 복사한 불변 스냅샷 `data class`를 전달해, 비동기 스레드에서 발생하는 `LazyInitializationException`과 상태 오염을 차단합니다.
+이 결합을 끊기 위해 `ApplicationEventPublisher`로 도메인 이벤트를 발행하고 `notification` 모듈의 리스너가 이를 구독하도록 의존 방향을 역전했습니다. `article` 패키지는 알림의 존재를 알지 못한 채 사실(Fact)만 발행하고, 후속 알림 정책은 `notification` 패키지가 독립적으로 소유합니다.
+
+이벤트 페이로드에는 JPA 엔티티 대신 필요한 필드만 복사한 불변 스냅샷 `data class`를 전달했습니다. 엔티티를 그대로 넘기면 비동기 스레드에서 이미 닫힌 영속성 컨텍스트의 지연 로딩 프록시에 접근해 `LazyInitializationException`이 터지거나, 다른 스레드에서 의도치 않은 상태 변경이 발생할 위험이 있기 때문입니다.
 
 ```kotlin
 // article/domain/event/CommentCreateEvent.kt
@@ -47,7 +49,7 @@ data class ArticleEditDeadlineApproachingEvent(
 )
 ```
 
-`CommentCommandService`는 댓글 저장 후 게시글 작성자와 댓글 작성자가 다를 때만(`article.authorId != user.id`) `CommentCreateEvent`를 발행해 본인 댓글 알림을 제외합니다.
+`CommentCommandService`는 댓글을 저장한 뒤 게시글 작성자와 댓글 작성자가 다를 때만(`article.authorId != user.id`) `CommentCreateEvent`를 발행합니다. 본인 게시글에 스스로 남긴 댓글까지 알림으로 보내는 노이즈를 발행 시점에서 차단하고, 알림 리스너는 전달받은 이벤트를 필터링 없이 전송하는 데 집중하도록 책임을 나누었습니다.
 
 ```kotlin
 // article/application/CommentCommandService.kt
@@ -102,7 +104,7 @@ class CommentCommandService(
 
 ## TransactionalEventListener와 Async 조합의 동작 원리
 
-일반 `@EventListener`는 발행 즉시 실행되므로 원본 트랜잭션이 롤백되어도 이미 발송된 유령 알림을 되돌릴 수 없습니다. 이를 막기 위해 리스너에 `@TransactionalEventListener(phase = AFTER_COMMIT)`, `@Async("taskExecutor")`, `@Transactional(propagation = REQUIRES_NEW)`를 함께 선언했습니다.
+일반 `@EventListener`는 `publishEvent()`를 호출하는 즉시 동기 실행됩니다. 이 방식에서는 댓글 저장 후 같은 트랜잭션의 후속 로직이 예외를 던져 롤백되더라도, 이미 발송된 알림은 되돌릴 수 없는 유령 알림(Ghost Notification)이 됩니다. 반대로 알림 저장이 느려지면 HTTP 응답 시간도 함께 늘어납니다. 이를 막기 위해 리스너에 `@TransactionalEventListener(phase = AFTER_COMMIT)`, `@Async("taskExecutor")`, `@Transactional(propagation = REQUIRES_NEW)` 세 가지 어노테이션을 조합했습니다.
 
 ```mermaid
 flowchart TD
@@ -114,9 +116,9 @@ flowchart TD
 
 내부 실행 순서는 세 단계로 나뉩니다.
 
-1. **`@TransactionalEventListener(phase = AFTER_COMMIT)`**: `TransactionSynchronizationManager`에 `afterCommit()` 콜백을 등록해 원본 트랜잭션 커밋 후에만 리스너를 실행합니다.
-2. **`@Async("taskExecutor")`**: `AsyncExecutionInterceptor`가 `taskExecutor` 풀로 작업을 위임해 HTTP 스레드 응답 지연을 막습니다.
-3. **`@Transactional(propagation = REQUIRES_NEW)`**: 커밋이 끝난 트랜잭션 대신 새 트랜잭션을 열어 알림 DB 쓰기를 안전하게 커밋합니다.
+1. **`@TransactionalEventListener(phase = AFTER_COMMIT)`**: `ApplicationListenerMethodTransactionalAdapter`가 `TransactionSynchronizationManager`에 `afterCommit()` 콜백을 등록합니다. 원본 트랜잭션이 커밋에 성공한 뒤에만 리스너를 기동하므로 롤백 시 알림이 발송되지 않습니다.
+2. **`@Async("taskExecutor")`**: `AsyncExecutionInterceptor`가 작업을 `taskExecutor` 스레드 풀로 위임해 HTTP 요청 스레드가 알림 I/O를 기다리지 않고 즉시 응답을 반환하도록 합니다.
+3. **`@Transactional(propagation = REQUIRES_NEW)`**: `AFTER_COMMIT` 시점에는 이미 이전 트랜잭션의 커밋이 끝난 상태입니다. 기본 전파 속성(`REQUIRED`)을 쓰면 닫힌 트랜잭션에 참여해 DB 쓰기가 커밋되지 않는 문제가 생기므로, `REQUIRES_NEW`로 독립된 새 트랜잭션을 열어 알림을 안전하게 영속화합니다.
 
 ```kotlin
 // notification/application/ArticleNotificationEventListener.kt
@@ -156,7 +158,7 @@ class ArticleNotificationEventListener(
 }
 ```
 
-마감 알림 리스너에는 `fallbackExecution = true`를 추가해 활성 트랜잭션이 없는 호출 경로에서도 이벤트가 무시되지 않도록 방어했습니다.
+마감 알림 리스너에만 `fallbackExecution = true`를 추가했습니다. 기본값(`false`)에서는 활성 트랜잭션이 없는 호출자가 이벤트를 발행하면 리스너가 조용히 무시됩니다. 댓글 알림은 반드시 커밋된 쓰기 트랜잭션 뒤에만 실행되어야 하므로 기본값을 유지했고, 스케줄러 기반 마감 알림은 트랜잭션 경계 밖에서 발행되더라도 누락되지 않도록 `fallbackExecution = true`를 명시했습니다. 트랜잭션 단계별 이벤트 처리 패턴은 [DDD 도메인 이벤트와 비동기 처리](/posts/ddd-domain-events-and-async-processing/) 글에서도 자세히 정리했습니다.
 
 ## 비동기 스레드 MDC 전파와 예외 처리
 
@@ -249,7 +251,9 @@ class AsyncConfig : AsyncConfigurer {
 }
 ```
 
-`MdcTaskDecorator`는 부모 스레드에서 `MDC.getCopyOfContextMap()`으로 스냅샷을 복사해 워커 스레드에 복원합니다. 스레드 풀 재사용 시 `finally { MDC.clear() }`가 빠지면 이전 요청의 `TRACE_ID`가 다음 작업 로그에 오염됩니다. `Unit` 반환 `@Async` 메서드의 예외는 호출자에게 전파되지 않으므로 `AsyncUncaughtExceptionHandler`로 클래스·메서드·파라미터를 에러 로그에 남기고, `waitForTasksToCompleteOnShutdown`으로 종료 시 최대 30초간 잔여 작업을 마무리합니다.
+`MdcTaskDecorator`의 핵심은 실행 시점의 분리입니다. `decorate(runnable)` 메서드는 작업을 제출하는 **부모(HTTP) 스레드**에서 호출되므로 이 시점에 `MDC.getCopyOfContextMap()`으로 컨텍스트 스냅샷을 복사합니다. 반면 반환된 `Runnable`은 **워커 스레드**에서 실행되므로 작업 시작 전 `MDC.setContextMap()`으로 컨텍스트를 복원하고, 작업이 끝나면 `finally { MDC.clear() }`로 반드시 비웁니다. 스레드 풀은 워커 스레드를 재사용하기 때문에 `clear()`가 빠지면 이전 요청의 `TRACE_ID`가 다음 작업 로그에 그대로 남는 오염이 발생합니다.
+
+예외 관측성도 함께 챙겨야 합니다. 반환 타입이 `Unit`인 `@Async` 메서드는 호출자에게 예외를 던질 경로가 없으므로, 별도 핸들러가 없으면 실패가 조용히 묻힙니다. `AsyncUncaughtExceptionHandler`를 등록해 실패한 클래스·메서드·파라미터를 에러 로그에 남기도록 구성했습니다. 다만 파라미터에 비밀번호나 개인정보가 포함될 수 있는 메서드는 `params.joinToString()`을 그대로 찍기 전에 민감 필드 마스킹 여부를 점검해야 합니다. 종료 시에는 `setWaitForTasksToCompleteOnShutdown(true)`와 `setAwaitTerminationSeconds(30)`을 설정해 배포나 재시작 중 큐에 남은 작업이 최대 30초까지 마무리되도록 했습니다.
 
 ## 스케줄러 기반 9일차 마감 알림과 타임존 설정
 
@@ -307,10 +311,20 @@ Spring 이벤트는 별도 브로커 없이 결합을 풀어주지만, JVM 메�
 | 전달 보장 | 최대 1회 (JVM 장애 시 유실 가능) | 최소 1회 (DB 트랜잭션과 원자적 기록) |
 | 적합한 용도 | 부가 알림, 로그·통계 집계 | 결제, 정산, 주문 상태 동기화 |
 
-일시적 유실이 허용되는 알림에는 인메모리 이벤트가 실용적이지만, 결제·정산처럼 유실이 치명적인 도메인이라면 DB에 이벤트를 함께 저장해 릴레이로 발행하는 **Transactional Outbox 패턴**으로 확장해야 합니다.
+일시적 유실이 허용되는 알림에는 인메모리 이벤트가 실용적이지만, 결제·정산·재고 차감처럼 유실이 치명적인 도메인에는 적합하지 않습니다. 프로세스 비정상 종료나 OOM이 발생하면 큐에 대기 중이던 이벤트가 복구되지 않기 때문입니다. 강한 전달 보장이 필요하다면 DB에 이벤트를 비즈니스 데이터와 같은 트랜잭션으로 저장해 릴레이로 발행하는 [Transactional Outbox 패턴](/posts/transactional-outbox-pattern/)으로 확장해야 합니다.
 
 > 운영 환경 주의사항
-> 1. **프록시 자기 호출**: 같은 클래스 내부에서 `@Async` 메서드를 호출하면 AOP 프록시를 타지 않아 동기 실행됩니다.
-> 2. **큐 포화**: `queueCapacity = 100`과 `maxPoolSize = 16` 소진 시 `TaskRejectedException`이 발생하므로 트래픽에 맞는 거부 정책을 검토해야 합니다.
-> 3. **멀티 인스턴스 중복 발행**: 수평 확장 시 `@Scheduled`가 동시 실행되므로 ShedLock 같은 분산 락이 필요합니다.
+> 1. **프록시 자기 호출**: 같은 클래스 내부에서 `@Async` 메서드를 호출하면 Spring AOP 프록시를 거치지 않아 호출 스레드에서 동기 실행됩니다.
+> 2. **큐 포화**: `queueCapacity = 100`과 `maxPoolSize = 16`이 모두 차면 기본 `AbortPolicy`에 의해 `TaskRejectedException`이 발생합니다. 트래픽 패턴에 맞춰 `CallerRunsPolicy` 적용이나 알림 드롭·메트릭 기록 정책을 정해 두어야 합니다.
+> 3. **멀티 인스턴스 중복 발행**: 수평 확장 시 모든 인스턴스에서 `@Scheduled`가 동시 실행되므로 ShedLock 같은 분산 락이나 알림 중복 방지 키가 필요합니다.
 {: .prompt-warning }
+
+적용 전 점검할 체크리스트는 다음과 같습니다.
+
+- [ ] 댓글 저장 트랜잭션을 강제로 롤백했을 때 `AFTER_COMMIT` 리스너가 실행되지 않는지 확인
+- [ ] 요청 스레드와 `async-` 워커 스레드 로그의 `TRACE_ID` 일치 여부 및 재사용 스레드 MDC 비움 확인
+- [ ] `Unit` 반환 `@Async` 리스너에서 예외를 발생시켜 `AsyncUncaughtExceptionHandler` 로그 출력 확인
+- [ ] 다중 인스턴스 배포 환경에서 스케줄러 중복 실행 방지(분산 락 또는 중복 제거 키) 전략 점검
+
+{% linkpreview "https://docs.spring.io/spring-framework/reference/data-access/transaction/event.html" %}
+{% linkpreview "https://docs.spring.io/spring-framework/reference/integration/scheduling.html" %}

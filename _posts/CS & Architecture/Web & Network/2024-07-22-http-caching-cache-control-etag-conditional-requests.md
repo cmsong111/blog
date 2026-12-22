@@ -43,20 +43,15 @@ GET·HEAD에서 현재 표현이 `If-None-Match`의 태그와 일치하면 응�
 
 ```mermaid
 sequenceDiagram
-    participant Client as 브라우저
+    participant C as 브라우저
     participant CDN as CDN 캐시
-    participant Origin as 오리진 서버
+    participant O as 오리진
 
-    Client->>CDN: GET /api/products/42
-    CDN->>Origin: GET /api/products/42
-    Origin-->>CDN: 200 OK, ETag W/"v1"
-    CDN-->>Client: 200 OK, ETag W/"v1"
-
-    Note over Client,CDN: 브라우저와 CDN 사본이 모두 만료
-    Client->>CDN: GET + If-None-Match W/"v1"
-    CDN->>Origin: GET + If-None-Match W/"v1"
-    Origin-->>CDN: 304 Not Modified
-    CDN-->>Client: 304 Not Modified
+    Note over C,CDN: 캐시 만료 후 ETag 재검증
+    C->>CDN: GET + If-None-Match W/"v1"
+    CDN->>O: GET + If-None-Match W/"v1"
+    O-->>CDN: 304 Not Modified
+    CDN-->>C: 304 Not Modified (본문 0B)
 ```
 
 - **Strong ETag (`"v42-9f86d08"`)**: 표현 바이트가 달라지면 값도 바뀌어야 합니다. 압축된 표현과 압축하지 않은 표현에는 서로 다른 강한 태그를 사용합니다. ETag를 넣는 `If-Range`와 쓰기 요청의 `If-Match`에는 강한 태그가 필요합니다.
@@ -128,9 +123,19 @@ curl -i -H 'If-None-Match: W/"product-42-v3"' http://localhost:8080/api/products
 2. **`Vary` 헤더 누락**: `Accept-Encoding`(gzip/br), `Accept-Language`, `Origin`에 따라 응답이 달라지는데 `Vary`가 빠지면 공유 캐시가 잘못된 압축 바디나 타 출처 CORS 헤더를 서빙합니다.
 3. **해시 없는 정적 파일의 장기 `max-age`**: 이름이 고정된 `app.js`에 1년 캐시와 `immutable`을 걸면 배포 후에도 구버전이 실행됩니다. 장기 캐시는 콘텐츠 해시 파일명(`app.8f3a2c.js`)에만 쓰고, `index.html`은 `no-cache`로 분리해야 합니다.
 
+프로덕션에 HTTP 캐시 헤더와 CDN 규칙을 반영하기 전에 아래 항목을 점검합니다.
+
+- [ ] 개인화 응답에는 `private, no-cache`, 결제·토큰 등 민감 응답에는 `no-store`를 명시합니다.
+- [ ] 응답이 압축·언어·`Origin`에 따라 달라지면 해당하는 `Vary` 헤더를 빠짐없이 추가합니다.
+- [ ] 버전 기반 `ETag`와 `checkNotModified()`를 조합해 일치 시 응답 직렬화 비용을 줄입니다.
+- [ ] `immutable`은 콘텐츠 해시가 붙은 정적 파일에만 적용하고 `index.html`은 `no-cache`로 분리합니다.
+
 ## 참고 자료
 
-- [RFC 9111 - HTTP Caching](https://httpwg.org/specs/rfc9111.html)
+{% linkpreview "https://httpwg.org/specs/rfc9111.html" %}
+
+{% linkpreview "https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Caching" %}
+
 - [Spring Framework - HTTP Caching](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-caching.html)
 - [RFC 9110 - HTTP validators](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.8)
 - [RFC 8246 - Immutable responses](https://www.rfc-editor.org/rfc/rfc8246.html)

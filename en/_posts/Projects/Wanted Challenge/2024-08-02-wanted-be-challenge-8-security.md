@@ -17,16 +17,20 @@ image:
 
 ## Replacing the custom JWT filter
 
-With `OncePerRequestFilter` and `jjwt`, my application would own Bearer parsing, signature checks, the security context, and exception handling. Returning early after catching a validation error can leave the response at its default status. Writing the response directly can also give one path a different error format.
+A common first instinct in Spring Boot projects is to wire `OncePerRequestFilter` together with `jjwt`. In practice, that puts header parsing, signature and expiry checks, `SecurityContextHolder` population, and error responses into hand-written filter code. Small mistakes in exception handling are easy to miss: catching a `JwtException` and returning early can leave the servlet response at its default `200 OK` with an empty body, and writing JSON straight to `HttpServletResponse` without delegating to `AuthenticationEntryPoint` often produces inconsistent error shapes across endpoints.
+
+`spring-boot-starter-oauth2-resource-server` replaces that boilerplate with Spring Security's standard pipeline: `BearerTokenAuthenticationFilter` extracts the credential, `NimbusJwtDecoder` verifies signatures and claims, and failures route cleanly through `AuthenticationEntryPoint`.
 
 | Responsibility | Custom JWT filter | Resource Server |
 | :--- | :--- | :--- |
-| Extract the credential | Parse the authorization header | Resolve it through a `BearerTokenResolver` |
-| Validate the credential | Compose checks in application code | Use `NimbusJwtDecoder` and the validator chain |
-| Report authentication failure | Set status and body explicitly | Delegate to `AuthenticationEntryPoint` |
-| Establish the principal | Build an `Authentication` | Convert a verified `Jwt` into `JwtAuthenticationToken` |
+| Extract the credential | Parse the authorization header manually | Resolve it through a `BearerTokenResolver` |
+| Validate the credential | Compose checks in application code | Use `NimbusJwtDecoder` and the `JwtValidators` chain |
+| Report authentication failure | Set status and body explicitly (easy to miss) | Delegate automatically to `AuthenticationEntryPoint` |
+| Establish the principal | Build an `Authentication` object by hand | Convert a verified `Jwt` into `JwtAuthenticationToken` |
 
-I adopted the starter because the service uses stateless authentication and the standard Bearer header. An application that keeps credentials in cookies or reloads authorization on every request will still need to design those policies explicitly. [Spring Security Resource Server JWT support](https://docs.spring.io/spring-security/reference/servlet/oauth2/resource-server/jwt.html)
+Because this API is stateless and authenticates through the standard `Authorization: Bearer` header, adopting Resource Server cut custom security code significantly. It also integrates directly with Spring Security's `SecurityContextHolder`, method-security SpEL expressions, and OpenAPI bearer schemes without extra glue code. The trade-off is clear when requirements diverge: if an application transports tokens in `HttpOnly` cookies, needs custom header names, or must reload mutable permissions from a database on every single request, you'll still need a custom `BearerTokenResolver` or a database-backed `JwtAuthenticationConverter` to express those rules explicitly.
+
+In addition, pairing `spring-boot-starter-oauth2-resource-server` with `spring-boot-starter-validation` lets the same configuration layer validate JWT properties at startup and enforce request-level security rules consistently across every controller.
 
 ```kotlin
 // build.gradle.kts
@@ -39,7 +43,7 @@ dependencies {
 
 ## Validating configuration before issuing tokens
 
-An HS256 signing key must contain at least 32 bytes. Discovering a short key on the first login turns deployment configuration into a runtime error. I used `@Validated` on `JwtProperties` with field-level constraints for the key, issuer, and lifetimes.
+HMAC-SHA256 (`HS256`) requires a signing key of at least 32 bytes. If a deployment starts with a short or blank secret, the application boots cleanly and only blows up with a runtime exception on the first login request. To turn that misconfiguration into a startup failure (fail-fast), I annotated `JwtProperties` with `@Validated` and added Jakarta Validation constraints for the secret, issuer, and token lifetimes.
 
 ```kotlin
 // src/main/kotlin/org/project/portfolio/auth/JwtProperties.kt
@@ -58,9 +62,9 @@ data class JwtProperties(
 )
 ```
 
-In Kotlin 1.9, `@field:` puts these constraints on the backing fields so bean validation finds them. The sample uses `@Size(min = 32)` on a string. That is a character check. When storing a Base64-encoded key, validate the decoded bytes before building the encoder. Keep the signing key in secret configuration and use random key material.
+In Kotlin 1.9, `@field:` is required on primary-constructor properties so Bean Validation sees the annotations on the backing fields rather than only on constructor parameters. Keep in mind that `@Size(min = 32)` checks character count on a UTF-16 string; if you inject a Base64-encoded secret in production, validate the decoded byte length before creating the `SecretKeySpec`, and source the key from secret management rather than static config files.
 
-`JwtProvider` sets `token_type` on both JWT kinds. It adds roles only to the access token, because the refresh endpoint uses the refresh token to issue new credentials and does not derive authorities from it.
+`JwtProvider` issues both access and refresh JWTs through Spring's `JwtEncoder`. Both tokens carry standard claims (`jti`, `iss`, `sub`, `iat`, `nbf`, `exp`) plus a custom `token_type` claim. Only access tokens include the `roles` claim, because refresh tokens exist solely to rotate credentials at the refresh endpoint and never authorize protected API calls directly.
 
 ```kotlin
 // src/main/kotlin/org/project/portfolio/auth/JwtProvider.kt
@@ -129,7 +133,7 @@ class JwtProvider(
 
 ## Enforcing the token's intended purpose
 
-Both JWT kinds share an issuer and signing key in this project. The access decoder therefore treats a valid signature as one requirement. It also rejects a refresh token whose `token_type` claim does not match `ACCESS_TOKEN`. The separately qualified refresh decoder requires `REFRESH_TOKEN`.
+Because access and refresh tokens share the same signing key and issuer in this setup, signature verification alone isn't enough. Without a purpose check, a client could send a long-lived refresh token in the `Authorization: Bearer` header and pass authentication on protected endpoints. To close that token-confusion gap, `JwtConfig` defines two separate `NimbusJwtDecoder` beans: the `@Primary` `jwtDecoder` accepts only `ACCESS_TOKEN`, while `@Qualifier("refreshJwtDecoder")` accepts only `REFRESH_TOKEN`.
 
 ```mermaid
 flowchart TD
@@ -196,13 +200,13 @@ class JwtConfig(
 }
 ```
 
-The primary decoder is the access decoder used by the Resource Server. The refresh flow requests `@Qualifier("refreshJwtDecoder")`. `DelegatingOAuth2TokenValidator` combines the issuer and timestamp checks with the purpose check, which keeps allowed token kind explicit even when the claim sets overlap. See [the account API](/en/posts/wanted-be-challenge-8-auth/) for the Redis-backed refresh rotation that follows decoding.
+Spring Security's Resource Server picks up the `@Primary` `jwtDecoder` automatically for incoming API requests, while `JwtProvider.decodeRefreshToken()` explicitly injects `@Qualifier("refreshJwtDecoder")`. Wrapping `JwtValidators.createDefaultWithIssuer(...)` and the custom `token_type` validator in `DelegatingOAuth2TokenValidator` guarantees that issuer, expiration, `nbf` clock skew, and token purpose are always checked together. Even if both tokens share the same symmetric secret and issuer string, a refresh token sent to any Bearer-protected route fails validation immediately with an `invalid_token` OAuth2 error before reaching a controller. See [the account API](/en/posts/wanted-be-challenge-8-auth/) for the Redis-backed refresh rotation that runs right after decoding.
 
-I stored `ROLE_USER` and `ROLE_ADMIN` directly in the `roles` claim. `setAuthoritiesClaimName("roles")` reads that claim and `setAuthorityPrefix("")` retains the role strings. `setPrincipalClaimName("sub")` exposes the email as `authentication.name`. Leaving the scope prefix active would map an existing role to a different authority and make role checks fail.
+Authority mapping is another place where defaults can trip you up. Out of the box, `JwtGrantedAuthoritiesConverter` reads the `scope` (or `scp`) claim and prepends `SCOPE_` to every entry. Since my tokens store `ROLE_USER` and `ROLE_ADMIN` in a `roles` claim, I configured `setAuthoritiesClaimName("roles")` and `setAuthorityPrefix("")`, along with `setPrincipalClaimName("sub")` so `authentication.name` resolves to the user's email. If you forget to clear the default prefix, `ROLE_ADMIN` becomes `SCOPE_ROLE_ADMIN` and every `hasRole('ROLE_ADMIN')` check fails with `403`. Similarly, omitting `setPrincipalClaimName("sub")` won't break email lookup in this setup because `sub` is already the default, but declaring it explicitly documents the contract that `@articleValidator.isEditable(#articleId, authentication.name)` relies on.
 
 ## Returning consistent JSON errors
 
-The security configuration permits the public endpoints and requires authentication for the remaining requests. A valid identity only establishes the principal. Method security decides whether that principal can perform the requested operation.
+URL authorization follows a **default-deny** policy: only explicitly listed public routes (`OPTIONS`, auth endpoints, public `GET` article/comment/profile endpoints, Swagger, and `/actuator/health`) are permitted, and `anyRequest().authenticated()` guards everything else. Session management stays `STATELESS`, and CSRF is disabled because the API uses Bearer tokens rather than session cookies.
 
 ```kotlin
 // src/main/kotlin/org/project/portfolio/config/SecurityConfig.kt
@@ -274,7 +278,7 @@ class SecurityConfig(
 }
 ```
 
-`ErrorResponse` includes a timestamp and reads the trace identifier from `MDC`. I wired the authentication entry point and access-denied handler into the filter configuration so clients can parse the same JSON shape on failures.
+Every error payload uses the same `ErrorResponse` data class, which reads `traceId` from SLF4J `MDC` and stamps the response time automatically.
 
 ```kotlin
 // src/main/kotlin/org/project/portfolio/common/presentation/response/ErrorResponse.kt
@@ -287,7 +291,7 @@ data class ErrorResponse(
 )
 ```
 
-Several parts of Spring can see the failure first. `BearerTokenAuthenticationFilter` handles a malformed or invalid Bearer credential. `ExceptionTranslationFilter` helps route authentication or authorization exceptions for requests that reach the rest of the chain. A controller-side `AccessDeniedException` from `@PreAuthorize` can also reach `@RestControllerAdvice`, so the advice returns the same `403` body.
+I registered `jsonAuthenticationEntryPoint()` and `jsonAccessDeniedHandler()` in both `oauth2ResourceServer` and `exceptionHandling` because different filters catch different failures. A malformed, tampered, or expired Bearer token fails inside `BearerTokenAuthenticationFilter`, which delegates to the Resource Server's entry point. By contrast, an unauthenticated request to a protected URL with no `Authorization` header reaches `AuthorizationFilter` and fails via `ExceptionTranslationFilter`, which delegates to `exceptionHandling`. Registering the same JSON handlers in both blocks prevents clients from receiving an empty `WWW-Authenticate` response on one path and a JSON body on another. On top of that, an `AccessDeniedException` thrown by `@PreAuthorize` inside a controller method can be intercepted by `@RestControllerAdvice` before it unwinds back to the filter chain, so `GlobalExceptionHandler` maps it to the exact same `403` `ErrorResponse` structure.
 
 ```kotlin
 // src/main/kotlin/org/project/portfolio/common/presentation/GlobalExceptionHandler.kt (excerpt)
@@ -307,7 +311,7 @@ class GlobalExceptionHandler {
 
 ## Checking principal and role behavior
 
-After authentication, the controller can take `@AuthenticationPrincipal jwt: Jwt` and read `jwt.subject`. `@EnableMethodSecurity` activates the authorization rules. I use `@PreAuthorize` to allow editing or deleting an article to its author or an administrator.
+Once Resource Server authenticates a request, the security context holds a `Jwt` principal. Controllers can declare `@AuthenticationPrincipal jwt: Jwt` and read `jwt.subject` directly without touching headers or calling a token parser. Enabling `@EnableMethodSecurity` also lets me express fine-grained rules with `@PreAuthorize`—for example, allowing an article update only if the caller holds `ROLE_ADMIN` or passes `@articleValidator.isEditable(#articleId, authentication.name)`.
 
 ```kotlin
 // UserController.kt & ArticleController.kt (excerpt)
@@ -326,12 +330,18 @@ fun updateArticle(
     ResponseEntity.ok(articleCommandService.updateArticle(articleId, articleUpdateForm))
 ```
 
-> A malformed token can result in a `401` before a downstream logging filter runs. Register the request trace filter early enough to put the identifier in MDC for failures emitted by the security chain.
+> **Operational caveats:**
+> 1. **`LoggingFilter` order and `401` trace IDs:** If `BearerTokenAuthenticationFilter` rejects a malformed token before `LoggingFilter` populates `MDC`, `traceId` comes back `null` in the `401` JSON body. Registering the trace filter earlier via a high-precedence `FilterRegistrationBean` avoids missing trace IDs on auth failures.
+> 2. **Forgetting `setAuthorityPrefix("")`:** Leaving the default `SCOPE_` prefix turns `ROLE_ADMIN` into `SCOPE_ROLE_ADMIN`, causing every `hasRole('ROLE_ADMIN')` check to return `403`. Keep integration tests covering `200`/`401`/`403` and cross-token rejection.
 {: .prompt-warning }
 
-- Check that a protected endpoint gives an unauthenticated caller a `401` and gives an authenticated non-owner a `403` where required.
-- Verify that the active access decoder rejects a refresh token and that the refresh decoder rejects an access token.
-- Inspect mapped authorities for an admin token and confirm they retain the `ROLE_` prefix exactly once.
-- Compare the JSON error body and trace ID across filter-chain failures and method-authorization failures.
+Before shipping the security chain, run these four checks:
+
+- [ ] Confirm that a protected endpoint returns `401` for an unauthenticated caller and `403` for an authenticated non-owner who isn't an admin.
+- [ ] Verify that the primary access decoder rejects a refresh token and that `refreshJwtDecoder` rejects an access token.
+- [ ] Inspect the granted authorities for an admin token and confirm `ROLE_ADMIN` appears without a duplicate `SCOPE_` prefix.
+- [ ] Compare the JSON `ErrorResponse` body and `traceId` across filter-chain `401` failures and `@PreAuthorize` `403` failures.
+
+{% linkpreview "https://docs.spring.io/spring-security/reference/servlet/oauth2/resource-server/jwt.html" %}
 
 {% linkpreview "https://github.com/cmsong111/Wanted-PreOnBoarding-Backend-Challenge" %}

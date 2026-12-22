@@ -24,7 +24,7 @@ To work around sequential delivery, browsers opened several parallel TCP connect
 
 HTTP/2 (RFC 9113) replaced plaintext messages with a **binary framing layer**. Each request and response splits into `HEADERS` and `DATA` frames tagged with a unique **Stream ID**. Because frames can interleave arbitrarily over a single TCP connection, **multiplexing** solved application-level HOL blocking and made domain sharding unnecessary.
 
-HPACK compresses repeated headers using a 61-entry static table and a per-connection dynamic table. It can also Huffman-encode string literals. Sensitive fields such as authorization credentials can use the never-indexed representation.
+HPACK compresses repeated headers using a 61-entry static table and a per-connection dynamic table. It can also Huffman-encode string literals. Sensitive fields such as authorization credentials can use the never-indexed representation so intermediaries don't cache them in the dynamic table. HTTP/2 also adds per-stream and connection-level flow control via `WINDOW_UPDATE` frames, preventing one large download from starving smaller API responses sharing the same socket.
 
 Look one layer down at the transport stack, though, and a major bottleneck remains: HTTP/2 still runs over a **single TCP byte stream**. TCP guarantees ordered delivery across the entire connection, not per HTTP/2 stream. If a TCP segment carrying data for Stream 1 is lost, the OS kernel holds back cleanly received segments for Streams 3 and 5 until the missing segment retransmits. Removing application-level HOL blocking exposed **TCP-level HOL blocking**, which can make HTTP/2 perform worse than HTTP/1.1 on lossy cellular networks.
 
@@ -63,7 +63,7 @@ QUIC brings three structural upgrades:
 
 ## Verifying protocol negotiation with Nginx and curl
 
-Over HTTPS, ALPN selects `h2` for HTTP/2 or `h3` for HTTP/3. The `Alt-Svc` header is one way to tell clients where HTTP/3 is available. This configuration example requires Nginx 1.25.1 or later with both HTTP/2 and HTTP/3 modules built in.
+Over HTTPS, ALPN selects `h2` for HTTP/2 or `h3` for HTTP/3. Because a browser doesn't know ahead of time whether a domain supports UDP-based QUIC, the first visit typically connects over TCP (HTTP/2) and discovers HTTP/3 through the `Alt-Svc` response header—or an HTTPS DNS record—before upgrading subsequent requests. This configuration example requires Nginx 1.25.1 or later with both HTTP/2 and HTTP/3 modules built in.
 
 ```nginx
 # /etc/nginx/conf.d/api.conf
@@ -107,6 +107,7 @@ Protocol upgrades aren't free, and forcing the newest version everywhere causes 
 
 - **0-RTT replay.** Early data can be replayed and the same request processed again. Avoid sending requests with side effects, such as payments, as early data. A server can decline early processing for requests it cannot safely replay.
 - **Long-lived connections and L4 load balancing**: Because HTTP/2 multiplexes thousands of requests over one long-lived TCP connection, an L4 load balancer can keep existing connections on the original backends even after autoscaling. New connections can reach the new backends. If the imbalance persists, consider L7 or client-side load balancing.
+- **When to skip HTTP/3**: Inside a low-latency datacenter where service-to-service hops run over sub-millisecond links with near-zero packet loss, QUIC's user-space UDP processing and per-packet encryption often burn more CPU than kernel-offloaded TCP without delivering a meaningful latency win. Terminate HTTP/3 at the CDN or edge proxy facing mobile and public internet clients, and keep internal hops on HTTP/2 or HTTP/1.1 unless measurements prove otherwise.
 
 Before enabling HTTP/2 or HTTP/3 in production, check these points:
 
@@ -117,10 +118,11 @@ Before enabling HTTP/2 or HTTP/3 in production, check these points:
 
 ## References
 
-- [RFC 9113 - HTTP/2](https://datatracker.ietf.org/doc/html/rfc9113)
-- [RFC 9114 - HTTP/3](https://datatracker.ietf.org/doc/html/rfc9114)
-- [RFC 9000 - QUIC](https://datatracker.ietf.org/doc/html/rfc9000)
+{% linkpreview "https://datatracker.ietf.org/doc/html/rfc9113" %}
 
+{% linkpreview "https://datatracker.ietf.org/doc/html/rfc9114" %}
+
+- [RFC 9000 - QUIC](https://datatracker.ietf.org/doc/html/rfc9000)
 - [RFC 9204 - QPACK](https://www.rfc-editor.org/rfc/rfc9204.html#section-2.1.2)
 - [RFC 8470 - Using Early Data in HTTP](https://www.rfc-editor.org/rfc/rfc8470.html)
 - [Nginx HTTP/2](https://nginx.org/en/docs/http/ngx_http_v2_module.html#http2) · [Nginx HTTP/3](https://nginx.org/en/docs/http/ngx_http_v3_module.html)

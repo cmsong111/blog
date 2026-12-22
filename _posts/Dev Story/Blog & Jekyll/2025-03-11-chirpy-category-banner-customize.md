@@ -22,6 +22,12 @@ Jekyll Chirpy 테마의 기본 카테고리 페이지는 폴더 아이콘과 글
 
 Jekyll의 **Data Files(`_data/`)** 기능과 **Liquid 템플릿 커스터마이징**을 활용하면, 카테고리가 늘어날 때마다 HTML을 직접 수정할 필요 없이 YAML 설정 파일 하나만 추가하여 배너와 설명을 깔끔하게 렌더링할 수 있습니다.
 
+| 구성 방식 | 유지보수성 | 새 카테고리 추가 비용 | 폴백 안정성 |
+| :--- | :--- | :--- | :--- |
+| **Chirpy 기본 레이아웃** | 테마 업그레이드 자동 반영 | 없음 | 기본 목록만 표시 |
+| **레이아웃 HTML 직접 분기 (`if/elsif`)** | 카테고리가 늘수록 템플릿 비대화 | `_layouts/category.html` 매번 수정 | 분기 누락 시 깨질 위험 |
+| **`_data/tags/*.yaml` 데이터 기반** | 템플릿과 콘텐츠 관심사 분리 | YAML 파일 1개 추가 | 데이터 없으면 기본 화면 폴백 |
+
 ```mermaid
 flowchart TD
     A["카테고리 페이지 접속"] --> B["_layouts/category.html"]
@@ -31,6 +37,10 @@ flowchart TD
     D --> F["게시글 오름차순 목록"]
     E --> F
 ```
+
+### 카테고리 레이아웃 커스터마이징을 피해야 하는 경우
+
+블로그에 `Backend`, `Notes`처럼 폭넓은 일반 카테고리 몇 개만 두고 단편 글을 주로 발행한다면, 모든 카테고리 목록을 과거순(`sort: "date"`)으로 뒤집어 버리는 것은 오히려 탐색성을 해칩니다. 독자는 일반 카테고리에서 최신 글이 맨 위에 보이기를 기대하기 때문입니다. 이럴 때는 시리즈 메타데이터가 존재하는 카테고리(`{% raw %}{% if tag %}{% endraw %}`)에서만 오름차순 정렬을 적용하고, 일반 카테고리는 Chirpy 기본 최신순을 유지하는 편이 합리적입니다.
 
 ---
 
@@ -190,9 +200,17 @@ _그림 3. 별도 메타데이터(`_data/tags/`)가 없는 일반 카테고리�
 - **풍부한 표현력**: `markdownify` 필터를 활용한 다채로운 서식 지원
 - **사용자 경험 향상**: 시리즈물의 순차적 학습을 돕는 오름차순 정렬 적용
 
-연재형 콘텐츠를 자주 다루신다면 카테고리 허브화를 통해 방문자의 탐색 만족도를 높여보시길 권장합니다.
+연재형 콘텐츠를 자주 다루신다면 카테고리 허브화를 통해 방문자의 탐색 만족도를 높여보시길 권장합니다. 스타일시트는 [Chirpy 목차 커스터마이징 글](/posts/chirpy-toc-always-open/)에서 다룬 공식 확장 파일 `assets/css/jekyll-theme-chirpy.scss`에 함께 모아 두면 테마 업그레이드 관리가 수월합니다.
+
+### 적용 확인 체크리스트
+
+- [ ] `_data/tags/` 아래에 카테고리 키와 일치하는 YAML 메타데이터 파일 배치 완료
+- [ ] `_layouts/category.html` 오버라이드 후 메타데이터가 없는 카테고리에서 기본 레이아웃 폴백 확인
+- [ ] 배너 이미지와 설명 박스 반응형 스타일이 모바일 폭에서도 깨지지 않는지 확인
+- [ ] `bundle exec jekyll serve`로 배너 적용 카테고리와 일반 카테고리 양쪽 렌더링 확인
 
 ### 참고 자료
-- Jekyll 공식 문서: [Data Files](https://jekyllrb.com/docs/datafiles/)
-- Jekyll 공식 문서: [Liquid Filters](https://jekyllrb.com/docs/liquid/filters/)
-- Chirpy 공식 저장소: [jekyll-theme-chirpy](https://github.com/cotes2020/jekyll-theme-chirpy)
+
+{% linkpreview "https://jekyllrb.com/docs/datafiles/" %}
+{% linkpreview "https://jekyllrb.com/docs/liquid/filters/" %}
+{% linkpreview "https://github.com/cotes2020/jekyll-theme-chirpy" %}

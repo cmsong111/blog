@@ -67,10 +67,12 @@ Jekyll accepts a comma-separated list of configuration files via `--config`, whe
 bundle exec jekyll build --config _config.yml,_config_prod.yml
 ```
 
-Combining both mechanisms gives us zero-compromise environment isolation:
+Combining both mechanisms gives us clean environment isolation:
 
 - **Local development (`_config.yml` only)**: Leave `cdn:` blank so Jekyll serves images from local disk.
 - **Production CI (`_config.yml,_config_prod.yml`)**: Override `cdn:` with the jsDelivr endpoint only inside GitHub Actions.
+
+Because Jekyll merges config files left-to-right at the top-level key boundary, `_config_prod.yml` only needs the single `cdn:` line. You don't have to duplicate site title, plugins, or permalink rules across two files, which keeps configuration drift out of your deployment pipeline.
 
 ![Environment-isolated architecture separating local image paths and production CDN URLs](/assets/images/2025-04-08/cdn-environment-isolation.png)
 _Figure 1. Local builds read `/assets/images/...` from disk, while CI builds prepend the jsDelivr CDN origin via `_config_prod.yml`._
@@ -174,7 +176,7 @@ Two headers here do the heavy lifting:
 - **`cache-control: public, max-age=604800, s-maxage=43200`**:
   - Browsers cache the image locally for **7 days** (`max-age=604800`), eliminating repeat downloads on return visits.
   - jsDelivr edge POPs cache the file for **12 hours** (`s-maxage=43200`), shielding GitHub from origin requests.
-- **`x-jsd-version: main`**: Confirms the asset is resolved from the `main` branch tip.
+- **`x-jsd-version: main`** and **`x-jsd-version-type: branch`**: Confirms the asset is resolved from the `main` branch tip rather than an immutable commit SHA or release tag. Branch references intentionally use a shorter edge TTL (12 hours) so new pushes propagate within half a day, whereas pinning a fixed commit SHA in `site.cdn` would force you to update `_config_prod.yml` on every commit that adds an image.
 
 ---
 
@@ -190,6 +192,9 @@ curl -X POST "https://purge.jsdelivr.net/gh/cmsong111/blog@main/assets/images/20
 ```
 
 jsDelivr clears the cached object and fetches the updated file from GitHub on the next request.
+
+> Warning: Because `@main` assets stay cached on jsDelivr edge nodes for up to 12 hours (`s-maxage=43200`), overwriting an existing image under the same filename can serve the stale image to visitors until the TTL expires. Either append a version suffix (`-v2.png`) when replacing a screenshot or purge the URL right after pushing.
+{: .prompt-warning }
 
 ---
 
@@ -207,4 +212,8 @@ Splitting `_config.yml` and `_config_prod.yml` solved the bandwidth problem with
 - [ ] `cdn:` left blank in `_config.yml` and set only in `_config_prod.yml`
 - [ ] `.github/workflows/pages-deploy.yml` passes `--config _config.yml,_config_prod.yml`
 - [ ] All Markdown images use clean root-relative `/assets/images/...` paths (no duplicate slashes)
-- [ ] Image files kept under 1 MB (WebP or optimized PNG) to keep the Git repository lean—see [Localizing external blog images and adding static QA](/en/posts/github-pages-image-localization-and-static-qa/) for the full image pipeline
+- [ ] Image files kept under 1 MB (WebP or optimized PNG) to keep the Git repository lean—see [Localizing GitHub Pages images with jsDelivr and static QA](/en/posts/github-pages-image-localization-and-static-qa/) for the full image pipeline
+
+For the full jsDelivr GitHub URL syntax, caching rules, and Purge API reference, check the official documentation:
+
+{% linkpreview "https://www.jsdelivr.com/documentation" %}

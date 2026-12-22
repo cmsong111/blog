@@ -17,7 +17,7 @@ image:
 
 ## Reusing the Spring test context
 
-An endpoint can have several success and failure cases, such as `201` for creation or `401` and `403` for two different security outcomes. Kotest `DescribeSpec` gives each endpoint a `describe` block with individual `it` cases. I registered `SpringExtension` once through `AbstractProjectConfig` to keep the test classes focused on behavior.
+Every REST endpoint branches into multiple HTTP outcomes: `200`, `201`, or `204` on success, and `400`, `401`, `403`, or `404` on validation and security failures. Writing those branches with deeply nested JUnit 5 `@Nested` classes quickly adds boilerplate. Kotest's `DescribeSpec` organizes each endpoint into a `describe` block with flat, readable `it` cases. Registering `SpringExtension` once inside `AbstractProjectConfig` removes repeated extension annotations from every integration test class.
 
 ```kotlin
 // src/test/kotlin/org/project/portfolio/config/KotestProjectConfig.kt
@@ -31,13 +31,21 @@ class KotestProjectConfig : AbstractProjectConfig() {
 }
 ```
 
-I removed broad `@DirtiesContext` use from the integration tests. Discarding the context can cause Hibernate and the rest of the application to restart, reducing the benefit of Spring's test-context cache. It can also disturb a shared H2 database when `jdbc:h2:mem:testdb;MODE=PostgreSQL;DB_CLOSE_DELAY=-1` is paired with `ddl-auto: create-drop`.
+Next, I removed `@DirtiesContext` from the integration tests. Marking test classes with `@DirtiesContext` creates two recurring headaches in a Spring Boot suite:
 
-Tests that run synchronously in the test-managed transaction use `@Transactional` rollback for isolation. Data committed from `REQUIRES_NEW` or a background listener can outlive that rollback. Use explicit cleanup for such tests, and watch for requests that execute on another thread or another process.
+- **Broken context caching**: Spring discards and rebuilds the `ApplicationContext`, Hibernate `SessionFactory`, and Spring Security filter chain on every test class, multiplying CI runtime.
+- **Shared H2 schema collisions**: Pairing `jdbc:h2:mem:testdb;MODE=PostgreSQL;DB_CLOSE_DELAY=-1` with `ddl-auto: create-drop` drops and recreates tables on every context teardown, which leaves shared in-memory state out of sync across specs.
+
+| Isolation strategy | Strength | Trade-off to watch |
+| :--- | :--- | :--- |
+| `@DirtiesContext` | Resets every bean and singleton between classes | Invalidates Spring context cache and collides with shared H2 `create-drop` |
+| `@Transactional` rollback | Reuses a single `ApplicationContext` for fast runs | Data committed by `REQUIRES_NEW` or `@Async` listeners escapes rollback |
+
+Synchronous tests rely on `@Transactional` rollback so the entire suite shares one cached Spring context. Whenever a flow spawns a `REQUIRES_NEW` transaction or triggers an asynchronous event listener that commits on another thread, that write outlives the test transaction; those specific specs clean up their committed rows explicitly.
 
 ## Combining fixtures with explicit test inputs
 
-Gradle's `java-test-fixtures` plugin puts reusable data factories in `src/testFixtures/kotlin`. I use [Fixture Monkey](/en/posts/fixture-monkey/) with `KotlinPlugin` and `JakartaValidationPlugin` for DTO properties that only need valid sample values.
+Gradle's `java-test-fixtures` plugin isolates reusable factories under `src/testFixtures/kotlin`, keeping helper builders out of production artifacts while making them easy to share across test suites. Because test-fixture dependencies stay scoped to `testFixturesImplementation`, neither Fixture Monkey nor jqwik ever leaks onto the runtime classpath of the production JAR. I combined [Fixture Monkey](/en/posts/fixture-monkey/) with `KotlinPlugin`, `SimpleValueJqwikPlugin`, and `JakartaValidationPlugin` so generated request DTOs automatically satisfy Bean Validation constraints like `@NotBlank` and `@Size`. In `ArticleFixture`, I explicitly pin `images` to `null` and inject a real `authorId` so generated payloads don't fail on invalid multipart fields or nonexistent foreign keys.
 
 {% linkpreview "https://docs.gradle.org/current/userguide/java_testing.html#sec:java_test_fixtures" %}
 
@@ -85,11 +93,11 @@ object ArticleFixture {
 }
 ```
 
-A search test must control the keyword and the fields it can match. A sorting test needs known values and order. I set those properties explicitly and generate only the surrounding valid data. That keeps random generation from deciding whether the assertion is satisfied.
+Random fixture generation is great for surfacing unexpected characters or boundary lengths, but it becomes a source of flaky tests if you randomize the exact fields your assertion depends on. A keyword search test needs a deterministic search token and a known matching title; a sorting test needs fixed timestamps or explicit values. I pin the fields under test to explicit constants and let Fixture Monkey fill only the surrounding valid noise.
 
 ## Registering the MockMvc assertions
 
-The broken test used a Java result matcher inside the Kotlin DSL. It looked like a status assertion and appeared to pass even when the endpoint returned `404` or `500`.
+The worst bug I ran into while writing the API suite was a silent **false-positive**: a test that stayed green even when the endpoint returned `404 Not Found` or `500 Internal Server Error`.
 
 ```kotlin
 // Incorrect: this does not register an assertion
@@ -100,15 +108,15 @@ mockMvc.get("/api/v1/articles") {
 }
 ```
 
-`ResultActionsDsl.andExpect` runs a `MockMvcResultMatchersDsl` lambda. Calling the Kotlin `status { isOk() }` block registers a matcher in that DSL. Calling Java's `MockMvcResultMatchers.status().isOk` returns a matcher. If the code discards that return value, the DSL has nothing to execute.
+The root cause sits inside Spring's Kotlin MockMvc DSL. `ResultActionsDsl.andExpect` executes a `MockMvcResultMatchersDsl` lambda and collects matchers into an internal list only when you invoke Kotlin DSL builder functions such as `status { isOk() }` or `jsonPath("...") { value(...) }`. Calling the Java static method `MockMvcResultMatchers.status().isOk` inside that lambda simply instantiates a `ResultMatcher` and discards the return value. Because the internal matcher list remains empty, the assertion loop runs zero checks and reports a pass.
 
-| Form | What happens |
-| :--- | :--- |
-| `mockMvc.get { }.andExpect { status().isOk }` | A returned matcher is discarded |
-| `mockMvc.get { }.andExpectAll { status { isOk() } }` | The Kotlin DSL registers and executes the assertion |
-| `mockMvc.perform(...).andExpectAll(status().isCreated)` | The Java API receives a matcher argument and executes it |
+| Call pattern | Matcher registered? | Behavior |
+| :--- | :--- | :--- |
+| `mockMvc.get { }.andExpect { status().isOk }` | No (false positive) | Returned Java `ResultMatcher` is discarded; always passes |
+| `mockMvc.get { }.andExpectAll { status { isOk() } }` | Yes (Kotlin DSL) | Registers every matcher and reports all failures together |
+| `mockMvc.perform(...).andExpectAll(status().isCreated)` | Yes (Java API) | Passes Java `ResultMatcher` varargs directly to MockMvc |
 
-I use `andExpectAll` when one HTTP scenario needs several independent assertions. For multipart requests made through `mockMvc.perform`, I pass the Java matcher objects as arguments. The test below fixes values that matter to the search assertion and checks the actual body.
+Switching to `andExpectAll` fixes both visibility and reliability: instead of stopping on the first mismatch, MockMvc evaluates every status and JSON path check in a single run. For multipart uploads that use `mockMvc.perform`, you are in the Java API, so passing `status().isCreated` and `jsonPath(...)` as varargs to `andExpectAll(...)` is valid and executes normally. In the article tests below, the search keyword is pinned while the user registration data comes from a fixture.
 
 ```kotlin
 // src/test/kotlin/org/project/portfolio/article/ArticlesApiTest.kt (excerpt)
@@ -174,7 +182,7 @@ class ArticlesApiTest(
 })
 ```
 
-Notification tests check that the response omits its receiver entity through `doesNotExist()`. They also confirm that the admin endpoint accepts a valid administrator request with `202` and rejects a disallowed user with `403`.
+In the notification API tests, I also assert that the nested `receiver` entity does not appear in the JSON payload by checking `doesNotExist()`. That single assertion guards against accidental entity serialization that would leak password hashes or phone numbers. The same spec verifies role-based authorization on the admin broadcast endpoint (`202 Accepted` for admins versus `403 Forbidden` for regular users).
 
 ```kotlin
 // src/test/kotlin/org/project/portfolio/notification/NotificationsApiTest.kt (excerpt)
@@ -189,12 +197,12 @@ mockMvc.get("/api/v1/notifications") {
 }
 ```
 
-> Temporarily make one expected status or value wrong when reviewing an unfamiliar DSL pattern. Confirm that the test fails for the expected assertion before trusting a green run.
+> Never mix Java static matchers (`status()`, `jsonPath()`) inside a Kotlin MockMvc DSL block. When adopting an unfamiliar DSL pattern, temporarily flip one expected status or value to a wrong one and confirm the test actually fails before trusting a green run.
 {: .prompt-warning }
 
 ## Testing token rules outside the web layer
 
-`JwtProviderTest` constructs `JwtConfig` and `JwtProvider` without booting Spring. This isolates the claim and decoder rules from HTTP routing and persistence. I check both directions of token-type separation so refresh credentials are rejected by the access decoder and access credentials are rejected by the refresh decoder.
+Booting a full `@SpringBootTest` context just to test JWT signing, expiration, and claim validation wastes time and obscures failure causes. In `JwtProviderTest`, I instantiate `JwtConfig` and `JwtProvider` directly in plain Kotlin without starting Spring. The core security invariant here is **strict separation between access tokens and refresh tokens**: if the decoder forgets to enforce a token-type claim, an attacker holding a refresh token could call protected APIs directly, or replay an access token against the token-refresh endpoint.
 
 ```kotlin
 // src/test/kotlin/org/project/portfolio/auth/JwtProviderTest.kt (excerpt)
@@ -249,11 +257,11 @@ class JwtProviderTest :
     })
 ```
 
-The provider accepts `issuedAt` and `duration`. Tests can issue a credential whose expiration is already well in the past. That removes both `Thread.sleep` and the risk of a test depending on clock scheduling just before a deadline.
+Accepting `issuedAt` and `duration` as parameters on `createAccessToken` lets the test mint a token that expired two hours ago in microseconds. That avoids `Thread.sleep` completely and removes timing jitter near clock boundaries.
 
 ## Enforcing dependencies at build time
 
-ArchUnit analyzes compiled classes, so it can find a dependency that package naming and code review miss. The domain rules prohibit dependencies on application, presentation, and infrastructure packages. A separate check stops the article domain from importing the notification domain directly. Their communication belongs behind events.
+Architectural conventions—such as keeping the `domain` layer free of framework imports or forcing `article` to talk to `notification` only through domain events—erode quietly when left solely to human code reviews. Adding ArchUnit to the Kotest suite inspects the compiled JVM bytecode during every Gradle test run and fails the build the moment an illegal import slips in.
 
 ```mermaid
 flowchart TD
@@ -301,11 +309,14 @@ class ArchitectureTest :
     })
 ```
 
-`ImportOption.DoNotIncludeTests()` restricts the rules to production classes. `allowEmptyShould(true)` lets an optional slice remain empty. Use that choice carefully where an unexpectedly empty import might also come from an incorrect package selector.
+`ImportOption.DoNotIncludeTests()` keeps test helpers from triggering false violations while scanning production bytecode. `.allowEmptyShould(true)` prevents false failures when an optional package slice is still empty early in a project. Treat that flag with care, though: a mistyped package pattern can also match zero classes and pass silently, so verify that new packages are actually scanned when you add them. Combining HTTP integration specs, fast token unit tests, and ArchUnit bytecode checks catches both functional regressions and architectural drift in CI.
 
-- Make a search fixture that should match and a separate fixture that should not.
-- Force a wrong HTTP status and confirm the Kotlin matcher reports it.
-- Exercise expired tokens and wrong credential types in unit tests.
-- Keep architecture checks independent of Spring and run them in CI with the functional tests.
+Before shipping a test suite with this setup, walk through four checks:
 
+- [ ] Pin search and sort inputs to explicit constants (both matching and non-matching rows) so random fixtures never cause flaky assertions.
+- [ ] Deliberately break one expected HTTP status when adding a new Kotlin MockMvc DSL pattern to confirm the matcher is registered and fails loudly.
+- [ ] Cover expired tokens and cross-type token rejection (`access` vs `refresh`) in fast unit tests without booting Spring.
+- [ ] Run ArchUnit layer and module boundary rules alongside functional tests in CI so reverse dependencies fail the build immediately.
+
+{% linkpreview "https://www.archunit.org/userguide/html/000_Index.html" %}
 {% linkpreview "https://github.com/cmsong111/Wanted-PreOnBoarding-Backend-Challenge" %}

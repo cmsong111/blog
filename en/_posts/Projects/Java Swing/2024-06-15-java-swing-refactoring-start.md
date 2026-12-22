@@ -51,7 +51,16 @@ The search panel keeps its list and scroll pane while it's hidden. When you go b
 | Return to search | Rebuild the list window and restore its state | Reuse the existing search panel and list model |
 | Resize the window | The list window has a fixed size | The layout manager resizes the sidebar and center panel |
 
-In this app, restaurant details are part of the search, so I keep them in the same window. I'd open separate windows in a tool where you need to compare two documents side by side. For a short confirmation, such as deleting an entry, I'd use a `JDialog` owned by the window where you started the action.
+In this app, restaurant details are part of the search flow, so keeping both screens in one window fits how people browse. Separate windows still make more sense in a tool where you compare two documents side by side. For a short confirmation such as deleting an entry, a `JDialog` owned by the active window is cleaner than switching the main card.
+
+Reusing cached panels comes with clear trade-offs. You keep the scroll position, selected row, and list model without serializing UI state between frames, and you avoid rebuilding the Swing component tree on every navigation step. The downside is that every visited panel stays in memory, and stale listeners or in-flight background requests can still mutate a hidden panel if you forget to clean them up. That's why the router ties `onEnter()` and `onLeave()` hooks directly to every screen transition: leaving a panel cancels pending searches and drops subscriptions, and returning resumes only the work that was interrupted.
+
+> When you reuse panels inside a `CardLayout`, failing to cancel in-flight queries or detach listeners in `onLeave()` lets late responses overwrite a hidden list model or schedule extra work on the Event Dispatch Thread (EDT) after the user has already moved on. Always pair screen reuse with explicit lifecycle cleanup.
+{: .prompt-warning }
+
+Moving basic browsing onto a local H2 catalog involved a similar trade-off. In the original course setup, you had to start the separate Spring Boot server before opening the restaurant list, which slowed down demos and automated checks. Seeding an embedded H2 database makes the desktop client self-contained and repeatable to test, though any future multi-user feature with shared writes would require reconnecting a remote API layer.
+
+Switching from `null` layout and `setBounds()` to layout managers also changed how I think about screen composition. Fixed coordinates let me place widgets quickly for a single window size during the assignment, but they broke as soon as I wanted a persistent sidebar and a resizable results pane. With `MainFrame` owning the outer layout and `CardLayout` swapping the center panel, each screen only manages its own internal spacing rather than recalculating absolute pixel offsets.
 
 ![The refactored RSIS explorer with a sidebar, results, and a selected restaurant](/assets/images/2026-11-30/rsis-explore-light.png)
 _Figure 2. Explore shows the search results and the selected restaurant to the right of the shared sidebar._
@@ -76,6 +85,12 @@ The same rows could appear onscreen even if the app queried for them again. The 
 
 ## What I check when adding a screen
 
-- Decide whether the new screen belongs in the center panel or needs its own window.
-- Decide which screen should keep the search criteria and selection for Back.
-- Release subscriptions and cancel pending queries when the user leaves. Check that returning restarts only the work that was interrupted.
+Before adding a new screen or migrating another multi-frame Swing flow into a single window, I run through four checks:
+
+- [ ] Decide whether the new screen belongs inside the center `CardLayout` panel, needs its own `JFrame`, or fits a modal `JDialog`.
+- [ ] Define which screen and controller own the search criteria, selected row, and scroll state across Back navigation.
+- [ ] Release subscriptions and cancel pending queries in `onLeave()`, then restart only interrupted work in `onEnter()`.
+- [ ] Verify with a controller test that returning to a cached list doesn't trigger redundant queries for data already loaded.
+
+{% linkpreview "https://docs.oracle.com/javase/tutorial/uiswing/layout/card.html" %}
+{% linkpreview "https://docs.oracle.com/en/java/javase/17/docs/api/java.desktop/java/awt/CardLayout.html" %}

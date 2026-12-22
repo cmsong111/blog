@@ -17,7 +17,9 @@ image:
 
 ## Gating the release on the test job
 
-I used one workflow to avoid running the tests twice when a change lands in `main` and to bind publication to the result for the same revision. Branch pushes and pull requests exercise the project. A push to `main` can also publish the container after the test job succeeds.
+Splitting CI (tests) and CD (image build and push) into separate workflow files creates two common problems. First, pushing to `main` triggers both workflows at once, running the full test suite twice or wasting runner minutes. Second, without an explicit job gate, a failing commit can still push a broken image to the registry. To prevent both, I merged the entire pipeline into a single `.github/workflows/ci-cd.yaml` file and put every release job behind `needs: test`.
+
+Every feature-branch push and pull request targeting `main` runs only the `test` job for fast feedback. Only a push to `main` whose `test` job passes proceeds to the native multi-architecture image builds and manifest publication.
 
 ```mermaid
 flowchart TD
@@ -28,7 +30,7 @@ flowchart TD
     D --> E
 ```
 
-The build declares `needs: test` and has a condition for the main-branch push. The manifest job waits for both architectures. Each run uses a concurrency group so a subsequent push can cancel stale work. I set explicit permissions for reading the checkout and for the checks and reports that the workflow writes.
+Each workflow run joins a `concurrency` group keyed by workflow name and Git ref with `cancel-in-progress: true`, so rapid follow-up pushes cancel stale runs immediately instead of queuing runners. I also declared minimal `permissions`—read access for code and issues, plus write access only for check runs and pull request comments—rather than relying on broad default token scopes.
 
 {% raw %}
 ```yaml
@@ -55,11 +57,11 @@ permissions:
 ```
 {% endraw %}
 
-Fork pull requests run with different permissions and normally have no access to repository secrets. Keep verification steps useful in that environment even when a coverage upload or registry login is unavailable.
+Fork pull requests run with read-only tokens and no access to repository secrets. Designing the `test` job so linting and integration tests still succeed when `SONAR_TOKEN` or registry credentials are absent keeps external contributions verifiable without leaking secrets.
 
 ## Running tests against Redis and reporting coverage
 
-The test job starts `redis:8-alpine` as a GitHub Actions service and waits for its health check. It runs `ktlintCheck` for formatting, then `test jacocoTestReport` for the application tests and coverage XML. The job also extracts `VERSION` and `SHORT_SHA` once and exposes them as outputs so the publish job labels the same revision.
+The `test` job launches `redis:8-alpine` as a GitHub Actions service container with an explicit `redis-cli ping` health check. Without health checks, Spring Boot integration tests can boot before Redis accepts connections and fail intermittently. Before running any build task, `gradle/actions/wrapper-validation@v6` verifies the committed `gradle-wrapper.jar` checksum against known official releases, and `gradle/actions/setup-gradle@v6` manages Gradle dependency and build-cache restoration across runs. The job validates Kotlin formatting with `ktlintCheck` first, runs `test jacocoTestReport` under the `test` profile to produce JUnit and JaCoCo XML reports, and exports `VERSION` and `SHORT_SHA` as job outputs so `publish-manifest` can tag the exact same revision without checking out the repository again.
 
 {% raw %}
 ```yaml
@@ -131,7 +133,7 @@ jobs:
 ```
 {% endraw %}
 
-The test report has an `always()` condition to make failures visible in GitHub Checks. The SonarCloud step checks for a configured `SONAR_TOKEN` so an ordinary fork PR can still run the tests without that credential. The Gradle configuration points the scanner at the JaCoCo XML and the relevant test and production output directories.
+The test report step sets `if: {% raw %}${{ always() }}{% endraw %}` so failed assertions still show up inline under GitHub Checks instead of disappearing behind a red job log. The SonarCloud step checks whether `SONAR_TOKEN` is populated before invoking `./gradlew sonar`, keeping fork PRs green when secrets are unavailable. On the Gradle side, `JacocoReport` emits XML alongside HTML, and the `sonar` block points SonarCloud directly at the Kotlin source trees, compiled bytecode directories, JUnit XML, and JaCoCo coverage report while excluding request/response DTOs and configuration classes from coverage noise.
 
 ```kotlin
 // build.gradle.kts (JaCoCo and SonarCloud configuration)
@@ -164,9 +166,9 @@ sonar {
 
 ## Building both architectures natively
 
-`bootBuildImage` packages the Spring Boot application with Cloud Native Buildpacks. Builders provide runtime layers and JVM memory configuration, so the project does not need to maintain a Dockerfile for those choices. Rebuild with an updated builder and run image to pick up their fixes.
+Instead of maintaining a hand-written `Dockerfile`, I used Spring Boot's `bootBuildImage` task powered by Cloud Native Buildpacks (Paketo). The builder automatically supplies OS security patches, a JRE layer, and the Paketo JVM memory calculator tuned to container cgroup limits. Rebuilding against an updated builder refreshes those runtime layers without editing container scripts.
 
-The task defaults to a fixed timestamp for reproducibility. I set `createdDate = "now"` so the image metadata shows when the workflow built it. That choice means repeated builds can produce different metadata even when their inputs otherwise match. [Spring Boot Buildpacks options](https://docs.spring.io/spring-boot/3.5/gradle-plugin/packaging-oci-image.html)
+By default, Buildpacks pins the image creation timestamp to `1980-01-01` for reproducible builds. During operations, seeing a 1980 timestamp in registry dashboards makes it harder to tell when an image was actually built, so I configured `createdDate = "now"`. The trade-off is that two builds from identical source inputs now differ in image metadata, which is acceptable for this service.
 
 ```kotlin
 // build.gradle.kts (BootBuildImage configuration)
@@ -177,12 +179,14 @@ tasks.withType<BootBuildImage>().configureEach {
 }
 ```
 
-| Approach | Build execution | Operational cost |
-| :--- | :--- | :--- |
-| QEMU emulation | One host emulates the other architecture | A simpler runner setup, with extra time and potential builder compatibility issues |
-| Native architecture matrix | Each buildpack runs on a matching runner | Two build jobs and a separate index publication job |
+For multi-architecture (`amd64` and `arm64`) delivery, I chose native GitHub Actions runners (`ubuntu-24.04` and `ubuntu-24.04-arm`) over QEMU emulation.
 
-The matrix uses `ubuntu-24.04` for `amd64` and `ubuntu-24.04-arm` for `arm64`. Each job pushes a fixed intermediate tag, `build-amd64` or `build-arm64`, to avoid accumulating per-commit staging tags. The manifest job combines the two platform images with `docker buildx imagetools create`. It publishes the result under `latest`, the application version, and the short commit SHA.
+| Approach | Build execution | Trade-offs and operational cost |
+| :--- | :--- | :--- |
+| QEMU emulation | One `amd64` host emulates `arm64` instructions | Single job, but ARM64 JVM and Buildpacks steps run several times slower and risk timeouts |
+| Native matrix + `imagetools create` | Each architecture builds natively in parallel | Requires a two-runner matrix plus a lightweight manifest-stitching job |
+
+Each matrix job builds and pushes a fixed intermediate tag (`build-amd64` or `build-arm64`) rather than minting throwaway per-commit staging tags that clutter Docker Hub. Setting `fail-fast: false` on the matrix strategy ensures that if one architecture hits a runner or buildpack issue, the sibling architecture still finishes so I can tell immediately whether the failure is platform-specific or affects both builds. Once both architecture builds succeed, `publish-manifest` runs `docker buildx imagetools create` to combine them into a single OCI Image Index tagged with `latest`, `VERSION`, and `SHORT_SHA`.
 
 {% raw %}
 ```yaml
@@ -257,33 +261,47 @@ The matrix uses `ubuntu-24.04` for `amd64` and `ubuntu-24.04-arm` for `arm64`. E
 ```
 {% endraw %}
 
-The fixed intermediate tags are mutable. If another workflow can push to the same tags concurrently, the assembled index can mix revisions. Serialize publication for the repository or pass immutable digest references from the architecture jobs when you need that guarantee. [Docker buildx imagetools create](https://docs.docker.com/reference/cli/docker/buildx/imagetools/create/)
+Fixed intermediate tags come with one important caveat: they are mutable. If two workflows push to `build-amd64` and `build-arm64` at the same time, `publish-manifest` could stitch an `amd64` image from commit A together with an `arm64` image from commit B. In this repository, the `concurrency` group serializes `main` runs to avoid overlap. On busy repositories with frequent merges, passing immutable image digests (`@sha256:...`) via job outputs gives a stronger guarantee.
 
 ## Diagnosing SonarCloud and credential failures
 
-A shallow checkout hides the history SonarCloud uses for blame and new-code calculations. I use `fetch-depth: 0` where the scanner runs. Enabling both SonarCloud Automatic Analysis and the CI scanner produces a different failure.
+### Shallow clone history and Automatic Analysis conflicts
+
+`actions/checkout` defaults to `fetch-depth: 1`, which truncates Git history so SonarCloud cannot compute blame annotations or New Code periods accurately. Setting `fetch-depth: 0` fetches full commit history so static analysis and quality gates work reliably.
+
+Running `./gradlew sonar` while SonarCloud's built-in **Automatic Analysis** is still enabled also fails the build immediately:
 
 ```text
 ERROR: You are running CI analysis while Automatic Analysis is enabled.
 Please consider disabling one or the other.
 ```
 
-> To use JaCoCo XML from this workflow, switch the project to CI-based analysis in SonarCloud's analysis settings. An enabled Automatic Analysis configuration conflicts with the CI scan.
+> Automatic Analysis cannot ingest JaCoCo XML coverage reports generated during CI. To include test coverage in your quality gate, disable Automatic Analysis under SonarCloud's `Administration > Analysis Method` and switch to CI-based analysis.
 {: .prompt-warning }
+
+### Separating variables, secrets, and rollback tags
+
+I split credentials between GitHub Actions Variables and Secrets based on sensitivity so non-secret identifiers stay visible in workflow configuration while tokens remain masked.
 
 | Storage | Name | Purpose |
 | :--- | :--- | :--- |
-| GitHub Actions variable | `DOCKERHUB_USERNAME` | Login account |
+| GitHub Actions variable | `DOCKERHUB_USERNAME` | Docker Hub login account |
 | GitHub Actions secret | `DOCKERHUB_TOKEN` | Registry access token |
-| GitHub Actions secret | `SONAR_TOKEN` | SonarCloud authentication |
+| GitHub Actions secret | `SONAR_TOKEN` | SonarCloud analysis token |
 
-A deployment that watches `latest` sees a new multi-platform index after the manifest job publishes it. Each architecture pulls its own matching image. Keep a versioned or commit-tagged reference available for a rollback.
+The `publish-manifest` job reads `VERSION` and `SHORT_SHA` straight from `needs.test.outputs` instead of running Gradle a second time. Tagging every release with both the Gradle project version and the seven-character commit SHA lets you trace a running container back to the exact commit even when multiple commits land before a version bump.
+
+Because `publish-manifest` updates `latest` only after both native builds finish, an auto-updater like Watchtower running on either x86_64 or ARM64 servers pulls the right platform digest atomically. Always keep the `VERSION` or `SHORT_SHA` tags handy so you can pin a known-good digest for a fast rollback if a release misbehaves.
 
 ## Checking the pipeline before deployment
 
-- Confirm a failing test blocks the matrix and the publish job.
-- Check that a fork PR can run unprivileged validation without registry or scanning credentials.
-- Inspect the index and confirm it lists both platforms for the expected revision.
-- Confirm the platform-specific images are usable before setting deployment to track `latest`.
+Merging verification, static analysis, and native multi-architecture builds into one workflow eliminated duplicate test runs and kept registry tags clean. Before turning on automatic deployment against this pipeline, verify four items:
 
+- [ ] Intentionally break a test and confirm that both `build-image` matrix jobs and `publish-manifest` are blocked.
+- [ ] Open a fork PR without repository secrets and verify that `ktlintCheck` and integration tests still pass cleanly.
+- [ ] Run `docker buildx imagetools inspect` on the published tag to confirm both `linux/amd64` and `linux/arm64` manifests point to the expected revision.
+- [ ] Verify that your server can roll back to a `VERSION` or `SHORT_SHA` tag before configuring deployment tooling to track `latest`.
+
+{% linkpreview "https://docs.spring.io/spring-boot/3.5/gradle-plugin/packaging-oci-image.html" %}
+{% linkpreview "https://docs.docker.com/reference/cli/docker/buildx/imagetools/create/" %}
 {% linkpreview "https://github.com/cmsong111/Wanted-PreOnBoarding-Backend-Challenge" %}

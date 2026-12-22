@@ -39,11 +39,21 @@ flowchart TD
 
 작업을 시작하기 전 아래 항목들이 준비되어 있는지 확인합니다.
 
-1. **GitHub Pages 및 Jekyll 블로그 배포 완료**: 도메인(예: `namju.kim` 또는 `username.github.io`)으로 블로그 접근이 가능한 상태여야 합니다.
+1. **GitHub Pages 및 Jekyll 블로그 배포 완료**: 도메인(예: `namju.kim` 또는 `username.github.io`)으로 블로그 접근이 가능한 상태여야 합니다. 아직 기본 도메인을 쓰고 있다면 [GitHub Pages 커스텀 도메인 연결 및 HTTPS 설정](/posts/github-pages-custom-domain-https/)을 먼저 마치는 편이 색인 분산 방지에 유리합니다.
 2. **포털 계정 준비**:
    - Google 계정 ([Google Search Console](https://search.google.com/search-console))
    - 네이버 계정 ([네이버 서치어드바이저](https://searchadvisor.naver.com/))
    - Microsoft 계정 ([Bing Webmaster Tools](https://www.bing.com/webmasters))
+
+### 3대 검색엔진 콘솔 등록 방식 비교
+
+Chirpy 테마에서 각 검색엔진의 소유권 인증 위치와 사이트맵 제출 형식은 다음과 같이 다릅니다.
+
+| 검색엔진 콘솔 | Chirpy 설정 위치 | 인증 방식 | 사이트맵 제출 경로 | 특징 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Google Search Console** | `_config.yml` (`webmaster_verifications.google`) | HTML 메타태그 또는 DNS TXT | `sitemap.xml` (상대 경로) | URL 검사 및 실시간 크롤링 테스트 제공 |
+| **Bing Webmaster Tools** | `_config.yml` (`webmaster_verifications.bing`) | GSC 연동 가져오기 또는 메타태그 | `https://<도메인>/sitemap.xml` | Google 계정 연동 시 사이트·사이트맵 일괄 동기화 |
+| **네이버 서치어드바이저** | `_includes/metadata-hook.html` | HTML 메타태그 직접 주입 | `sitemap.xml` (상대 경로) | 국내 검색 유입 대응, 테마 기본 키 미지원 |
 
 ---
 
@@ -243,3 +253,16 @@ Search Console 상단 검색창(URL 검사)에 `https://namju.kim/sitemap.xml` �
 - **Front Matter `image`**: 포스트별 맞춤형 OpenGraph 썸네일 카드 렌더링
 
 기술 블로그의 검색 최적화는 한 번만 꼼꼼히 세팅해 두면 장기적으로 꾸준한 오가닉 트래픽(Organic Traffic)을 가져다주는 든든한 기술 자산이 됩니다. 새로 기술 포스트를 발행할 때마다 구글 서치 콘솔의 **'URL 검사' ➔ '색인 생성 요청'**을 함께 실행해 주시면 크롤링 주기를 한층 더 앞당길 수 있습니다.
+
+### SEO 및 포털 등록 점검 체크리스트
+
+- [ ] `_config.yml`의 `webmaster_verifications`에 Google·Bing 인증 키 입력 완료
+- [ ] `_includes/head.html`을 덮어쓰지 않고 `_includes/metadata-hook.html`에 네이버 소유 확인 메타태그 주입 완료
+- [ ] `robots.txt`에서 `Disallow: /` 차단 여부 확인 후 3대 검색 콘솔에 `sitemap.xml` 제출 완료
+- [ ] `_config.yml`의 `url`·`social_preview_image`와 포스트 Front Matter `image` 설정 후 `curl`로 메타태그 검증 완료
+
+### 참고 자료
+
+{% linkpreview "https://developers.google.com/search/docs/fundamentals/seo-starter-guide" %}
+{% linkpreview "https://github.com/jekyll/jekyll-seo-tag" %}
+{% linkpreview "https://searchadvisor.naver.com/" %}

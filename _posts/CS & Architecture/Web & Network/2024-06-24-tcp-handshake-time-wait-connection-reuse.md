@@ -78,7 +78,7 @@ nstat -az TcpExtListenOverflows TcpExtListenDrops
 
 `nstat -az`는 누적값을 보여줍니다. 장애 구간의 전후 값을 비교해 증가량을 확인합니다.
 
-## 커넥션 재사용 해결책과 운영 함정
+## 커넥션 풀을 통한 포트 고갈 해결
 
 HTTP Keep-Alive와 커넥션 풀을 사용하면 기존 `ESTABLISHED` 소켓을 재사용해 새 핸드셰이크와 `TIME_WAIT` 누적을 줄일 수 있습니다. 다음은 Spring Boot 3.2부터 제공되는 `RestClient.Builder`에 Apache HttpClient 5.2 이상의 풀을 연결하는 설정 예시입니다. Spring이 관리하는 요청 팩토리가 컨텍스트 종료 시 풀과 유휴 연결 정리 스레드를 닫습니다.
 
@@ -132,17 +132,28 @@ class HttpClientConfig {
 
 **로컬 실행**. Java 21, Kotlin 1.9.25, Spring Framework 6.2.19, HttpClient 5.5.2에서 이 설정으로 같은 테스트 서버에 GET을 두 번 보냈습니다. 두 응답이 모두 200이었고 서버가 본 클라이언트 출발지 포트는 같았습니다. Spring 컨텍스트를 닫은 뒤에는 풀에서 연결을 빌릴 수 없었습니다. 위 `ss` 명령과 임시 포트 고갈 계산은 Linux 환경을 위한 별도 진단 예시입니다.
 
-단일 외부 호스트 호출이 많다면 기본값이 작은 `maxConnPerRoute`를 트래픽에 맞게 늘리고, `evictIdleConnections`는 상대 서버의 Keep-Alive 타임아웃(예: Nginx 65초, ALB 60초)보다 짧게 설정해 상대가 이미 닫은 연결을 꺼낼 가능성을 줄일 수 있습니다. 단발성 클라이언트가 불가피한 환경에서는 임시 포트 범위를 확장하거나 `net.ipv4.tcp_tw_reuse = 1`을 보조 수단으로 검토할 수 있습니다.
+단일 외부 호스트 호출이 많다면 기본값이 작은 `maxConnPerRoute`를 트래픽에 맞게 늘리고, `evictIdleConnections`는 상대 서버의 Keep-Alive 타임아웃(예: Nginx 65초, ALB 60초)보다 짧게 설정해 상대가 이미 닫은 연결을 꺼낼 가능성을 줄일 수 있습니다. 또한 `timeToLive`를 함께 두면 클라우드 로드밸런서 IP가 DNS 상에서 교체될 때 오래된 연결에 계속 묶이는 현상을 완화할 수 있습니다.
+
+## 커널 튜닝을 피해야 할 때와 운영 함정
 
 > Linux 6.12 기준으로 `tcp_tw_reuse`의 기본값 `2`는 루프백 연결에 적용됩니다. `1`은 프로토콜상 안전할 때 루프백 밖에서도 재사용을 허용합니다. NAT 뒤 여러 호스트의 타임스탬프를 같은 호스트의 값으로 간주하던 문제는 Linux 4.12에서 제거된 [`tcp_tw_recycle`](https://github.com/torvalds/linux/commit/4396e46187ca5070219b81773c4e65088dac50cc)에 해당합니다.
 {: .prompt-warning }
 
-## 정리
+단발성 CLI 작업자처럼 커넥션 풀을 두기 어려운 환경이라면 `ip_local_port_range` 확장이나 `net.ipv4.tcp_tw_reuse = 1`을 보조 수단으로 검토할 수 있습니다. 그러나 상시 실행되는 백엔드에서 커널 파라미터만 먼저 조정하면 커넥션 풀 누락이나 스트림 미반환 같은 근본 원인을 가리게 됩니다. 특히 `CLOSE_WAIT`가 쌓이는 장애는 커널 설정으로 해결되지 않으므로 애플리케이션의 응답 스트림 해제 코드와 타임아웃부터 점검해야 합니다.
 
-`TIME_WAIT`는 패킷 유실과 지연 패킷으로부터 데이터 정합성을 지키는 필수 안전장치입니다. 아웃바운드 호출이 많은 서비스에서는 2MSL을 우회하려 하기보다 커넥션 풀과 유휴 커넥션 회수 정책을 정교하게 구성하고, 장애 시 `ss -tan`과 `nstat`으로 `TIME_WAIT`·`CLOSE_WAIT`·`ListenOverflows`를 먼저 구분해 대응하시기 바랍니다.
+네트워크 장애 대응 시 아래 항목을 순서대로 확인합니다.
 
-- [RFC 9293 - Transmission Control Protocol](https://datatracker.ietf.org/doc/html/rfc9293)
-- [Linux Kernel IP Sysctl 문서](https://docs.kernel.org/networking/ip-sysctl.html)
+- [ ] `ss -tan`으로 `TIME_WAIT`(Active Close·풀 미사용)와 `CLOSE_WAIT`(응답 스트림 미반환)을 먼저 구분합니다.
+- [ ] 연결 지연이 1초·3초 단위로 튀면 `nstat -az TcpExtListenOverflows` 증가량을 확인합니다.
+- [ ] HTTP 클라이언트의 `maxConnPerRoute`와 `maxConnTotal`을 라이브러리 기본값에 두지 않고 명시적으로 산정합니다.
+- [ ] 클라이언트의 유휴 커넥션 회수 주기를 업스트림 프록시·로드밸런서의 Keep-Alive 타임아웃보다 짧게 유지합니다.
+
+## 참고 자료
+
+{% linkpreview "https://datatracker.ietf.org/doc/html/rfc9293" %}
+
+{% linkpreview "https://docs.kernel.org/networking/ip-sysctl.html" %}
+
 - [Spring Framework 6.1 - HttpComponentsClientHttpRequestFactory](https://docs.spring.io/spring-framework/docs/6.1.x/javadoc-api/org/springframework/http/client/HttpComponentsClientHttpRequestFactory.html#destroy())
 - [iproute2 - ss](https://man7.org/linux/man-pages/man8/ss.8.html)
 - [Linux 6.12 - SNMP counters](https://docs.kernel.org/6.12/networking/snmp_counter.html#tcpextlistenoverflows-and-tcpextlistendrops)

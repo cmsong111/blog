@@ -22,7 +22,7 @@ Chirpy 테마는 영문(Latin) 가독성을 전제로 설계되었습니다. 영
 - 제목(`h1`, `h2`)과 표 셀 패딩이 넓어 스크롤 피로도가 커집니다.
 - Kotlin 어노테이션(`@field:NotNull`)이나 한글 식별자에서 Rouge 문법 강조기가 `.highlight .err` 붉은 배경을 칠합니다.
 
-테마 원본을 건드리지 않고 커스텀 진입점(`assets/css/jekyll-theme-chirpy.scss`)에서 순서대로 오버라이드해 해결했습니다.
+테마 원본을 건드리지 않고 커스텀 진입점(`assets/css/jekyll-theme-chirpy.scss`)에서 순서대로 오버라이드해 해결했습니다. 영문 전용 블로그라면 Chirpy의 기본 모바일 크기(`1.08rem`)를 줄일 필요가 없지만, 한글 본문이 중심이거나 한·영 이중 언어를 함께 운영하는 블로그라면 `0.95rem`과 `1.72` 행간 조합이 두 언어 모두에서 균형 잡힌 읽기 밀도를 만들어 줍니다.
 
 ```mermaid
 flowchart TD
@@ -45,7 +45,7 @@ flowchart TD
 | 코드 블록 (`.highlight pre`) | `0.8rem` | 들여쓰기 깊은 코드의 가독성 확보 |
 | 홈 카드 제목 (`.card-title`) | `1.1rem` / 행간 `1.4` | 목록 스캔 시 화면 밀도 균형 유지 |
 
-실제 `assets/css/jekyll-theme-chirpy.scss`에 적용한 모바일 미디어 쿼리는 다음과 같습니다.
+실제 `assets/css/jekyll-theme-chirpy.scss`에 적용한 모바일 미디어 쿼리는 다음과 같습니다. 브레이크포인트로 `max-width: 767.98px`를 사용한 이유는 Chirpy가 내부적으로 사용하는 Bootstrap 5의 `md` 분기점(`768px`)과 정확히 맞물려 태블릿 레이아웃과 경계 충돌을 일으키지 않기 때문입니다. 표 셀의 패딩과 글꼴 크기를 함께 줄여 두면 390px 화면에서 비교 표가 가로로 과도하게 넘치는 현상도 한결 완화됩니다.
 
 ```scss
 /* assets/css/jekyll-theme-chirpy.scss */
@@ -134,7 +134,7 @@ samp {
 }
 ```
 
-브라우저는 글자 단위(Per-glyph)로 폰트를 매칭하므로 영문 기호는 앞쪽 모노스페이스로 유지되고, 한글 글리프만 뒤쪽 폰트로 자연스럽게 fallback됩니다.
+브라우저는 글자 단위(Per-glyph)로 폰트를 매칭하므로 영문 기호·괄호·들여쓰기는 앞쪽 고정폭 폰트(`SFMono-Regular`, `Menlo`, `Consolas`)로 유지되고, 해당 폰트에 없는 한글 글리프만 뒤쪽 폰트로 자연스럽게 fallback됩니다. Rouge의 Ruby 렉서 Gem을 직접 패치하면 업데이트마다 다시 손봐야 하지만, CSS에서 `.highlight .err`의 배경과 글자색만 `transparent`·`inherit`로 정리해 두면 문법 강조 전체를 해치지 않고 오탐 노이즈만 안전하게 지울 수 있습니다.
 
 ## 운영 함정과 SCSS 오버라이드 주의사항
 
@@ -170,6 +170,13 @@ Chirpy 7.x는 Dart Sass의 `@use` 규칙과 프로덕션 번들 분기를 파일
 
 ## 마치며
 
-`assets/css/jekyll-theme-chirpy.scss` 한 파일만으로 모바일 한글 타이포그래피, Rouge 오탐 붉은 배경, 코드 블록 한글 폰트를 모두 정돈했습니다. 수정 후에는 390px 모바일 에뮬레이션과 다크/라이트 모드 전환을 함께 확인하는 것이 좋습니다. Jekyll의 Sass 자산 처리는 공식 문서를 참고하시기 바랍니다.
+`assets/css/jekyll-theme-chirpy.scss` 한 파일만으로 모바일 한글 타이포그래피, Rouge 오탐 붉은 배경, 코드 블록 한글 폰트를 모두 정돈했습니다. 배포 전 아래 4가지 항목을 순서대로 확인하면 다크 모드나 Sass 프로덕션 빌드에서 생길 수 있는 회귀를 예방할 수 있습니다.
+
+- [ ] `@field:` 어노테이션이나 한글 백틱 식별자가 포함된 Kotlin 포스트에서 `.highlight .err` 붉은 배경이 사라졌는지 확인
+- [ ] 사이드바에서 라이트·다크 모드를 전환했을 때 `.highlight .err` 텍스트가 주변 코드와 같은 전경색을 유지하는지 확인
+- [ ] Chrome DevTools에서 `390px` 모바일 뷰포트를 에뮬레이션해 본문 어절 호흡, 제목 위계, 표 패딩이 적절한지 확인
+- [ ] `JEKYLL_ENV=production bundle exec jekyll build`를 실행해 `@use 'main.bundle'` 분기가 Sass 오류 없이 컴파일되는지 확인
+
+Jekyll의 Sass 자산 처리는 공식 문서를 참고하시기 바랍니다.
 
 {% linkpreview "https://jekyllrb.com/docs/assets/" %}

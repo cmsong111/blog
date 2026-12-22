@@ -17,9 +17,10 @@ image:
 
 ## Divide the request from the use case
 
-The presentation layer accepts an HTTP request, maps it to a request DTO, validates its shape, and extracts the authenticated principal. It calls the application service and translates the result into an HTTP response.
+In a layered architecture, the **application service** is the easiest layer to bloat. As features accumulate, HTTP parsing, state checks, discount formulas, and payment calls all tend to land in one sprawling `OrderService`. Splitting presentation, application, and domain responsibilities stops that drift early:
 
-The application service coordinates a use case. It loads roots, invokes business behavior, manages its transaction, and arranges any event publication. It takes a plain DTO, ID, or domain value so the same operation can be called from a controller, job, or test. For a straightforward read, a controller can call a query object and return a projection.
+- **Presentation (`presentation`)**: Parses HTTP requests into DTOs, validates input shape, extracts the authenticated principal, calls the application service, and maps the result to an HTTP response.
+- **Application (`application`)**: Loads aggregate roots, delegates business rules to entities or domain services, owns the `@Transactional` boundary, and coordinates domain event publication. It accepts plain Kotlin DTOs or value types—never `HttpServletRequest` or `HttpSession`—so controllers, batch jobs, and tests can invoke the same use case. For read-only endpoints, a controller can call `OrderViewDao` directly without wrapping it in a pass-through service.
 
 ```mermaid
 flowchart TD
@@ -36,15 +37,17 @@ flowchart TD
     DomSvc -.->|"Uses a port"| Infra
 ```
 
-When the application service decides whether a shipped order can change, the same condition tends to appear in every use case that supports an order edit. I put the rule on the aggregate and let the service invoke it. That keeps the invariant consistent and makes it possible to test it without setting up repositories or a Spring context. The [layered order model](/en/posts/ddd-domain-model-and-layered-dip-architecture/) shows how the entity can expose that behavior.
+When an application service checks whether an order is already shipped, that exact `if` statement quickly gets duplicated across cancellation, address edit, and refund endpoints. Moving the rule onto the `Order` aggregate keeps cohesion high and prevents the entity from decaying into an anemic data holder. It also cuts test cost: you can verify `verifyNotYetShipped()` in milliseconds with plain Kotlin objects instead of booting a Spring context and mocking repositories. The [layered order model](/en/posts/ddd-domain-model-and-layered-dip-architecture/) shows how the entity exposes those behavior methods.
 
 ## Put validation and authorization at the right boundary
 
-I split a service by use case when a growing `OrderService` accumulates dependencies that only one or two methods need. `CancelOrderService` and `ChangeShippingService` can have separate tests and transaction concerns. If a service has one implementation and callers do not need a distinct port, a concrete class is sufficient.
+Three practical guidelines keep application services focused as a codebase grows:
 
-Request validation checks required fields and formats with `@Valid`. The use case checks whether the requested order exists and invokes the aggregate to enforce transitions such as `verifyNotYetShipped()`. This protects the invariant when a command arrives through an entry point that does not use HTTP validation.
+- **Split by use case, not just by entity**: Once a single `OrderService` accumulates ten constructor dependencies that only one or two methods use, split it into cohesive use-case classes such as `CancelOrderService` and `ChangeShippingService`. Each class has a narrow blast radius and small test fixtures.
+- **Skip ceremonial interfaces**: Do not create a 1:1 `CancelOrderService` interface when there is only one implementation. Introduce an interface only when multiple implementations or a clear architectural port are genuinely needed.
+- **Keep return values minimal**: Return an identifier (`OrderNo`) or a small result DTO rather than exposing the full JPA entity to the presentation layer, which prevents accidental lazy-loading triggers during JSON serialization.
 
-Authorization also has layers. A `SecurityFilterChain` can restrict general URL access. With `@EnableMethodSecurity`, an `AuthorizationManagerBeforeMethodInterceptor` evaluates a `@PreAuthorize` expression before invoking the method. A role check is enough for some decisions. When canceling requires knowing whether the current customer owns the order, a policy such as `CancelPolicy` can evaluate the loaded order and the actor together. [Spring Security method security](https://docs.spring.io/spring-security/reference/6.5/servlet/authorization/method-security.html)
+Validation and authorization also work best in layers. Use `@Valid` at the presentation boundary to reject missing fields and malformed formats in one pass. Inside the application and domain layers, verify record existence and state transitions (`verifyNotYetShipped()`) so invariants still hold when a command arrives from a message listener or batch job instead of HTTP. For authorization, let `SecurityFilterChain` enforce URL-level access and `@EnableMethodSecurity` handle role checks—Spring Security 6 evaluates `@PreAuthorize` expressions via `AuthorizationManagerBeforeMethodInterceptor` before entering the method and throws `AccessDeniedException` on failure. When permission depends on domain state, such as confirming that the requester actually owns the order, delegate to a domain policy like `CancelPolicy`. [Spring Security method security](https://docs.spring.io/spring-security/reference/6.5/servlet/authorization/method-security.html)
 
 ```kotlin
 // com/example/shop/order/application/CancelOrderService.kt
@@ -81,7 +84,7 @@ class CancelOrderService(
 
 ## Use a domain service for rules that span objects
 
-Discount calculation can need order lines, coupons, and a member grade. If the rule has no natural owner among the involved objects, I give it a stateless domain service. The objects needed for the calculation arrive as parameters, and the service expresses the discount in domain terms.
+Some business rules do not belong naturally to a single aggregate. Calculating a checkout discount requires `OrderLine` items, applied `Coupon`s, and the customer's `MemberGrade` at the same time. Forcing that formula into `Order` or `Coupon` creates awkward cross-aggregate dependencies. Instead, extract a **stateless domain service** that receives the required domain objects as parameters and performs the pure domain calculation.
 
 ```kotlin
 // com/example/shop/order/domain/DiscountCalculationService.kt
@@ -106,9 +109,9 @@ class DiscountCalculationService {
 }
 ```
 
-The order can accept the service as a parameter, as in `order.calculateAmounts(discountCalculationService, member.grade)`. The entity remains independent of Spring bean injection.
+Notice how the aggregate collaborates with the service: the application service loads the inputs and calls `order.calculateAmounts(discountCalculationService, member.grade)` rather than injecting a Spring bean into the `Order` entity. Passing the domain service as a method parameter keeps entities free of framework wiring and trivial to instantiate in unit tests.
 
-A payment refund needs an external adapter. The domain-facing `RefundService` expresses the operation that the shop needs. `PgRefundService` implements that interface in the infrastructure package by calling the payment provider. The dependency points toward the interface. An application test can supply a stub through the same contract.
+Domain services also model external system interactions through the dependency inversion principle (DIP). Payment refunds belong to the order domain vocabulary, so `RefundService` lives in `com.example.shop.order.domain`, while `PgRefundService` implements it in `com.example.shop.order.infra` using `PgHttpClient`. Swapping payment gateways or injecting an in-memory stub in tests leaves both domain and application code untouched.
 
 ```kotlin
 // com/example/shop/order/domain/RefundService.kt
@@ -145,14 +148,23 @@ class PgRefundService(
 | Data access | Loads and saves relevant roots | Typically accepts the domain objects needed for the operation |
 | Examples | `CancelOrderService`, `ChangeShippingService` | `DiscountCalculationService`, `RefundService` |
 
-Spring's `TransactionInterceptor` handles calls that go through the transactional proxy and delegates resource management to the selected transaction manager. I place the transaction boundary at the application operation because that is where I can see which changes must succeed together. A self-invocation that bypasses the proxy does not get that advice. [Spring declarative transactions](https://docs.spring.io/spring-framework/reference/6.2/data-access/transaction/declarative/annotations.html)
+Spring's `TransactionInterceptor` AOP proxy intercepts calls entering the `@Transactional` method, acquires a database connection and persistence context, and commits or rolls back when the method exits. Because atomicity belongs to the user-facing use case, transaction boundaries belong on the application service rather than inside a domain service. Keep in mind that internal self-invocation within the same class bypasses the Spring proxy and ignores `@Transactional` entirely.
+
+**When not to introduce a domain service**: Do not pull single-aggregate rules like `order.cancel()` or `order.changeShippingInfo()` out into a domain service—doing so strips behavior out of entities and recreates an anemic domain model. Likewise, avoid mechanically layering an application service, a domain service, and a 1:1 interface on top of simple CRUD pass-throughs. Reach for a domain service only when a business rule genuinely spans multiple aggregates or needs a DIP port to an external system.
 
 ## Check transaction duration and service state
 
-> The cancellation excerpt calls the payment provider inline to show the boundary problem. A slow payment call can keep the SQL transaction open and a HikariCP connection occupied. A remote refund also cannot roll back with the local database.
+> Calling an external HTTP API synchronously inside `@Transactional` ties database connection hold time directly to remote network latency. In `CancelOrderService.cancel()`, a slow payment gateway holds a HikariCP connection open until it responds, and a remote refund cannot roll back if the local database commit subsequently fails.
 {: .prompt-warning }
 
-- For a refund that must survive a process restart, store a durable handoff in the order transaction and process it afterward. See the [domain events and async processing example](/en/posts/ddd-domain-events-and-async-processing/).
-- Keep request-specific calculations in local variables. A mutable property on a singleton domain service is shared across concurrent calls.
-- If application services start injecting each other to reuse rules, move the shared policy into the object that owns it or a domain service. Check which caller owns the transaction.
-- Test permission and state separately. A user can have the right role and still lack permission to cancel a specific order, and an authorized user can still be too late to cancel.
+Three production pitfalls show up repeatedly in service layers:
+1. **Database connections held across network I/O**: Under high traffic, synchronous PG calls inside a transaction quickly exhaust the HikariCP pool. Commit the order cancellation first, then trigger the refund asynchronously via domain events or a Transactional Outbox with a compensating action if the external call fails—see the [domain events and async processing example](/en/posts/ddd-domain-events-and-async-processing/).
+2. **Mutable state inside singleton domain services**: Spring beans are singletons by default. Declaring a `var` property on a domain service causes concurrent threads to overwrite each other's intermediate calculation state. Keep domain services strictly stateless and hold intermediate values in local variables.
+3. **Application services injecting each other**: Reusing logic by injecting one application service into another invites circular dependencies and unpredictable transaction propagation. Move any shared business rule down into an aggregate method or a stateless domain service instead.
+
+- [ ] Confirm no `@Transactional` application method makes synchronous external HTTP calls that hold database connections open.
+- [ ] Verify every domain service is strictly stateless with no mutable (`var`) properties shared across requests.
+- [ ] Move shared rules into aggregates or domain services instead of letting application services inject one another.
+- [ ] Test role-based authorization (`@PreAuthorize`), ownership policy (`CancelPolicy`), and aggregate state rules (`verifyNotYetShipped()`) independently.
+
+{% linkpreview "https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/annotations.html" %}

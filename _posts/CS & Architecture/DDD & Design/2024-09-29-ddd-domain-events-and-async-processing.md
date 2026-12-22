@@ -169,6 +169,10 @@ class OrderCanceledEventHandler(
 }
 ```
 
+**언제 Transactional Outbox까지 도입하지 말아야 하는가**: 알림 발송, 캐시 무효화, 조회용 통계 갱신처럼 프로세스 장애 시 일부 유실을 허용하거나 재계산으로 복구할 수 있는 후속 작업에 Outbox 테이블·포워더·오프셋 관리까지 붙이면 스키마와 운영 부담만 커집니다. 이런 구간은 커스텀 스레드 풀을 둔 `AFTER_COMMIT` + `@Async`로 가볍게 처리하고, 결제·환불·정산처럼 유실이 곧 금전 사고로 이어지는 핵심 흐름에만 Outbox를 선택적으로 적용합니다.
+
+## Transactional Outbox 패턴으로 이벤트 저장소와 원자적 커밋 보장하기
+
 반면 환불처럼 유실을 허용할 수 없다면 **이벤트 저장소와 포워더 방식(Transactional Outbox 패턴)**을 적용합니다. 주문 취소와 같은 DB 트랜잭션 안에서 `BEFORE_COMMIT` 핸들러로 `event_entry` 테이블에 이벤트를 함께 저장하고, 별도 `EventForwarder`가 `@Scheduled`로 미전송 오프셋을 폴링해 브로커로 전달하거나 조회 API로 노출합니다.
 
 ```mermaid
@@ -217,3 +221,12 @@ class EventStoreHandler(
 
 > 커스텀 `ThreadPoolTaskExecutor`를 명시하지 않으면 Spring 기본 `SimpleAsyncTaskExecutor`가 요청마다 새 스레드를 생성해 리소스가 고갈될 수 있습니다. 또한 반환값이 `Unit`인 비동기 메서드의 예외는 호출자에게 전파되지 않으므로 `AsyncUncaughtExceptionHandler`와 재시도·DLQ(Dead Letter Queue) 전략을 반드시 함께 설계해야 합니다.
 {: .prompt-warning }
+
+도메인 이벤트와 비동기 후속 처리를 운영에 적용하기 전에 아래 항목을 점검해 보시기 바랍니다.
+
+- [ ] 주문 취소 트랜잭션이 롤백될 때 `AFTER_COMMIT` 핸들러가 실행되지 않고, Outbox `event_entry` 행도 함께 롤백되는지 테스트했는가
+- [ ] `AFTER_COMMIT` 동기 핸들러에서 DB 쓰기가 필요할 때 `Propagation.REQUIRES_NEW`로 새 트랜잭션을 열어 커밋 누락을 막았는가
+- [ ] 포워더 재전송이나 브로커 중복 전달이 발생해도 `eventId`·`orderNumber` 유니크 제약 또는 멱등성 키로 중복 환불이 차단되는가
+- [ ] `@Async` 전용 `ThreadPoolTaskExecutor`의 큐 크기·거부 정책과 `AsyncUncaughtExceptionHandler` 예외 처리를 설정했는가
+
+{% linkpreview "https://docs.spring.io/spring-framework/reference/data-access/transaction/event.html" %}

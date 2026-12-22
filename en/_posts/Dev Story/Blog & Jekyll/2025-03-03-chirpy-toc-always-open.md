@@ -64,7 +64,7 @@ Two mechanisms work together here:
 }
 ```
 
-Because the collapse animation is driven purely by CSS (`max-height: 0`), we do not need to fork Chirpy's JavaScript bundle or override `tocbot.init({ collapseDepth: 6 })`. Overriding `max-height` on `.is-collapsed` keeps every nested list open while preserving `tocbot`'s active-link highlighting and smooth scrolling.
+Because the collapse animation is driven purely by CSS (`max-height: 0`), we do not need to fork Chirpy's JavaScript bundle or override `tocbot.init({ collapseDepth: 6 })`. Changing `tocbot`'s initialization options in a gem-based Chirpy site would force you to pull down the theme's JavaScript source, install its Node.js build toolchain, and rebuild the bundled script on every Chirpy release. Overriding `max-height` on `.is-collapsed` in Sass avoids that entire frontend toolchain while keeping every nested list open and preserving `tocbot`'s active-link highlighting and smooth scrolling.
 
 ### When not to force the TOC open
 
@@ -74,7 +74,13 @@ Keeping the TOC permanently expanded works best when posts have **4–7 `<h2>` s
 
 ## The fix: overriding SCSS the right way
 
-The CSS change itself is three lines, but putting it in the wrong file breaks a gem-based Chirpy site.
+The CSS change itself is three lines, but putting it in the wrong file breaks a gem-based Chirpy site. Comparing the three ways developers usually attempt this makes the trade-offs clear:
+
+| Approach | Maintainability | Theme upgrade impact | Recommended |
+| :--- | :--- | :--- | :---: |
+| Edit `_site/assets/css/` directly | Overwritten on every Jekyll build | Lost immediately | No |
+| Fork Chirpy JS and change `tocbot.init` | Requires maintaining a custom JS bundle | High merge conflict risk on upgrades | No |
+| Override `assets/css/jekyll-theme-chirpy.scss` | Isolates custom rules at the bottom | Cleanly re-imports `main` via `@use` | **Yes** |
 
 ```mermaid
 flowchart TD
@@ -109,7 +115,7 @@ Create `assets/css/jekyll-theme-chirpy.scss` at the project root and keep the em
 ```
 {% endraw %}
 
-> Do not remove the empty `---` Front Matter markers or the `@use 'main...'` block. Without the Front Matter header, Jekyll treats the file as a static asset and never runs Sass on it; without `@use`, you lose the entire Chirpy stylesheet.
+> Do not remove the empty `---` Front Matter markers or the `@use 'main...'` block. Without the Front Matter header, Jekyll treats the file as a static asset and never runs Sass on it; without `@use`, you lose the entire Chirpy stylesheet. Also watch for SCSS entry-point changes during major `jekyll-theme-chirpy` gem upgrades—if upstream renames its Sass partial or `#toc` class hooks, Sass compilation can fail or silently stop matching until you update this override file.
 {: .prompt-warning }
 
 #### 2. Override `.is-collapsed`
@@ -141,7 +147,9 @@ Check two viewports in DevTools:
 1. **Desktop (`>= 1200px`)**: Scroll from the top of a long post all the way to the footer. Every `<h2>` and `<h3>` item stays visible in the right sidebar, and the active heading indicator still tracks your scroll position accurately.
 2. **Mobile and tablet (`390px`–`1024px`)**: Chirpy hides the right sidebar on narrower screens and shows a floating TOC button (`#toc-solo-trigger`) that opens a popup modal. Confirm that the modal still opens and closes cleanly with no layout overlap.
 
-You can also inspect the compiled CSS in `_site/assets/css/jekyll-theme-chirpy.css` after running `JEKYLL_ENV=production bundle exec jekyll build` to confirm your rule appears at the end of the production bundle.
+You can also inspect the compiled CSS in `_site/assets/css/jekyll-theme-chirpy.css` after running `JEKYLL_ENV=production bundle exec jekyll build` to confirm your rule appears at the end of the production bundle. Why check both modes? Look closely at the `@use` block at the top of `jekyll-theme-chirpy.scss`: in development it imports `main`, whereas in production (`JEKYLL_ENV=production`) it imports `main.bundle`. Testing only `jekyll serve` can miss a Sass load-path mismatch that only surfaces in GitHub Actions during deployment.
+
+If your posts also have long sidebar content—such as a Recently Updated panel or an ad unit below the TOC—check that `#toc-wrapper` still scrolls cleanly inside its container height rather than pushing lower sidebar widgets off the bottom of the viewport. Keeping `##` sections focused and avoiding unnecessary `###` nesting keeps the expanded outline readable on a standard laptop screen.
 
 ---
 
@@ -157,3 +165,8 @@ You can also inspect the compiled CSS in `_site/assets/css/jekyll-theme-chirpy.c
 - [ ] `#toc .is-collapsed { max-height: none !important; }` appended at the bottom
 - [ ] Verified in both `jekyll serve` (dev) and `JEKYLL_ENV=production bundle exec jekyll build` (prod)
 - [ ] Checked desktop scroll tracking and mobile TOC popup modal
+
+### References
+
+{% linkpreview "https://tscanlin.github.io/tocbot/" %}
+{% linkpreview "https://github.com/cotes2020/jekyll-theme-chirpy" %}

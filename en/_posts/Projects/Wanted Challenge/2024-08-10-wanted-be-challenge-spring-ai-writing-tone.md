@@ -17,9 +17,13 @@ image:
 
 ## Configuring the model integration
 
-The feature needs two operations. One describes the style found in the user's recent writing. The other applies that description to a draft. I wanted to keep the provider integration, prompt text, and use cases separate. A slow inference request should also leave database connections available for ordinary requests.
+The writing-tone feature splits into two distinct use cases: analyzing a user's recent posts and comments into a reusable tone profile, and rewriting a new draft using that saved profile. Before writing any Spring AI code, I set three design constraints:
 
-I added the Spring AI BOM and the Google GenAI model starter through Gradle.
+1. **No vendor lock-in in the domain**: Switching from Google Gemini to OpenAI, Anthropic, or a local Ollama model should not touch domain or application service code.
+2. **Externalized prompts**: Long system instructions belong in versioned Markdown files rather than Kotlin multiline strings interleaved with service logic.
+3. **Database connection isolation**: A multi-second LLM request must never hold onto a HikariCP database connection while waiting for network I/O.
+
+First, I added the Spring AI BOM and the Google GenAI model starter to `build.gradle.kts` so all Spring AI artifacts stay on a single aligned release line.
 
 ```kotlin
 // build.gradle.kts
@@ -36,7 +40,7 @@ dependencyManagement {
 }
 ```
 
-`optional:file:.env[.properties]` lets the application read local configuration from a properties-style `.env` file. The import is optional so container and CI environments can supply environment variables. The placeholder key in the example is only enough for context initialization. A real model request needs valid credentials and a `GEMINI_MODEL` available to the configured account. Confirm provider availability before deploying the supplied default.
+In `application.yml`, `spring.config.import: optional:file:.env[.properties]` loads local secrets from a properties-formatted `.env` file during development. The `optional:` prefix ensures CI pipelines and containers without a `.env` file fall back cleanly to standard environment variables. I also supplied `dummy-api-key` as a fallback so integration tests can boot the Spring `ApplicationContext` without real credentials. Any live model call still requires a valid `GEMINI_API_KEY` and a `GEMINI_MODEL` enabled for that account.
 
 ```yaml
 # src/main/resources/application.yml
@@ -57,12 +61,14 @@ spring:
 
 ## Keeping providers and prompts out of the domain
 
+Referencing vendor-specific types such as `GoogleGenAiChatModel` or `GoogleGenAiChatOptions` directly inside adapters ties the codebase to one provider. Instead, the domain package declares pure ports (`WritingToneAnalyzer`, `WritingToneGenerator`) and a plain value object (`WritingToneDraft`), while the infrastructure adapters rely exclusively on Spring AI's portable `ChatClient.Builder` and `ChatOptions`.
+
 | Approach | Provider change | Available controls |
 | :--- | :--- | :--- |
-| Provider-specific model and option classes | Modify adapter imports, options, and setup | Full set of supported provider parameters |
-| `ChatClient.Builder` and common `ChatOptions` | Change the starter and configuration when the needed behavior is portable | Common options such as temperature, top-p, and token limit |
+| Provider-specific model and option classes | Modify adapter imports, options, and setup | Full set of provider-specific parameters (e.g., vendor safety filters or caching flags) |
+| `ChatClient.Builder` and common `ChatOptions` | Swap the Gradle starter and `application.yml` keys | Portable options such as `temperature`, `topP`, and `maxTokens` |
 
-The domain defines `WritingToneAnalyzer`, `WritingToneGenerator`, and `WritingToneDraft`. The infrastructure adapter implements each port with `ChatClient.Builder`. This keeps classes such as `GoogleGenAiChatModel` and `GoogleGenAiChatOptions` outside the domain. A provider swap still needs behavioral checks because the same prompt and options can produce different output.
+Unless you genuinely need a vendor-only parameter, sticking to the common abstraction keeps the maintenance surface small. Keep in mind that swapping models still requires behavioral verification: the same prompt and `temperature` can produce noticeably different tone summaries or JSON formatting compliance across providers.
 
 ```kotlin
 // writing/tone/domain/WritingToneDraft.kt
@@ -86,7 +92,7 @@ interface WritingToneGenerator {
 }
 ```
 
-The system prompts live in `src/main/resources/prompts/writing-tone-analyze.md` and `writing-tone-generate.md`. I can review prompt changes as Markdown without mixing them with service control flow. The analysis adapter combines the resource-backed system instructions with the selected writing samples. It requests a text description and treats a missing response as a failure.
+System prompts live in `src/main/resources/prompts/writing-tone-analyze.md` and `writing-tone-generate.md`, injected via Spring's `@Value("classpath:...")` `Resource` binding. Externalizing prompts keeps Kotlin files focused on control flow and makes Git diffs during prompt tuning easy to review independently of code changes. `SpringAiWritingToneAnalyzer` binds the prompt resource at startup, configures moderate creativity (`temperature = 0.7`, `topP = 0.9`), and throws an `IllegalStateException` if the model returns an empty body.
 
 ```kotlin
 // writing/tone/infrastructure/SpringAiWritingToneAnalyzer.kt
@@ -124,7 +130,7 @@ class SpringAiWritingToneAnalyzer(
 
 ## Converting the generated draft into a response
 
-The generated title and body need to arrive as distinct fields. The generator calls `.entity(ArticleWritingForm::class.java)`. Spring AI's `BeanOutputConverter` derives a format from the target type, supplies output instructions, and parses the model response into that type. The example maps Kotlin's `content` property to the JSON key `description` so the response matches its prompt and API contract.
+Unlike tone analysis—which returns free-form prose—the draft rewriting endpoint must return a structured `title` and body so the client can populate separate form inputs. Calling `.entity(ArticleWritingForm::class.java)` on `ChatClient` delegates to Spring AI's `BeanOutputConverter`. Under the hood, `BeanOutputConverter` inspects Jackson annotations on the target class, generates a JSON Schema, appends formatting instructions to the prompt, and deserializes the model's JSON reply directly into `ArticleWritingForm`. Mapping Kotlin's `content` property to the JSON key `description` aligns the schema with both the external prompt template and the REST contract, while the adapter converts the parsed form back into `WritingToneDraft` before crossing the domain boundary.
 
 ```kotlin
 // writing/tone/presentation/request/ArticleWritingForm.kt
@@ -190,11 +196,15 @@ class SpringAiWritingToneGenerator(
 }
 ```
 
-`@JsonPropertyDescription` gives length guidance to the model. Bean Validation and domain checks still need to enforce the actual limits after parsing. A structurally valid response can contain an empty or oversize field. A `maxTokens` budget that cuts the reply short can also leave malformed JSON, especially when the prompt already requests a long body.
+Notice that `SpringAiWritingToneGenerator` overrides sampling options per call (`temperature = 0.9`, `topP = 0.95`, `maxTokens = tokenLimit`) instead of sharing the analyzer's more conservative `0.7` / `0.9` defaults. Style analysis needs consistent, grounded summaries of a user's existing habits, whereas rewriting a draft benefits from slightly more expressive phrasing while staying inside the JSON structure.
+
+Keep in mind that `@JsonPropertyDescription` only guides the model—it does not enforce constraints at runtime. A response that parses cleanly into `ArticleWritingForm` can still contain an empty string or exceed the 255-character title limit. Equally important, setting a tight `maxTokens` budget (such as `tokenLimit = 1000`) can cut the model off mid-JSON before the closing brace, causing `BeanOutputConverter` deserialization to fail. Leave comfortable headroom between the prompt's length target and `maxTokens`.
 
 ## Releasing the connection during inference
 
-A transaction that covers the entire `analyzeWritingTone()` method can hold a HikariCP connection while it waits for the model. Several such requests can make unrelated queries queue. I use `TransactionTemplate` around the two database phases and call the analyzer between them.
+Annotating the entire `analyzeWritingTone()` method with `@Transactional` is one of the easiest ways to bring down a Spring Boot service under AI workloads. While the thread waits several seconds for an external LLM response, it holds onto a borrowed HikariCP database connection. A handful of concurrent tone-analysis requests quickly exhausts the connection pool and stalls unrelated read and write endpoints across the application.
+
+To eliminate connection pinning, I replaced method-level `@Transactional` with two short `TransactionTemplate` blocks and placed the `ChatClient` call strictly between them.
 
 ```mermaid
 flowchart TD
@@ -204,7 +214,7 @@ flowchart TD
     D --> E["Return result"]
 ```
 
-The first phase reads up to ten recent posts and ten recent comments, then returns the user ID and strings. The adapter receives plain data and can run with `open-in-view: false`. The second phase stores the description and creates the response DTO. The generation path similarly reads the latest writing tone in a short transaction before calling its adapter.
+The first transaction fetches at most ten recent articles and ten recent comments, extracts `user.id` and plain text strings, and returns the connection immediately. Extracting plain values inside the transaction is essential when `spring.jpa.open-in-view: false` is enabled, because passing a managed JPA entity outside the block would trigger `LazyInitializationException`. After `writingToneAnalyzer.analyze()` returns, the second short transaction persists `WritingTone` and maps it to `WritingToneResponse`. The generation flow follows the same pattern: read the latest saved tone in a short transaction, release the connection, and then invoke `writingToneGenerator.generate()`.
 
 ```kotlin
 // writing/tone/application/WritingToneCommandService.kt
@@ -278,12 +288,24 @@ A separate `WritingToneQueryService` uses `@Transactional(readOnly = true)` for 
 
 ## Testing failure and resource boundaries
 
-- **Output length.** Give the model an output budget that can hold the JSON and the expected body. Test a truncated response and a valid JSON object with an invalid field.
-- **Persistence scope.** Keep an integration test with a deliberately slow model stub. Check that the model runs outside an active database transaction.
-- **Input size.** Bound the sample query and truncate or reject very long input when needed. The number of rows is only one part of the model's context budget.
-- **Provider configuration.** Isolate test credentials and mock the model for ordinary tests. Run a deliberate integration check against the configured model before changing providers.
+Shipping an LLM-backed endpoint introduces failure modes that ordinary database-backed APIs rarely hit. Three operational boundaries deserve explicit guardrails:
 
-> Treat model output as input at the application boundary. Parsing it into a Kotlin type is useful, and the service still owns validation rules and whether to accept the result.
+- **Output truncation vs. `maxTokens`**: Ensure `maxTokens` leaves enough room for JSON wrapper keys plus the longest allowed body, and define how the service handles a parse failure when the model still truncates output.
+- **OSIV disabled (`open-in-view: false`)**: Keep entity-to-scalar extraction inside the first `TransactionTemplate` block so neither the adapter nor the controller touches lazy associations after the persistence context closes.
+- **Bounded input context**: Capping queries with `PageRequest.of(0, 10, ...)` limits row count, token spend, and latency spikes. If individual articles can be very long, add a character or token ceiling on top of the row limit.
+
+> Warning: Length limits written inside `@JsonPropertyDescription` (255 characters for titles, 2,000 for bodies) are hints to the model, not hard guarantees. Treat every `BeanOutputConverter` result as untrusted input at the application boundary and validate it explicitly before persisting or returning it.
+{: .prompt-warning }
+
+> Isolating LLM network I/O outside database transactions and hiding the model behind domain ports keeps both provider swaps and traffic spikes manageable.
 {: .prompt-tip }
 
+Before deploying this feature to production, verify four checks:
+
+- [ ] Confirm `maxTokens` comfortably covers the JSON schema and maximum requested text length, and test how your handler responds to truncated JSON.
+- [ ] Run an integration test with a deliberately slow model stub to verify that no database transaction or HikariCP connection stays open during inference.
+- [ ] Assert that application-level validation rejects blank or oversize fields even when `BeanOutputConverter` parses valid JSON.
+- [ ] Mock the model ports in regular CI tests and run a targeted live-model verification suite whenever changing providers or model versions.
+
 {% linkpreview "https://docs.spring.io/spring-ai/reference/api/chatclient.html" %}
+{% linkpreview "https://docs.spring.io/spring-ai/reference/api/structured-output-converter.html" %}

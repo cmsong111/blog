@@ -17,9 +17,13 @@ image:
 
 ## 도입 배경과 Spring AI 연동 설정
 
-사용자의 최근 게시글과 댓글을 분석해 말투 프로필을 저장하고, 새 글을 해당 말투로 변환해 주는 기능을 설계했습니다. 핵심 목표는 세 가지입니다. 프로바이더 교체 시 코드 수정이 없을 것, 프롬프트를 코드와 분리할 것, 그리고 긴 LLM 호출이 DB 커넥션을 점유하지 않을 것입니다.
+사용자의 최근 게시글과 댓글을 분석해 말투 프로필을 저장하고, 새 초안을 해당 말투로 변환해 주는 기능을 설계했습니다. 구현을 시작하기 전에 세 가지 구조적 원칙을 먼저 고정했습니다.
 
-먼저 `build.gradle.kts`에 Spring AI BOM과 Google GenAI 스타터를 추가합니다.
+1. **벤더 비종속성**: Gemini 대신 OpenAI나 Anthropic, 로컬 Ollama로 프로바이더를 교체하더라도 도메인·서비스 코드를 건드리지 않을 것
+2. **프롬프트와 로직의 분리**: 긴 한국어 시스템 프롬프트를 Kotlin 멀티라인 문자열에 섞지 않고 외부 마크다운 파일로 관리할 것
+3. **DB 커넥션 격리**: 응답에 수 초 이상 걸리는 외부 LLM API 호출 동안 HikariCP 커넥션을 점유하지 않을 것
+
+먼저 `build.gradle.kts`에 Spring AI BOM과 Google GenAI 스타터를 추가합니다. BOM으로 버전을 일괄 관리하면 Spring AI 모듈 간 버전 불일치를 예방할 수 있습니다.
 
 ```kotlin
 // build.gradle.kts
@@ -36,7 +40,7 @@ dependencyManagement {
 }
 ```
 
-`application.yml`에서는 `spring.config.import: optional:file:.env[.properties]`로 루트 `.env`를 자동 로드합니다. `optional:` 덕분에 `.env`가 없는 CI나 컨테이너 환경에서도 환경 변수로 자연스럽게 폴백됩니다. 기본 모델은 `gemini-3.8-flash`로 지정하고, API 키 기본값(`dummy-api-key`)을 두어 테스트 컨텍스트 기동 실패를 막았습니다.
+`application.yml`에서는 `spring.config.import: optional:file:.env[.properties]`로 프로젝트 루트의 `.env`를 자동 로드합니다. `optional:` 접두사 덕분에 `.env` 파일이 없는 CI나 Docker 컨테이너 환경에서는 오류 없이 OS 환경 변수로 자연스럽게 폴백됩니다. 기본 모델은 `gemini-3.8-flash`로 지정하고, API 키 기본값(`dummy-api-key`)을 두어 실제 키 없이도 통합 테스트의 Spring 컨텍스트가 정상 기동되도록 했습니다. 물론 실제 모델 호출을 실행할 때는 유효한 `GEMINI_API_KEY`와 해당 계정에서 접근 가능한 `GEMINI_MODEL`을 반드시 주입해야 합니다.
 
 ```yaml
 # src/main/resources/application.yml
@@ -64,7 +68,7 @@ spring:
 | 프로바이더 교체 | 어댑터 코드 및 import 수정 필요 | 의존성 스타터와 `application.yml`만 교체 |
 | 옵션 제어 범위 | 벤더 특화 파라미터 세부 제어 가능 | `temperature`, `topP`, `maxTokens` 등 공통 옵션 |
 
-벤더 고유 기능이 꼭 필요하지 않다면 공통 추상화를 유지하는 편이 유지보수에 유리합니다. 도메인 모델 역시 웹 DTO나 Spring AI에 의존하지 않도록 `WritingToneDraft`로 분리했습니다.
+벤더 고유 기능(예: 특정 모델의 컨텍스트 캐싱 파라미터나 전용 안전 필터 옵션)이 반드시 필요한 상황이 아니라면 공통 추상화를 유지하는 편이 유지보수에 유리합니다. 다만 프로바이더를 바꾸면 동일한 프롬프트와 `temperature` 값에서도 응답 스타일과 JSON 준수율이 달라질 수 있으므로, 교체 시에는 프롬프트 회귀 검증을 함께 거쳐야 합니다. 도메인 모델 역시 웹 요청 DTO나 Spring AI 타입에 의존하지 않도록 순수 값 객체 `WritingToneDraft`로 분리했습니다.
 
 ```kotlin
 // writing/tone/domain/WritingToneDraft.kt
@@ -280,11 +284,24 @@ class WritingToneCommandService(
 
 ## 실무 적용 시 주의사항과 정리
 
-- **`maxTokens`로 인한 JSON 잘림**: `tokenLimit = 1000`처럼 출력 토큰을 제한할 때 응답이 중간에 잘리면 `BeanOutputConverter` 역직렬화가 실패합니다. 프롬프트의 글자 수 지침과 `maxTokens` 사이에 여유를 두어야 합니다.
-- **OSIV 비활성화(`open-in-view: false`) 주의**: 트랜잭션 밖으로 JPA 엔티티를 넘겨 지연 로딩 필드에 접근하면 예외가 발생합니다. 첫 번째 트랜잭션 안에서 필요한 `user.id`와 문자열만 추출해 반환해야 안전합니다.
-- **입력 컨텍스트 상한 제어**: `PageRequest.of(0, 10, ...)`처럼 최근 글·댓글 개수를 제한해 토큰 비용과 지연 시간 폭증을 방지했습니다.
+LLM 연동 기능을 운영 환경에 올릴 때는 일반 CRUD API와 다른 실패 지점을 미리 방어해야 합니다.
+
+- **`maxTokens`로 인한 JSON 잘림**: `tokenLimit = 1000`처럼 출력 토큰 상한을 좁게 잡으면 모델이 닫는 중괄호(`}`)를 출력하기 전에 응답이 잘려 `BeanOutputConverter` 역직렬화가 실패합니다. 프롬프트의 글자 수 지침과 `maxTokens` 사이에 충분한 여유를 두고, 파싱 실패 시 재시도나 폴백 에러 응답을 정의해야 합니다.
+- **OSIV 비활성화(`open-in-view: false`)와 DTO 평탄화**: 트랜잭션 밖으로 JPA 엔티티를 그대로 넘겨 지연 로딩 필드에 접근하면 `LazyInitializationException`이 발생합니다. 첫 번째 `TransactionTemplate` 블록 안에서 필요한 `user.id`와 순수 문자열 리스트만 추출해 반환해야 안전합니다.
+- **입력 컨텍스트 상한 제어**: `PageRequest.of(0, 10, ...)`으로 최근 게시글·댓글 개수를 제한해 토큰 비용과 지연 시간 폭증을 방지했습니다. 게시글 본문이 매우 긴 서비스라면 행 수 제한과 함께 총 글자 수 트리밍도 병행하는 편이 안전합니다.
+
+> 주의: `@JsonPropertyDescription`에 기재한 길이 제한(제목 255자, 본문 2,000자)은 모델에 전달하는 힌트일 뿐 강제 제약이 아닙니다. `BeanOutputConverter` 역직렬화가 성공하더라도 빈 문자열이나 길이 초과 응답이 돌아올 수 있으므로, 애플리케이션 경계에서 별도 검증을 반드시 수행해야 합니다.
+{: .prompt-warning }
 
 > 외부 LLM 호출을 트랜잭션 밖으로 격리하고 도메인 포트로 벤더 의존성을 차단해 두면, 모델 교체와 트래픽 증가 모두에 유연하게 대응할 수 있습니다.
 {: .prompt-tip }
 
+배포 전 점검할 체크리스트는 다음과 같습니다.
+
+- [ ] `maxTokens` 상한이 프롬프트가 요구하는 최대 JSON 응답 길이를 충분히 수용하는지, 잘린 JSON에서 예외 처리가 동작하는지 확인
+- [ ] 의도적으로 지연을 준 모델 스텁(Stub)을 연결해 LLM 호출 중 활성 DB 트랜잭션·HikariCP 커넥션이 점유되지 않는지 확인
+- [ ] `BeanOutputConverter` 파싱 이후 빈 필드나 길이 초과 응답을 애플리케이션 검증 로직이 걸러내는지 확인
+- [ ] CI·로컬 테스트에서는 모델 어댑터를 모킹하고, 프로바이더·모델 변경 시에만 실제 API 통합 검증을 별도 실행
+
 {% linkpreview "https://docs.spring.io/spring-ai/reference/api/chatclient.html" %}
+{% linkpreview "https://docs.spring.io/spring-ai/reference/api/structured-output-converter.html" %}

@@ -146,9 +146,23 @@ server:
 2. **Graceful Shutdown (`graceful`, `30s`)**: 배포 시 `SIGTERM`을 받으면 신규 요청을 차단하고 진행 중인 트랜잭션을 최대 30초간 안전하게 마무리합니다.
 3. **OSIV 비활성화 (`open-in-view: false`)**: 응답 직렬화까지 DB 커넥션을 점유해 HikariCP가 고갈되는 현상을 막고, `default_batch_fetch_size: 100`으로 N+1을 완화했습니다. 트랜잭션 밖 지연 로딩 시 `LazyInitializationException`이 발생하므로 `QueryService` 내부에서 DTO 변환까지 완료합니다.
 
+> **운영 전환 전 주의사항**
+> - **H2 호환 모드의 한계**: 로컬·테스트의 H2 `MODE=PostgreSQL`은 인덱스 동작, 락 격리 수준, 방언별 쿼리 계획을 완전히 재현하지 못합니다. 락·쿼리 검증은 반드시 Docker Compose의 PostgreSQL 17에서 다시 확인해야 합니다.
+> - **Virtual Threads 피닝과 OSIV**: Java 21에서 `synchronized` 블록 내부 블로킹 I/O는 캐리어 스레드 피닝을 유발할 수 있으므로 `ReentrantLock`으로 대체하고, `open-in-view: false` 환경에서는 지연 로딩 컬렉션을 서비스 트랜잭션 안에서 DTO로 변환해야 합니다.
+{: .prompt-warning }
+
 ## 마치며
 
-요구사항을 도메인 경계와 운영 제약으로 정리한 뒤 3계층 CQRS 라이트, `BaseTimeEntity`와 명시적 이벤트 발행, Virtual Threads·Graceful Shutdown·OSIV 비활성화로 기본 골격을 세웠습니다. 전체 소스와 템플릿은 아래 저장소에서 확인할 수 있습니다.
+요구사항을 도메인 경계와 운영 제약으로 정리한 뒤 3계층 CQRS 라이트, `BaseTimeEntity`와 명시적 이벤트 발행, Virtual Threads·Graceful Shutdown·OSIV 비활성화로 기본 골격을 세웠습니다. 첫 배포 전에는 아래 항목을 점검합니다.
+
+- [ ] `QueryService`의 `readOnly = true` 트랜잭션 경계와 `CommandService`의 쓰기 트랜잭션에서 `BaseTimeEntity` 감사 시각이 기대대로 갱신되는지 확인
+- [ ] 락·인덱스·방언 동작에 의존하는 통합 테스트를 H2가 아닌 PostgreSQL 17 컨테이너에서 재검증
+- [ ] `open-in-view: false` 상태에서 목록·상세 응답 직렬화 시 `LazyInitializationException`이 발생하지 않고 배치 페치가 동작하는지 확인
+- [ ] 운영 프로필에서 Actuator 관리 포트(`8081`) 헬스 프로브 응답과 Swagger 비활성화 상태를 검증
+
+전체 소스와 템플릿, 도메인 이벤트 참고 문서는 아래에서 확인할 수 있습니다.
+
+{% linkpreview "https://docs.spring.io/spring-data/jpa/reference/repositories/core-domain-events.html" %}
 
 {% linkpreview "https://github.com/dev-mentoring/template" %}
 

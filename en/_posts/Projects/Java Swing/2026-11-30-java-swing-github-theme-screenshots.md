@@ -18,7 +18,7 @@ The Explore gallery in the Restaurant Information System (RSIS) seeds a temporar
 ./gradlew exploreGallery componentGallery
 ```
 
-`exploreGallery` writes `explore-light.png` and `explore-dark.png` to `build/screen-gallery/`. I use those files to show the full layout. When the focus is on individual buttons, filters, or their states, I use `light.png` and `dark.png` from `componentGallery` in `build/component-gallery/`. Both Gradle tasks set `java.awt.headless=true` and run from the test source set. [RSIS Gradle tasks](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/build.gradle#L95-L113)
+`exploreGallery` writes `explore-light.png` and `explore-dark.png` to `build/screen-gallery/`. I use those files whenever a README or pull request needs to show the full search workflow and split-pane balance. When the review focuses on individual buttons, filter chips, or hover and disabled states, I use `light.png` and `dark.png` from `componentGallery` in `build/component-gallery/`. Both Gradle tasks run from the test source set with `java.awt.headless=true`, so they execute on Linux CI runners without an X11 display server or virtual framebuffer. Separating the two tasks also keeps feedback fast: tweaking button padding only requires re-rendering the component sheet instead of seeding and drawing the entire screen. [RSIS Gradle tasks](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/build.gradle#L95-L113)
 
 ![RSIS Explore in light mode with district filters and restaurant search results](/assets/images/2026-11-30/rsis-explore-light.png)
 _Figure 1. The light Explore screenshot at 1,440 by 920 pixels._
@@ -28,11 +28,11 @@ _Figure 2. The dark capture keeps the search results, selection, and dimensions 
 
 ## Paint a panel into a PNG without a window
 
-The gallery builds the screen inside a standalone `JPanel`. I set the panel's size, lay out each child container, then pass the `BufferedImage` graphics context to `printAll()`. Setting the outer size gives the layout managers room to assign positions and dimensions to the children. If you skip layout, a label or nested panel can still have a width of zero when you paint it.
+Capturing a live desktop window works once, but it breaks down in CI or whenever your desktop theme, DPI scaling, or window decorations differ from the last run. Instead, the gallery builds the screen inside a standalone `JPanel` without creating any top-level `JFrame`. I set the outer panel's exact size, walk down the container tree calling `doLayout()` on each child container, and then paint the hierarchy into a `BufferedImage` with `printAll()`. Calling `setSize()` gives layout managers bounds to work with; walking every nested container ensures labels, scroll panes, and split panes don't remain stuck at `0×0` pixels when painted.
 
-Run Swing setup, layout, and painting on the event dispatch thread (EDT). The gallery applies the palette before creating any components. It builds the screen in one EDT call, then paints it in another so the map panel has time to switch to its no-API-key state. Two layout passes let the labels wrap and the split pane settle at the capture width. [RSIS capture sequence](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/test/java/org/example/rsis/dev/ExploreScreenGallery.java#L103-L150) · [Java 17 Component.printAll](https://docs.oracle.com/en/java/javase/17/docs/api/java.desktop/java/awt/Component.html#printAll(java.awt.Graphics))
+All Swing setup, layout, and painting must run on the Event Dispatch Thread (EDT), even in headless mode. The gallery installs the target palette before constructing any components. It builds the screen in one EDT block and paints it in a second pass so asynchronous placeholders—such as the map panel's no-API-key fallback—settle first. Running two layout passes lets wrapped labels and the split pane converge at the exact capture width. [RSIS capture sequence](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/test/java/org/example/rsis/dev/ExploreScreenGallery.java#L103-L150) · [Java 17 Component.printAll](https://docs.oracle.com/en/java/javase/17/docs/api/java.desktop/java/awt/Component.html#printAll(java.awt.Graphics))
 
-Save this Java 17 example as `PanelCapture.java`. It writes two PNGs of the same welcome label on light and dark backgrounds. If your panel contains nested containers, call `doLayout()` on each of them as the RSIS gallery does.
+Save this standalone Java 17 example as `PanelCapture.java` and run it with `-Djava.awt.headless=true` to verify headless PNG export on your machine. It renders a single centered label on light and dark backgrounds into two PNG files without opening a window. When your own screen uses nested panels, apply `doLayout()` recursively down the container tree just like the RSIS gallery does.
 
 ```java
 import java.awt.*;
@@ -80,9 +80,12 @@ class PanelCapture {
 java -Djava.awt.headless=true PanelCapture.java
 ```
 
+> Under `-Djava.awt.headless=true`, instantiating a top-level `JFrame` or `JDialog` immediately throws `HeadlessException`, so headless capture must stay strictly within a detached `JPanel` tree. Skipping recursive `doLayout()` on nested containers leaves inner panels at `0×0` and produces blank patches in the PNG. Likewise, pasting an image URL uploaded to a private repository issue into a public README breaks the image for external readers.
+{: .prompt-warning }
+
 ## Select the image in GitHub Markdown
 
-Put both PNGs in `screenshots/` next to the README. A `<picture>` element lets you give the dark image a media condition in `<source>`. When that condition doesn't match, `<img>` provides the light image. Use an `alt` description that works for both files, such as the filters and results shown here. [GitHub's light and dark image guide](https://github.blog/developer-skills/github/how-to-make-your-images-in-markdown-on-github-adjust-for-dark-mode-and-light-mode/) · [GitHub README relative path rules](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-readmes#relative-links-and-image-paths-in-markdown-files)
+GitHub deprecated its older `#gh-dark-mode-only` and `#gh-light-mode-only` URL fragments in favor of the standard HTML `<picture>` element. Putting both PNGs in a `screenshots/` folder next to `README.md` lets you reference them with relative paths that stay tied to the branch or tag being viewed. Inside `<picture>`, `<source media="(prefers-color-scheme: dark)">` points to the dark PNG, and the fallback `<img>` serves the light PNG whenever the media query doesn't match. Write one `alt` attribute that describes the actual content visible in both modes, such as the district filters and restaurant list. [GitHub's light and dark image guide](https://github.blog/developer-skills/github/how-to-make-your-images-in-markdown-on-github-adjust-for-dark-mode-and-light-mode/) · [GitHub README relative path rules](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-readmes#relative-links-and-image-paths-in-markdown-files)
 
 ```html
 <picture>
@@ -93,11 +96,13 @@ Put both PNGs in `screenshots/` next to the README. A `<picture>` element lets y
 </picture>
 ```
 
-For PNGs attached to an issue or pull request, copy the URLs GitHub inserts in the editor. Put the dark URL in `srcset` and the light URL in `src`. Before reusing a private repository attachment in a public document, check whether the intended reader can open it. [GitHub file attachment documentation](https://docs.github.com/en/get-started/writing-on-github/working-with-advanced-formatting/attaching-files)
+For PNGs attached to an issue or pull request, copy the URLs GitHub inserts in the editor, placing the dark URL in `srcset` and the light URL in `src`. Both hosting options have trade-offs: committing PNGs into the repository keeps images versioned alongside the code and guaranteed to load on every branch, at the cost of adding binary blobs to Git history; hosting via issue attachments keeps the repository lean, but requires checking visibility permissions if the original issue lives in a private repository. [GitHub file attachment documentation](https://docs.github.com/en/get-started/writing-on-github/working-with-advanced-formatting/attaching-files)
 
-RSIS chooses its palette at startup. On GitHub, changing the page appearance swaps between PNGs you already saved. You can check that behavior with the Swing app closed.
+RSIS chooses its palette once at startup, whereas GitHub swaps between the two pre-rendered PNGs whenever the viewer toggles GitHub's own appearance setting or switches OS-level dark mode. Because the browser handles `<source media="(prefers-color-scheme: dark)">` directly, you can verify the `<picture>` markup in GitHub's preview tab even with the Swing app closed.
 
 ## Choose what a screenshot can verify
+
+Headless panel rendering is fast and deterministic, which makes it ideal for CI checks and README previews. Its trade-off is that a detached `JPanel` doesn't have an OS window frame, active keyboard focus owner, or heavyweight popup windows. Knowing where headless capture stops saves time when deciding which method to use:
 
 | What I need to show | Capture method |
 | --- | --- |
@@ -105,11 +110,14 @@ RSIS chooses its palette at startup. On GitHub, changing the page appearance swa
 | Native window decoration, live focus, or a popup opening | Screenshot or recording from the desktop app |
 | A direct comparison of the two palettes | Side-by-side screenshots in the article |
 
-If the point is to show a popup opening or focus moving from a filter to a result, capture a running app. For a README image pair, preview the Markdown on GitHub, then switch the page between light and dark. When an image fails to load, open its URL directly first. That tells you whether the path or permissions are the problem before you touch the media query.
+If the goal is to demonstrate a dropdown menu opening, a hover tooltip, or a focus ring moving from a filter chip to a search result, launch the real desktop app and capture it live—a headless `JPanel` never receives native OS focus events. For a README image pair, preview the Markdown on GitHub and toggle your account appearance between light and dark. When an image fails to appear, open its raw file URL directly before touching the `<source>` media query—that immediately separates broken relative paths or repository visibility issues from HTML syntax mistakes. Also verify the PNG dimensions with a quick viewer check so both themes align cleanly when GitHub swaps them without causing layout jumps.
 
 ## Check both themes before sharing
 
-- [ ] Capture both images with the same data, viewport, and selection.
-- [ ] Check that the intended reader can open the light and dark PNGs.
-- [ ] Switch themes on the rendered GitHub page and check that the image changes.
-- [ ] Write alt text that describes the screen shown in both PNGs.
+- [ ] Capture both images with the same seed data, viewport (`1,440 × 920`), and selected restaurant.
+- [ ] Verify that recursive `doLayout()` ran cleanly and no nested panel rendered blank or clipped.
+- [ ] Check that the intended reader can open both URLs and that `<img>` displays the light PNG as a fallback.
+- [ ] Toggle light and dark appearance on the rendered GitHub page to confirm the image swaps and the `alt` text fits both views.
+
+{% linkpreview "https://docs.oracle.com/en/java/javase/17/docs/api/java.desktop/java/awt/Component.html" %}
+{% linkpreview "https://github.blog/developer-skills/github/how-to-make-your-images-in-markdown-on-github-adjust-for-dark-mode-and-light-mode/" %}

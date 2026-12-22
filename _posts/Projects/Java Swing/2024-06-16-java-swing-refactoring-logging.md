@@ -42,9 +42,7 @@ SLF4J 1.7까지는 클래스패스에서 `org.slf4j.impl.StaticLoggerBinder` 클
 flowchart TD
     App["애플리케이션 코드<br/>(LoggerFactory.getLogger)"] --> API["SLF4J API<br/>(slf4j-api 2.x)"]
     API -->|"ServiceLoader 탐색<br/>(SLF4JServiceProvider)"| LB["Logback Classic<br/>(logback-classic 1.5.x)"]
-    API -.->|"구현체 교체 가능"| L4J["Log4j 2 Binding<br/>(log4j-slf4j2-impl)"]
-    API -.->|"구현체 교체 가능"| JUL["JDK Logging Binding<br/>(slf4j-jdk14)"]
-
+    API -.->|"구현체 교체 가능"| Other["대체 바인딩<br/>(Log4j 2 / JUL)"]
     LB --> Console["ConsoleAppender<br/>(개발용 컬러 출력)"]
     LB --> File["RollingFileAppender<br/>(일자·용량별 파일 보관)"]
 ```
@@ -202,9 +200,15 @@ _그림 2. 5단계 로그 레벨별로 색상을 구분해 출력한 콘솔 로�
 - `<root level="TRACE">`를 전역으로 켜 두면 프로젝트 코드뿐 아니라 Retrofit, OkHttp, Netty 같은 외부 라이브러리의 패킷·내부 상태 로그까지 폭주해 디스크와 CPU를 빠르게 소모합니다.
 - 위 `logback.xml` 예시처럼 `<root level="INFO">`를 기본으로 두고, **내 애플리케이션 패키지(`<logger name="com.example.swing" level="DEBUG" />`)만 선택적으로 낮추는 것**이 안전합니다.
 
+> `<root level="TRACE">`나 `<root level="DEBUG">`를 전역으로 남겨 둔 채 배포하면, 외부 HTTP 클라이언트와 직렬화 라이브러리의 내부 로그가 디스크를 빠르게 채우고 Swing EDT에서 동기 파일 쓰기 대기가 늘어 UI가 버벅거릴 수 있습니다. 또한 클래스패스에 SLF4J 구현체가 두 개 이상 섞이면 의도한 `logback.xml`이 무시될 수 있습니다.
+{: .prompt-warning }
+
 ### 3. 다중 SLF4J 바인딩 충돌 해결
 - 외부 라이브러리가 `slf4j-simple`이나 `slf4j-reload4j` 같은 다른 구현체를 전이 의존성으로 끌어오면 기동 시 `SLF4J: Class path contains multiple SLF4J providers` 경고가 출력되며 의도하지 않은 바인딩이 선택될 수 있습니다.
 - 이 경우 의존성 트리(`mvn dependency:tree` 또는 `./gradlew dependencies`)로 충돌 JAR를 찾아 `<exclusions>` / `exclude`로 제거해 단일 구현체(`logback-classic`)만 남겨야 합니다.
+
+### 4. Logback 선택의 트레이드오프
+- 단일 데스크톱 Swing 앱에서는 Spring Boot 생태계와 설정 문법이 같고 의존성이 단순한 Logback이 가장 부담이 적습니다. 반면 초당 수만 건의 로그를 비동기 링 버퍼로 처리해야 하는 고처리량 서버라면 Log4j 2의 `AsyncLogger`가 더 적합합니다. 데스크톱 앱에서 파일 I/O가 EDT를 막는 것이 우려된다면 Logback의 `AsyncAppender`로 파일 출력을 감싸는 절충안을 고려할 수 있습니다.
 
 ---
 
@@ -215,3 +219,13 @@ _그림 2. 5단계 로그 레벨별로 색상을 구분해 출력한 콘솔 로�
 - **코드와 구현체 분리**: SLF4J 2.x 파사드(`ServiceLoader` SPI)를 통해 로깅 구현체 교체에 유연한 구조를 확보했습니다.
 - **환경별 로그 제어**: `<root>`와 패키지별 레벨 분리, 컬러 콘솔 패턴, `SizeAndTimeBasedRollingPolicy`로 개발 가독성과 운영 안정성을 동시에 챙겼습니다.
 - **성능 및 장애 예방**: `{}` 파라미터 바인딩과 지연 평가로 불필요한 문자열 생성을 막고, 단일 바인딩 유지로 클래스패스 충돌을 예방할 수 있습니다.
+
+로깅 구성을 마친 뒤 아래 항목을 점검합니다.
+
+- [ ] 코드베이스에 남아 있던 `System.out.println()` 디버깅 출력을 `Logger` 호출로 치환하고 적절한 레벨을 지정했습니다.
+- [ ] `logback.xml`에서 `<root>`를 `INFO`로 두고 프로젝트 패키지만 선택적으로 `DEBUG`를 활성화했습니다.
+- [ ] `RollingFileAppender`에 `maxFileSize`, `maxHistory`, `totalSizeCap`을 설정해 로그 파일이 무한정 커지지 않게 제한했습니다.
+- [ ] 앱 기동 로그에 `multiple SLF4J providers` 경고가 없는지 확인하고, 워커 스레드와 EDT의 출력이 콘솔과 파일에 모두 기록되는지 검증했습니다.
+
+{% linkpreview "https://www.slf4j.org/manual.html" %}
+{% linkpreview "https://logback.qos.ch/manual/configuration.html" %}

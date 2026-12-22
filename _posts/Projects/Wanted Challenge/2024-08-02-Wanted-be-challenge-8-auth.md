@@ -273,4 +273,13 @@ DB 벤더별 부분 인덱스 없이 H2와 PostgreSQL 모두에서 재가입을 
 > - **세션 무효화**: 탈퇴 시 활성 Refresh Token을 함께 폐기하고, Access Token 즉시 차단이 필요하면 Redis 블랙리스트를 연동합니다.
 {: .prompt-warning }
 
+배포 전 회원·인증 경로에서는 아래 4가지를 함께 점검합니다.
+
+- [ ] 존재하지 않는 이메일과 잘못된 비밀번호 로그인 실패 응답이 동일한 상태 코드·메시지를 반환하는지 확인
+- [ ] 동일 Refresh Token을 2회 사용했을 때 두 번째 요청이 `401`로 거부되는지, 동시 재발급 시 단일 사용 보장이 필요한지 검토
+- [ ] 최대 길이(254자) 이메일로 회원 탈퇴 후 동일 이메일로 재가입하고 기존 게시글 작성자 참조가 유지되는지 검증
+- [ ] 공개 프로필(`GET /api/v1/users/{userId}`) 응답에 전화번호·권한 등 민감 필드가 노출되지 않고 지연 로딩 예외가 없는지 확인
+
+{% linkpreview "https://docs.hibernate.org/orm/6.4/userguide/html_single/Hibernate_User_Guide.html" %}
+
 {% linkpreview "https://github.com/cmsong111/Wanted-PreOnBoarding-Backend-Challenge" %}

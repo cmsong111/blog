@@ -17,9 +17,13 @@ image:
 
 ## Reproduce a stale shipping decision
 
-An operator starts shipping while a customer changes the address for the same order. Both transactions load `PREPARING`. The operator moves the order to `SHIPPED` and commits. The customer still has a Java object in `PREPARING`, so the aggregate's validation passes and the address update can commit after shipment.
+Aggregate invariants that pass every unit test can still break under concurrent requests. A classic race happens when an operator marks an order as shipped at the exact moment the customer updates the shipping address:
 
-An ordinary snapshot read under InnoDB `REPEATABLE READ` or PostgreSQL `READ COMMITTED` does not take a write lock. The [aggregate invariant](/en/posts/ddd-aggregate-root-and-id-reference/) is still useful, but it needs a mechanism to make a decision based on stale state fail. I distinguish a short database transaction from a user-facing edit session before choosing that mechanism.
+1. Thread A (start shipping) and Thread B (change shipping address) both read `Order(state = PREPARING)`.
+2. Thread A transitions the order to `SHIPPED` and commits.
+3. Thread B still holds its in-memory copy in `PREPARING`, passes `verifyNotYetShipped()`, overwrites the shipping address, and commits.
+
+Plain `SELECT` statements under MySQL InnoDB `REPEATABLE READ` (MVCC snapshot reads) or PostgreSQL `READ COMMITTED` do not take row locks. The [aggregate invariant](/en/posts/ddd-aggregate-root-and-id-reference/) still guards single-threaded logic, but without a concurrency control strategy it cannot reject a decision made against stale state. Choosing the right lock starts by separating single-transaction updates from multi-request editing sessions and estimating how often conflicts actually happen.
 
 ```mermaid
 flowchart TD
@@ -39,7 +43,7 @@ flowchart TD
 
 ## Serialize conflicting changes with a write lock
 
-A repository query with `@Lock(LockModeType.PESSIMISTIC_WRITE)` asks the provider to lock rows for a subsequent update. With a compatible dialect, Hibernate issues a query comparable to `SELECT ... WHERE order_number = ? FOR UPDATE`. In the example, the second writer waits for the first transaction. It then sees the changed state or encounters a database-specific lock or serialization failure.
+**Pessimistic locking** acquires an exclusive database row lock as soon as the aggregate is loaded, forcing competing transactions to wait until the holder commits or rolls back. In Spring Data JPA, annotate the query method with `@Lock(LockModeType.PESSIMISTIC_WRITE)`. With a compatible SQL dialect, Hibernate 6 emits `SELECT ... FROM purchase_order WHERE order_number = ? FOR UPDATE`. Use `PESSIMISTIC_WRITE` rather than `PESSIMISTIC_READ` (`FOR SHARE`) whenever both concurrent callers intend to update the row: if two transactions first acquire a shared lock and then try to upgrade to an exclusive lock on commit, they immediately deadlock. With `PESSIMISTIC_WRITE`, once Thread A commits the transition to `SHIPPED`, Thread B unblocks, reads the committed `SHIPPED` state, and fails cleanly inside `verifyNotYetShipped()`.
 
 ```kotlin
 // com/example/shop/order/domain/OrderRepository.kt
@@ -67,11 +71,11 @@ interface OrderRepository : Repository<Order, OrderNo> {
 }
 ```
 
-Taking the same locks in the same order helps prevent deadlocks when a transaction really needs more than one root. A stable ascending ID is one simple convention. I also set a lock timeout appropriate to the database and verify the SQL and actual wait time. The `jakarta.persistence.lock.timeout` hint is not implemented identically by every provider and dialect. In MySQL, database settings such as `innodb_lock_wait_timeout` can affect the outcome. [Spring Data JPA locking](https://docs.spring.io/spring-data/jpa/reference/3.5/jpa/locking.html)
+Preventing **deadlocks** is the primary operational concern with pessimistic locks. If two transactions lock two rows in opposite orders, they enter a circular wait. Whenever a transaction must lock multiple aggregates, enforce a deterministic acquisition order (such as ascending identifier order) and cap wait time with `jakarta.persistence.lock.timeout`. Because `FOR UPDATE WAIT N` support varies by DBMS dialect, verify both the generated SQL and database-level settings such as MySQL's `innodb_lock_wait_timeout` in integration tests. [Spring Data JPA locking](https://docs.spring.io/spring-data/jpa/reference/jpa/locking.html)
 
 ## Reject stale writes with an optimistic version
 
-An entity with `@Version` includes its previously read version in the update condition. The database can update the row only while that version still matches. Hibernate treats a zero-row update as an optimistic conflict. At a Spring boundary, the failure can surface as `ObjectOptimisticLockingFailureException` or another translated optimistic locking exception.
+Acquiring database row locks on low-contention endpoints wastes connection time, and pessimistic locks cannot span two separate HTTP requests (load form, then submit edit). **Optimistic locking** solves both by adding a `@Version` column to the aggregate root. At flush time, Hibernate emits `UPDATE purchase_order SET ..., version = version + 1 WHERE order_number = ? AND version = ?`. If another transaction already incremented the version, the database reports zero affected rows, Hibernate raises `OptimisticLockException`, and Spring translates it to `ObjectOptimisticLockingFailureException`.
 
 ```kotlin
 // com/example/shop/order/domain/Order.kt (excerpt)
@@ -138,13 +142,13 @@ class ChangeShippingService(
 }
 ```
 
-The example sends the expected version from the request so an edit opened in one HTTP request can be checked on a later save. The database version condition still matters because another transaction can commit after the explicit comparison. Handle optimistic exceptions at a boundary that includes flush or commit, where they can actually occur.
+Passing `version` in `ChangeShippingRequest`—much like an HTTP `ETag` and `If-Match` precondition—catches edits based on an older page load before running domain logic, while the database `WHERE version = ?` predicate protects against a race that commits right after `matchVersion()`. Handle `ObjectOptimisticLockingFailureException` outside the `@Transactional` boundary (for example, in a controller advice or thin facade) because JPA only flushes the `UPDATE` at commit time; catching it there lets you map the conflict cleanly to an HTTP `409 Conflict` response carrying the latest order state.
 
-If a change touches a child row without making Hibernate increment the version on `purchase_order`, two actions can each believe the root version is current. A lock with `OPTIMISTIC_FORCE_INCREMENT` can force the root version forward for an operation that needs the entire aggregate to carry one concurrency token. Verify your collection mapping's behavior against real SQL before choosing this mode.
+One subtle trap occurs when an operation updates only a child table (such as `order_line`) without modifying any column on `purchase_order`. By default, Hibernate does not increment the root `@Version` when the root table itself is untouched, letting concurrent child edits slip past version checks. Loading the root with `LockModeType.OPTIMISTIC_FORCE_INCREMENT` forces Hibernate to bump the root `version` on commit, preserving aggregate-wide consistency. Always verify your collection mapping against actual SQL logs.
 
 ## Use an expiring lease for long edit sessions
 
-When a back-office operator opens an edit form, the transaction that served the page can end long before the next request. Holding a database lock for that duration would consume a connection. The offline example gives each editor a token in a `locks` table with a unique `(type, id)` key and an expiration time.
+If a back-office operator opens an order edit screen and takes several minutes to review changes, holding a database transaction open across HTTP requests would exhaust the connection pool. **Offline pessimistic locking** bridges that gap by storing a lease row in a dedicated `locks` table keyed by a composite primary key `(type, id)` along with an `expiration_time` column.
 
 ```kotlin
 // com/example/shop/lock/LockManager.kt
@@ -230,7 +234,7 @@ class SpringLockManager(
 }
 ```
 
-`REQUIRES_NEW` makes lease operations commit independently of the business transaction. The unique key provides an atomic check when concurrent insertions target the same object. The excerpt sketches the lease mechanism. In production, make expired-row replacement atomic as well. A client that read an expired row can otherwise delete a newer lease when the delete predicates only on the resource ID. Guard refresh and release with ownership and expiration, and make the protected write reject a stale token if a lease expires between checking and saving.
+`Propagation.REQUIRES_NEW` commits lock acquisition and release independently of the surrounding business transaction, while the `(type, id)` unique primary key atomically rejects concurrent `INSERT` races. If an outer service transaction later rolls back on a validation error, the lock table state still reflects the actual lease operation cleanly. Because a user can close a browser tab without calling `releaseLock()`, `expiration_time` prevents permanent orphaned locks, and a periodic heartbeat endpoint calling `extendLockExpiration()` keeps active editing sessions alive. In production, make expired-row replacement atomic as well (for example, conditional `DELETE ... WHERE expiration_time <= ?`) so one client cannot delete a newer lease acquired in the meantime, and validate ownership on both refresh and save so an expired token can never overwrite a subsequent editor's changes.
 
 ## Choose by the contention you can tolerate
 
@@ -238,13 +242,17 @@ class SpringLockManager(
 | :--- | :--- | :--- | :--- |
 | Conflict handling | Contenders wait or fail on the database lock | A stale update fails its version check | Only a holder of a valid token may edit |
 | Duration | One short database transaction | One transaction or a version passed across requests | Multiple HTTP requests until release or expiration |
-| Operational risk | Long waits and deadlocks if locks are taken in different orders | Retries under contention. The SQL write can still wait on database locks. | Orphaned or stale leases if expiration and ownership are mishandled |
+| Operational risk | Long waits and deadlocks if locks are taken in different orders | Retries under contention; SQL writes can still wait on row locks | Orphaned or stale leases if expiration and ownership are mishandled |
 | Typical use | Frequent conflicts over inventory or settlement rows | Infrequent order or profile changes | An exclusive back-office editing session |
 
-> A transaction that holds a pessimistic lock should stay short. Avoid network calls while it holds the database connection and row lock.
+> A transaction holding a pessimistic lock ties up both a database row lock and a HikariCP connection. Keep the critical section minimal, exclude external HTTP calls, and set an explicit lock timeout.
 {: .prompt-warning }
 
-- Reproduce the shipping race with two transactions and assert that the stale update fails.
-- Release offline leases when an edit completes and allow them to expire when a browser closes. Renew only a lease the same owner still holds.
-- Retry a transient conflict only when the whole operation can run safely against new state. If the order has shipped, return `409 Conflict` and let the user review the current state.
-- Confirm how lock timeouts and optimistic failures surface to the application, including failures at commit.
+**When not to use pessimistic or offline locks**: Avoid defaulting to `PESSIMISTIC_WRITE` on low-contention endpoints where optimistic `@Version` handles rare conflicts without blocking threads or shrinking connection-pool headroom. In read-heavy flows, row locks turn concurrent requests into a serial queue and magnify tail latency even when two callers rarely touch the same order. Likewise, skip building a `locks` table and heartbeat renewal API for back-office forms if occasional overlapping edits are acceptable and returning `409 Conflict` with a reload prompt is enough. Start with the simplest concurrency control that matches your contention profile and user workflow.
+
+- [ ] Reproduce the concurrent shipping-vs-address race in a two-transaction integration test and verify the stale update fails.
+- [ ] Keep external network I/O out of `PESSIMISTIC_WRITE` transactions and standardize lock acquisition order and timeouts across multi-row updates.
+- [ ] Verify whether child-table edits increment the aggregate root version, and apply `OPTIMISTIC_FORCE_INCREMENT` where aggregate-wide concurrency matters.
+- [ ] Distinguish retryable field conflicts from domain state changes (`409 Conflict`), and pair offline leases with expiration timestamps and heartbeat renewal.
+
+{% linkpreview "https://docs.spring.io/spring-data/jpa/reference/jpa/locking.html" %}

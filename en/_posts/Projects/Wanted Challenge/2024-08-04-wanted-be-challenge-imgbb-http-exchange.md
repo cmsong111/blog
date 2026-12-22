@@ -17,7 +17,9 @@ image:
 
 ## Keeping storage behind a profile-specific interface
 
-Article creation and updates accept multipart attachments. Storing them on a local disk makes scaling out harder because replicas do not automatically share files. Calling ImgBB directly from the article service would also make tests and a future provider change depend on that client.
+Both article creation (`POST /api/v1/articles`) and updates (`PATCH /api/v1/articles/{articleId}`) accept multipart image attachments. Saving uploaded files onto a local container filesystem breaks as soon as you run more than one application instance, because replicas don't share local disks. On the other hand, calling an external storage SDK directly from `ArticleCommandService` tightly couples domain use cases to a single vendor and forces every integration test to deal with credentials or network availability.
+
+To avoid both traps, I introduced a minimal `StorageService` interface and bound different implementations by Spring profile.
 
 ```kotlin
 // common/storage/StorageService.kt
@@ -30,7 +32,7 @@ interface StorageService {
 }
 ```
 
-`StorageService` defines the upload contract. The production and local profiles bind ImgBB. The test profile uses `MockStorage` to return a fixed URL without credentials or a network request.
+Under `prod` and `local`, Spring injects the `ImgBB` implementation. Under `test`, it injects `MockStorage`, which returns a deterministic URL immediately without API keys or outbound HTTP calls.
 
 ```kotlin
 // src/test/kotlin/org/project/portfolio/config/MockStorage.kt
@@ -48,17 +50,19 @@ class MockStorage : StorageService {
 }
 ```
 
-If I replace ImgBB with Amazon S3 or Cloudflare R2, the article application still deals with file uploads and URLs. The provider-specific HTTP setup stays on the other side of the interface. For integration tests against the real provider, keep a separate test that exercises authentication, request formatting, and timeout behavior.
+Keeping storage behind `StorageService` has two practical benefits. First, if the project later migrates from ImgBB to Amazon S3 or Cloudflare R2, `ArticleCommandService` doesn't change—only the adapter on the other side of the interface does. Second, the main test suite stays fast and deterministic, while a smaller, isolated integration test can still verify real ImgBB authentication, multipart encoding, and timeout handling separately.
 
 ## Configuring the HTTP interface
 
-| Client setup | Dependency | Fit |
-| :--- | :--- | :--- |
-| `RestClient` with `@HttpExchange` | Spring MVC web starter | Synchronous declarative client in a servlet application |
-| `WebClient` with `@HttpExchange` | WebFlux HTTP client | Nonblocking client for a reactive call path |
-| OpenFeign | Spring Cloud OpenFeign | Declarative client in a project already using Spring Cloud |
+In a Spring MVC project, there are three common ways to declare an outbound HTTP client:
 
-I chose `RestClient` with `@HttpExchange` for this MVC project. `HttpServiceProxyFactory.createClient()` builds the `ImgBBClient` proxy. It resolves `@RequestParam` and `@RequestPart` from the method arguments, and `RestClientAdapter` executes the multipart request.
+| Client setup | Extra dependency | Fit in a Spring MVC app |
+| :--- | :--- | :--- |
+| `RestClient` + `@HttpExchange` | None (built into `starter-web`) | Synchronous declarative interface; fits servlet apps cleanly |
+| `WebClient` + `@HttpExchange` | `starter-webflux` required | Nonblocking reactive client; heavy dependency for pure MVC |
+| OpenFeign | `spring-cloud-openfeign` required | Declarative, but adds Spring Cloud version management overhead |
+
+Because this project is a standard servlet-based Spring MVC application, `RestClient` paired with Spring 6's `@HttpExchange` gives me a clean declarative interface without pulling in WebFlux or Spring Cloud.
 
 ```kotlin
 // common/storage/ImgBB.kt
@@ -126,7 +130,9 @@ class ImgBB(
 }
 ```
 
-`SimpleClientHttpRequestFactory` applies a three-second connect timeout and a ten-second read timeout. A connection timeout caps the wait to establish the connection. A read timeout caps an individual blocking read, so it does not establish a total time budget for uploading a large attachment. The application configuration carries the external key and file-size limits.
+Under the hood, `HttpServiceProxyFactory.createClient()` generates a dynamic proxy for `ImgBBClient`. When `uploadImage()` runs, the proxy maps `@RequestParam` arguments (`key`, `name`, `expiration`) to query parameters and `@RequestPart` (`image`) to a `multipart/form-data` part, delegating execution to `RestClientAdapter`. Returning `JsonNode` directly keeps the adapter concise when I only need `["data"]["url"]`, without defining a tree of single-use ImgBB response DTOs.
+
+The most important configuration line in `ImgBB` is the explicit timeout pair on `SimpleClientHttpRequestFactory`: 3 seconds to connect and 10 seconds to read. Java's default `HttpURLConnection` has no timeout by default, meaning a stalled upstream endpoint can pin worker threads indefinitely and cascade into a full outage. Even with Java 21 virtual threads enabled elsewhere in the app, unbounded remote waits still pile up in-flight requests, heap buffers for multipart payloads, and client-side retries. Note the distinction between the two limits: connect timeout bounds TCP handshake wait, while read timeout bounds an individual blocking socket read rather than capping total elapsed time for a large multi-packet upload. Upload size limits (`15MB` per file and per request) and the API key stay externalized in `application.yml`, so container environments can override `IMGBB_API_KEY` without rebuilding the image.
 
 ```yaml
 # src/main/resources/application.yml
@@ -143,9 +149,9 @@ storage:
 
 ## Putting the database write after the upload
 
-If a transactional service acquires a pooled database connection and then blocks on ImgBB, the connection stays tied up during the HTTP wait. With ten connections and ten requests all holding one, an unrelated lookup has to wait. Sufficient contention can surface as `SQLTransientConnectionException` even when the database itself is healthy.
+If `storageService.uploadFile()` executes inside an `@Transactional` service method, Spring acquires a HikariCP database connection before the upload even begins and holds it idle until ImgBB finishes responding. With HikariCP's default pool size of 10 connections, just 10 concurrent image uploads taking 2–10 seconds each exhaust the entire pool. Unrelated read endpoints (`GET /api/v1/articles`) then queue behind the uploads and fail with `SQLTransientConnectionException` even though PostgreSQL itself is completely idle.
 
-I made the upload happen first and opened the transaction with `TransactionTemplate` for the local update.
+To protect the connection pool, I moved image uploads outside the database transaction and wrapped only the repository write inside a short transaction.
 
 ```mermaid
 flowchart TD
@@ -155,7 +161,9 @@ flowchart TD
     D --> E["Commit and release"]
 ```
 
-A self-call to an `@Transactional` method usually bypasses Spring's AOP proxy. Moving the transaction annotation onto a second method in the same class therefore does not solve this problem. `TransactionTemplate` gives one method an explicit boundary around persistence without adding a second service bean.
+Moving `@Transactional` onto a private or helper method in the same `ArticleCommandService` class doesn't work, because internal self-calls bypass Spring's AOP proxy and skip transaction management altogether. Splitting a tiny helper bean just to get a proxy fragments the control flow and makes reading a single use case jump across files. Injecting `TransactionTemplate` solves this directly: one method reads top-to-bottom while keeping the database connection checked out only during the `execute { ... }` lambda. Notice also that `updateArticle` follows the exact same pattern—if `articleUpdateForm.images` is `null`, it skips storage completely and enters `TransactionTemplate` immediately, whereas if new images are present, every upload finishes before PostgreSQL is touched.
+
+One detail worth checking before adopting this pattern is validation order. Because `storageService.uploadFile(it)` runs before `transactionTemplate.execute`, request-level `@Valid` checks on `ArticleForm` and `@PreAuthorize` ownership/deadline checks on `updateArticle` must run at the controller boundary first. That way, malformed payloads or unauthorized callers fail with `400` or `403` before the server spends bandwidth uploading files to ImgBB.
 
 ```kotlin
 // article/application/ArticleCommandService.kt
@@ -225,7 +233,7 @@ class ArticleCommandService(
 }
 ```
 
-The controller binds the metadata and file inputs with `@ModelAttribute` and declares `multipart/form-data` in its API mapping.
+In `ArticleController`, `consumes = ["multipart/form-data"]` paired with `@ModelAttribute` binds both text fields and the `List<MultipartFile>` into `ArticleForm` cleanly. Returning `201 Created` with a `Location: /api/v1/articles/{id}` header gives clients the canonical resource URI as soon as the transaction commits, while the response body already includes the resolved image URLs.
 
 ```kotlin
 // article/presentation/ArticleController.kt (excerpt)
@@ -246,19 +254,28 @@ fun createArticle(
 }
 ```
 
-An independent transaction around local writes does not compensate an already completed upload. A validation failure, missing row, or constraint violation after the HTTP call can leave a file without an article reference.
+Separating external I/O from the database transaction protects HikariCP, but it introduces a clear trade-off: the remote upload and the local database commit are no longer atomic. If `userRepository.findByEmail()` throws `NotFoundException` or a database constraint fails after the upload returns, the uploaded file remains in external storage with no database row referencing it.
 
 ## Recovering from partial failure
 
-> The storage provider and the database commit separately. Plan how to find and remove files that survive a failed local write.
+> **Partial-failure warning:** External storage uploads and PostgreSQL transactions commit independently. Always design for orphan files left behind when a local database write rolls back.
 {: .prompt-warning }
 
-- **Compensation and cleanup.** If the provider supports deletion, try a compensating deletion when the database write fails. When deletion cannot complete immediately, record cleanup work for a scheduled retry.
-- **Direct client uploads.** Once the application spends substantial time relaying bytes, consider short-lived presigned upload URLs to a provider that supports them. Validate the uploaded object before accepting the final article reference.
-- **Bounded multipart work.** The sample's `images.map { ... }` uploads images sequentially. Limit the number and size of attachments so one request cannot hold a servlet worker indefinitely. Keep `spring.jpa.open-in-view: false` so serialization does not create another long-lived persistence scope.
+In production, pair this transaction boundary with three operational safeguards:
+
+- **Compensating deletion and scheduled cleanup.** If your storage provider exposes a delete API, attempt a best-effort compensating delete when `transactionTemplate.execute` throws. When immediate cleanup fails (for instance, due to a transient network error), record the uploaded URL in a cleanup table and let a scheduled job sweep unreferenced objects periodically.
+- **Direct client uploads with presigned URLs.** As upload volume grows, proxying megabytes of image bytes through the Spring Boot server consumes heap and network bandwidth. Switching to short-lived presigned upload URLs (on S3 or R2) lets clients upload directly to object storage and submit only the verified object keys to the article API.
+- **Bounded sequential uploads and OSIV disabled.** Because `articleForm.images.map { ... }` uploads attachments sequentially, enforce a maximum file count in the request DTO alongside the 15 MB size limit so a single request can't hold a worker thread indefinitely. Keep `spring.jpa.open-in-view: false` so response serialization never re-extends database connection lifetimes.
 
 ## Verifying the boundary
 
-Run a slow fake storage implementation while making an unrelated read request. The storage delay should occur before the article write opens its transaction. Check connection pool metrics under concurrent requests and confirm that the uploads do not borrow one connection per in-flight request. Then make the fake storage call succeed and force the repository write to fail. The failure case should make the orphan recoverable through the chosen cleanup path.
+Before shipping an upload path backed by `TransactionTemplate`, verify both the happy path under contention and the partial-failure path:
+
+- [ ] Replace `StorageService` with a slow fake in a test and send an unrelated read request while uploads are in flight, confirming reads aren't blocked waiting on HikariCP.
+- [ ] Verify that `SimpleClientHttpRequestFactory` enforces the 3-second connect and 10-second read timeouts and that requests exceeding `15MB` fail at the servlet multipart boundary.
+- [ ] Make the fake storage upload succeed while forcing the repository write to throw, and confirm your orphan-file logging or compensating cleanup triggers.
+- [ ] Confirm DTO validation caps the maximum attachment count per request and that `spring.jpa.open-in-view: false` remains active.
 
 {% linkpreview "https://docs.spring.io/spring-framework/reference/integration/rest-clients.html#rest-http-interface" %}
+
+{% linkpreview "https://github.com/cmsong111/Wanted-PreOnBoarding-Backend-Challenge" %}

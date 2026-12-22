@@ -177,3 +177,8 @@ A few small details tend to trip up first-time Chirpy deployments:
 - [ ] Local preview working via `bundle exec jekyll serve --livereload`
 
 With the skeleton repository and automated deployment pipeline in place, the next step is configuring branding, locale, comments, and analytics in [`_config.yml`](/en/posts/config-chirpy/).
+
+### References
+
+{% linkpreview "https://chirpy.cotes.page/posts/getting-started/" %}
+{% linkpreview "https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site" %}

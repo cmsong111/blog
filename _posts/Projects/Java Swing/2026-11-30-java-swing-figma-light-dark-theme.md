@@ -29,6 +29,11 @@ RSIS의 라이트 테마에서 포커스 테두리와 기본 버튼은 둘 다 `
 
 색과 글꼴을 `ColorUIResource`, `FontUIResource`로 감싸면 UI 델리게이트가 기본값을 설치할 때 교체할 수 있습니다. `UIManager.put(...)`으로 값을 등록하고, 이미 띄운 창에는 `SwingUtilities.updateComponentTreeUI(...)`로 새 기본값을 적용합니다. 컴포넌트가 자기 필드에 팔레트를 보관한다면 새 값을 따로 넘깁니다. [JDK 17 UIManager](https://docs.oracle.com/en/java/javase/17/docs/api/java.desktop/javax/swing/UIManager.html) · [JDK 17 UIResource](https://docs.oracle.com/en/java/javase/17/docs/api/java.desktop/javax/swing/plaf/UIResource.html)
 
+Metal Look and Feel을 기본으로 고정한 결정에는 트레이드오프가 있습니다. Windows, macOS, Linux 어디서 실행하든 같은 UI 델리게이트가 동일한 `UIManager` 키를 읽으므로 Figma 토큰과 렌더링 결과의 일관성을 검증하기 쉽습니다. 반면 운영체제 네이티브 메뉴바나 스크롤바 감각을 그대로 살려야 하는 유틸리티라면 시스템 Look and Feel이나 FlatLaf 같은 현대적 Look and Feel을 도입하는 편이 유지보수 비용을 줄여 줍니다.
+
+> `UIManager`에 등록하는 색을 `ColorUIResource`로 감싸지 않고 일반 `Color` 인스턴스로 컴포넌트에 직접 `setBackground()`/`setForeground()`해 두면, 이후 `SwingUtilities.updateComponentTreeUI()`를 호출해도 UI 델리게이트가 이를 "개발자가 명시적으로 덮어쓴 값"으로 간주해 새 테마 색으로 교체하지 않습니다. 또한 모든 테마 설치와 컴포넌트 트리 갱신은 반드시 Swing EDT에서 실행해야 레이스 컨디션을 피할 수 있습니다.
+{: .prompt-warning }
+
 ## 커스텀 버튼에 같은 팔레트 전달하기
 
 직접 그리는 `RsisButton`은 버튼의 톤과 `ButtonModel` 상태를 보고 채움, 글자, 테두리 색을 계산합니다. 기본 버튼이 눌렸거나 포인터가 위에 있으면 `action().hover()`, 비활성이면 `surface().disabled()`와 `text().muted()`를 사용합니다. 키보드 포커스는 `border().focus()`와 포커스 링으로 드러냅니다. [RsisButton 스타일 계산](https://github.com/cmsong111/Restaurant-information-system/blob/9a2b2b9bb6a7922c5aea9ef37d156b0a05b820d6/src/main/java/org/example/rsis/ui/components/base/RsisButton.java#L80-L119)
@@ -164,7 +169,10 @@ _그림 2. 같은 탐색 화면의 다크 테마입니다. 검색창과 목록 �
 
 ## 테마 변경 전 확인할 점
 
-- 컴포넌트에서 화면의 역할에 맞는 토큰을 읽는지 확인합니다.
-- 기본 위젯의 UI 갱신과 커스텀 위젯의 테마 전달을 Swing EDT에서 처리합니다.
-- Figma 색을 변경했으면 스냅샷과 팔레트를 갱신하고 비교 테스트를 실행합니다.
-- 기본·선택·포커스·비활성 상태를 두 배경에서 비교합니다.
+- [ ] 컴포넌트가 원시 HEX 값 대신 화면의 역할(시맨틱 토큰)에 맞는 `AppPalette` 접근자를 읽는지 확인합니다.
+- [ ] 기본 위젯의 `UIManager` 갱신(`ColorUIResource`)과 커스텀 위젯의 테마 전달을 모두 Swing EDT에서 처리합니다.
+- [ ] Figma 색을 변경했으면 `rsis-semantic-colors.tsv` 스냅샷과 팔레트를 함께 갱신하고 `AppPaletteFigmaSyncTest`를 실행합니다.
+- [ ] `exploreGallery`로 생성한 라이트·다크 PNG에서 기본·선택·포커스·비활성 상태의 대비를 두 배경에서 비교합니다.
+
+{% linkpreview "https://docs.oracle.com/en/java/javase/17/docs/api/java.desktop/javax/swing/UIManager.html" %}
+{% linkpreview "https://docs.oracle.com/en/java/javase/17/docs/api/java.desktop/javax/swing/plaf/UIResource.html" %}

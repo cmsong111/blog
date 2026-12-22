@@ -17,29 +17,31 @@ image:
 
 ## Choosing a unidirectional transport
 
-| Option | Direction | Protocol | Reconnect behavior |
-| :--- | :--- | :--- | :--- |
-| Polling | Client requests updates | HTTP | The client repeats requests |
-| WebSocket | Bidirectional | WebSocket | The application manages reconnection |
-| SSE | Server pushes events | HTTP with `text/event-stream` | Browser `EventSource` reconnects |
+Server-to-client notification delivery usually comes down to three options: Polling, WebSocket, and Server-Sent Events (SSE). Each carries a different operational cost.
 
-Comments and announcements only need server-to-browser delivery. Polling would make idle clients ask for empty updates. WebSocket provides bidirectional messaging the feature does not need. SSE fit the existing HTTP and Spring MVC stack and let the browser reconnect.
+| Option | Direction | Protocol | Reconnect behavior | Implementation cost |
+| :--- | :--- | :--- | :--- | :--- |
+| Polling | Client requests updates | HTTP | Client repeats requests on a timer | Low, but idle traffic accumulates |
+| WebSocket | Bidirectional full-duplex | Separate (`ws://` / `wss://`) | Application manages reconnects and heartbeats | High (session state and protocol upgrade) |
+| SSE (`SseEmitter`) | Server pushes to client | Standard HTTP (`text/event-stream`) | Browser `EventSource` reconnects automatically | Low (built into Spring MVC) |
 
-Native `EventSource` cannot attach an arbitrary `Authorization` header. A site that uses Bearer tokens needs a compatible fetch-based client or polyfill, or a cookie authentication design with appropriate browser and security settings. Chat and other streams that need a client-to-server message channel can use WebSocket instead.
+Comment alerts and system announcements are strictly server-to-browser pushes. Short polling wastes database reads and HTTP connections when nothing has changed, while WebSocket introduces connection upgrade handling and bidirectional session management that a one-way feed never uses. SSE fits straight into Spring MVC and existing HTTP/1.1 or HTTP/2 load balancers, and the browser's native `EventSource` API handles automatic reconnection out of the box.
+
+SSE also has clear boundaries where it is the wrong fit. Native `EventSource` cannot attach a custom `Authorization` header, so a Bearer-JWT API needs either a `fetch`-based streaming client/polyfill or cookie-based authentication with proper `SameSite` and CSRF protection. And if a feature needs frequent client-to-server messaging—such as live chat or collaborative editing—WebSocket is the right transport instead.
 
 ## Registering and removing emitters
 
-A person can subscribe from several tabs or devices. I index connections by email with `ConcurrentHashMap<String, CopyOnWriteArrayList<SseEmitter>>`. A notification visits all emitters for that recipient.
+A single user often keeps multiple browser tabs or devices open at once. Storing only one emitter per email would drop older tabs whenever a new tab connects. To support multi-tab subscriptions cleanly, I indexed active streams in `ConcurrentHashMap<String, CopyOnWriteArrayList<SseEmitter>>` keyed by the authenticated user's email. When a notification arrives, `sendToUser()` broadcasts to every live emitter registered under that email.
 
 ```mermaid
 flowchart TD
-    A["Subscribe"] --> B["Register emitter"]
-    B --> C["Send recent alerts"]
-    C --> D["Push new alerts"]
+    A["Subscribe (GET /subscribe)"] --> B["Register SseEmitter"]
+    B --> C["Send connected and 10 alerts"]
+    C --> D["Push live notifications"]
     D --> E["Remove dead emitter"]
 ```
 
-The copy-on-write list provides snapshot iteration. If a send throws `IOException` and removes its emitter, other connections in that iteration can still receive the notification. This has a cost when subscriptions churn because writes copy the list. It suits a workload where sends are more frequent than connection changes.
+I chose `CopyOnWriteArrayList` specifically for safe removal during iteration. When `sendToUser()` loops over a user's open tabs and one closed tab throws `IOException`, `sendEvent()` immediately calls `removeEmitter()`. Because `CopyOnWriteArrayList` iterates over an immutable snapshot, removing a broken emitter mid-loop never throws `ConcurrentModificationException` and never interrupts delivery to the user's remaining healthy tabs. The trade-off is that every add or remove copies the backing array, so this structure fits workloads where subscriptions stay open for a while and notification broadcasts outnumber connection churn.
 
 ```kotlin
 // notification/application/NotificationSseService.kt
@@ -127,7 +129,9 @@ class NotificationSseService(
 }
 ```
 
-Completion, timeout, errors, and failed sends all call `removeEmitter()`. `computeIfPresent` removes an email's key when its list empties. The subscription begins with a `connected` event, which starts the response promptly, and sends the most recent ten alerts. Subsequent reconnects may replay recent alerts, so use a stable notification ID if the client deduplicates rows.
+Every lifecycle exit—`onCompletion`, `onTimeout`, `onError`, and `IOException` during `send()`—routes through the same `removeEmitter()` method. Inside `removeEmitter()`, `computeIfPresent` removes the closed emitter and returns `null` when the list becomes empty, which deletes the email key from the map and prevents slow memory leaks from inactive users.
+
+Right after registration, `subscribe()` sends a `"connected"` dummy event. If a client opens an SSE stream and the server sends zero bytes before the timeout expires, Spring MVC can surface a `503 Service Unavailable` error on timeout; emitting an initial event establishes the stream immediately. The method then replays the ten most recent notifications so a freshly opened tab or reconnected browser catches up. Because reconnects can replay recent items, the frontend should deduplicate rows using the notification `id`.
 
 ```kotlin
 // notification/presentation/NotificationController.kt
@@ -140,11 +144,11 @@ fun notificationSubscribe(
 }
 ```
 
-The controller declares `MediaType.TEXT_EVENT_STREAM_VALUE`. Proxies and clients can then treat the response as an event stream instead of buffering it as a regular JSON response.
+Declaring `produces = [MediaType.TEXT_EVENT_STREAM_VALUE]` sets `Content-Type: text/event-stream` so browsers and intermediate proxies recognize the response as a live stream instead of buffering it as a standard JSON body.
 
 ## Sending DTOs across the stream
 
-`Notification` has a `@ManyToOne` association to `User`. Serializing a managed entity directly can traverse that association and expose account data such as the password hash, phone number, and roles. A closed persistence context creates a separate risk of failing on a lazy association.
+The `Notification` JPA entity holds a `@ManyToOne` association to `User`. Serializing that entity directly with Jackson's `ObjectMapper` creates two serious bugs. First, Jackson walks the `User` graph and leaks sensitive columns—such as the password hash, phone number, and role list—straight into the SSE stream. Second, once OSIV is turned off and the persistence context closes, accessing any lazy association during serialization throws `LazyInitializationException`.
 
 ```kotlin
 // notification/domain/Notification.kt
@@ -221,7 +225,10 @@ The [domain notification listeners](/en/posts/wanted-be-challenge-async-event-md
 
 ## Releasing database resources before the stream waits
 
-Open Session in View can keep an EntityManager available until a request completes. Connection retention depends on transaction and Hibernate settings. If an SSE request keeps a borrowed connection while the stream is open, ten subscribers can exhaust a ten-connection HikariCP pool. I turned OSIV off and made the initial history lookup a short service transaction, then sent its DTOs independently of that session.
+Spring Boot enables `spring.jpa.open-in-view` (OSIV) by default. Under OSIV, `OpenEntityManagerInViewInterceptor` keeps the Hibernate `EntityManager` open until the HTTP response finishes. For a normal 30 ms JSON endpoint, that overhead is easy to overlook. For an SSE stream that stays open for an hour after reading ten initial notifications, holding onto a borrowed database connection is catastrophic: as soon as concurrent subscribers reach HikariCP's default pool size of 10, every unrelated API endpoint stalls and fails with `SQLTransientConnectionException`.
+
+> Whenever a Spring Boot service exposes long-lived streaming endpoints such as SSE, setting `spring.jpa.open-in-view: false` is mandatory to prevent database connection pool exhaustion.
+{: .prompt-warning }
 
 ```yaml
 # src/main/resources/application.yml
@@ -243,17 +250,30 @@ server:
   shutdown: graceful
 ```
 
-- `open-in-view: false` keeps the persistence context boundary around the service operation.
-- Java 21 virtual threads help with some blocking I/O, but a virtual thread still cannot create an extra database connection or remove a slow client.
-- The configured 30-second graceful shutdown window bounds how long a deployment waits for in-flight work. Streams that outlast it close, and the browser reconnects to an available instance.
+Each setting plays a distinct role in keeping long-lived connections predictable:
+
+- **Disable OSIV (`open-in-view: false`)**: The initial `getNotifications()` query acquires a connection, fetches ten DTOs, and returns the connection to HikariCP the moment its service transaction ends. The one-hour SSE stream holds zero database connections while idle.
+- **Java 21 virtual threads (`virtual.enabled: true`)**: Virtual threads allow blocking I/O during initial lookups or broadcast loops to unmount cheaply without exhausting OS platform threads. They do not, however, create extra database connections or speed up a stalled client, so pool sizing and OSIV still matter.
+- **Graceful shutdown (`shutdown: graceful`, `30s`)**: On `SIGTERM`, Spring Boot stops accepting new requests and waits up to 30 seconds for in-flight work. One-hour SSE streams that outlast the grace window close cleanly, and the browser's `EventSource` automatically reconnects to a healthy replica.
 
 ## Running behind a proxy and across instances
 
-Reverse proxies may buffer small SSE writes. For Nginx, configure `proxy_buffering off;` for the route or send `X-Accel-Buffering: no` where the proxy honors it. Make the upstream read timeout long enough, or send periodic heartbeats so idle streams remain active. Exercise reconnection with the actual load balancer, since each hop can have its own idle timeout.
+SSE setups that work locally often stall or disconnect once placed behind a reverse proxy. Nginx buffers upstream responses by default, which holds small SSE frames until the buffer fills. Disable buffering on the SSE route with `proxy_buffering off;` or return an `X-Accel-Buffering: no` header from the application. Nginx also enforces a default 60-second `proxy_read_timeout`; if alerts arrive less often than every minute, either raise the upstream read timeout or emit a lightweight heartbeat event on a fixed interval. Test reconnection through the actual load balancer because each network hop can impose its own idle timeout.
 
-The emitter registry only knows connections in one JVM. Once multiple replicas accept subscriptions, publish DTO events with Redis Pub/Sub and let each replica send to matching local emitters. Redis Pub/Sub does not persist pending notifications. Keep the database-backed history and client reconnect behavior if missed events matter.
+Keeping the `emitters` map in local JVM memory also introduces an architectural trade-off once the service scales horizontally:
 
-- Open two tabs for one account, close one, and confirm the other still receives alerts.
-- Test a timeout and a failed send, then inspect the registry for obsolete emitters.
-- Inspect database pool metrics while streams stay open after their initial history query.
-- Stop one replica and verify reconnection and catch-up through a different replica.
+| Topology | Benefit | Limitation |
+| :--- | :--- | :--- |
+| Single-JVM `ConcurrentHashMap` | Zero external broker setup for one replica | Alerts sent from Replica A miss users connected to Replica B |
+| Redis Pub/Sub + local `emitters` | Broadcasts live events across every replica | Pub/Sub is non-persistent; database history is still required for disconnects |
+
+When running two or more replicas, publish `NotificationResponse` payloads to a **Redis Pub/Sub** channel and let each replica forward the message only to matching users in its local `emitters` map. Because Redis Pub/Sub does not retain messages for offline clients, keep the database-backed notification history and reconnect replay intact so missed alerts still appear when the browser reconnects.
+
+Before deploying SSE notifications to production, check these four items:
+
+- [ ] Open two browser tabs for the same account, close one tab, and confirm the remaining tab still receives live alerts.
+- [ ] Trigger both a stream timeout and an abrupt client disconnect (`IOException`), then verify that obsolete emitters and empty email keys are removed from the registry.
+- [ ] Monitor HikariCP active connection metrics while multiple SSE streams stay open past their initial history query to confirm zero connection pinning.
+- [ ] Verify proxy buffering (`proxy_buffering off`), idle read timeouts, and automatic browser reconnection when one replica restarts.
+
+{% linkpreview "https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-ann-async.html" %}

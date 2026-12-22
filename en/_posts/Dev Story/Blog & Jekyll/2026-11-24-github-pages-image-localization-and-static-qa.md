@@ -41,20 +41,20 @@ Chirpy automatically prepends the `cdn` setting from `_config.yml` to any media 
 cdn: 'https://cdn.jsdelivr.net/gh/cmsong111/blog@main'
 ```
 
-That way, newly saved local images show up immediately under `jekyll serve`, while production builds on `main` automatically rewrite image URLs to jsDelivr. For details on cache headers and CDN behavior, see my earlier note on [GitHub Pages image CDN caching](/en/posts/github-pages-image-cdn-caching/).
+That way, newly saved local images show up immediately under `jekyll serve` and inside VS Code's Markdown preview without pushing to GitHub first, while production builds on `main` automatically rewrite image URLs to jsDelivr. Separating `_config.yml` and `_config_prod.yml` also prevents hardcoded CDN URLs from creeping into Markdown files. For details on cache headers and CDN behavior, see my earlier note on [Offloading GitHub Pages blog images to jsDelivr CDN](/en/posts/github-pages-image-cdn-caching/).
 
 ## The double-slash typo that broke orphan image cleanup
 
 Right after localizing all external images, I ran a cleanup pass to delete unused (orphan) image files from `assets/images/`. Moments later, `htmlproofer` failed in CI, reporting a missing image in `2024-08-08-Wanted-be-challenge-8-api-Integration-test.md`.
 
-The root cause was a double-slash typo in the post Markdown—`/assets` followed by `//images/2024-08-08/screenshot-1.png`. Browsers silently normalize consecutive slashes, so the image had rendered fine for months. My naive string-matching cleanup script, however, looked for `/assets/images/...`, missed the double-slash reference, and deleted `screenshot-1.png` as an orphan.
+The root cause was a double-slash typo in the post Markdown—`/assets` followed by `//images/2024-08-08/screenshot-1.png`. Browsers silently normalize consecutive slashes during URL resolution, so the image had rendered fine for months whenever I checked the post manually. My naive string-matching cleanup script, however, scanned for `/assets/images/...`, missed the double-slash reference completely, and deleted `screenshot-1.png` as an unreferenced orphan.
 
-`htmlproofer` caught the broken reference before deployment. I restored the file with `git checkout`, fixed the double slash in Markdown, and re-ran the check to green.
+`htmlproofer` caught the broken reference before deployment reached GitHub Pages. Because the repository tracks every localized asset in Git, recovering the deleted file took a single `git checkout HEAD -- assets/images/2024-08-08/screenshot-1.png`, followed by fixing the double slash in the Markdown source and re-running the check to green.
 
 ![Terminal output showing htmlproofer catching the double-slash image error and passing after recovery](/assets/images/2026-11-24/htmlproofer-audit-terminal.png)
 _Figure 1. `htmlproofer` flagging the missing image from the double-slash typo and passing once the file was restored._
 
-To stop this from happening again, I added three safeguards to `.agents/skills/blog-writing/scripts/qa_check.py`: double-slash path detection, third-party hotlink domain warnings, and an `extra_refs` collector that scans drafts, tabs, includes, data files, and `_config.yml` before flagging any image as unused.
+To stop this from happening again, I added three safeguards to `.agents/skills/blog-writing/scripts/qa_check.py`: explicit double-slash path detection, third-party hotlink domain warnings, and an `extra_refs` collector. Collecting references outside `_posts/`—across `_drafts/`, `_tabs/`, `_config.yml`, `_includes/`, and `_data/`—is just as important as scanning published articles, because site avatars, social cards, and in-progress draft screenshots live in `assets/images/` too and would otherwise be flagged as orphans. Stripping query strings (`?`) and URL fragments (`#`) from matched paths also ensures versioned or anchored asset links match their exact file path on disk.
 
 ```python
 # .agents/skills/blog-writing/scripts/qa_check.py (excerpt)
@@ -79,9 +79,9 @@ for pat in ["_drafts/**/*.md", "_tabs/*.md", "_config.yml", "_includes/*.html", 
 
 ## Blocking `AGENTS.md` from leaking into `_site/`
 
-During the same audit, I noticed an internal repository guidelines file (`AGENTS.md`) being published straight to the live site. I had previously renamed `agent.md` to `AGENTS.md`, but `_config.yml` still listed only the old filename under `exclude`. Any root Markdown file omitted from `exclude` gets copied straight into `_site/` by Jekyll.
+During the same audit, I noticed an internal repository guidelines file (`AGENTS.md`) being published straight to the live site. I had previously renamed `agent.md` to `AGENTS.md`, but `_config.yml` still listed only the old filename under `exclude`. Jekyll treats any root-level file not matched by `exclude` as a static site asset and copies it verbatim into `_site/AGENTS.md`, making internal workflow instructions publicly browsable at `https://<your-domain>/AGENTS.md`.
 
-I added `AGENTS.md` to both `_config.yml` (`exclude`) and `.github/workflows/pages-deploy.yml` (`paths-ignore`), then added a `config_missing_agents_exclude` check in `qa_check.py` so a future config edit can't accidentally drop it.
+I added `AGENTS.md` to both `_config.yml` (`exclude`) and `.github/workflows/pages-deploy.yml` (`paths-ignore`) so edits to internal documentation neither leak into `_site/` nor trigger redundant GitHub Pages deployments. To prevent a future config cleanup from accidentally removing the entry, I also added a `config_missing_agents_exclude` check in `qa_check.py` that fails fast whenever `AGENTS.md` is missing from `_config.yml`.
 
 ```yaml
 # _config.yml
@@ -94,9 +94,9 @@ exclude:
 
 ## Moving thin drafts out of `_posts/` and upgrading Dev Containers to Bookworm
 
-While auditing content quality for search indexing and AdSense, I found six unfinished stub posts—mostly one-line links or short reading notes—sitting in `_posts/`. I moved them to `_drafts/` so Jekyll excludes them from production builds, and added a `thin_content_under_600` rule in `qa_check.py` to block future thin stubs from slipping into `_posts/`.
+While auditing content quality for search indexing and AdSense, I found six unfinished stub posts—five short challenge logs and one reading note, mostly one-line links or rough bullets—sitting in `_posts/`. Leaving thin stubs in production dilutes crawl budget and frequently triggers AdSense "Low value content" warnings. I moved all six files to `_drafts/` so Jekyll excludes them from production builds by default, and added a `thin_content_under_600` rule in `qa_check.py` to block future short stubs from slipping into `_posts/`.
 
-Finally, I upgraded `.devcontainer/devcontainer.json` from the end-of-life Debian Bullseye base image to `mcr.microsoft.com/devcontainers/jekyll:2-bookworm`:
+Finally, I upgraded `.devcontainer/devcontainer.json` from the end-of-life Debian Bullseye base image to `mcr.microsoft.com/devcontainers/jekyll:2-bookworm`. Staying on an EOL Debian release eventually breaks `apt` repository lookups and slows down local container rebuilds when Ruby or native Nokogiri extensions need system headers.
 
 ```json
 // .devcontainer/devcontainer.json
@@ -109,16 +109,27 @@ Finally, I upgraded `.devcontainer/devcontainer.json` from the end-of-life Debia
 }
 ```
 
-One Bookworm gotcha: `/usr/local/bundle` comes packaged with `root` ownership. Running `chown` inside `onCreateCommand` before `postCreateCommand` invokes `bundle install` prevents `Bundler::PermissionError` on fresh container builds.
+One Bookworm gotcha caught me on the first rebuild: `/usr/local/bundle` comes packaged with `root` ownership inside the container image. Running `chown` inside `onCreateCommand`—which Dev Containers execute before `postCreateCommand` invokes `bundle install`—transfers ownership to the non-root `vscode` user and prevents `Bundler::PermissionError` on fresh container builds.
 
 ## Operational caveats and checklist
 
 > Warning: jsDelivr caches `@main` URLs on its edge network. Overwriting an existing image with the same filename can serve the stale version for hours. Append a version suffix (`-v2.png`) when replacing an image, or flush it via the jsDelivr Purge API.
 {: .prompt-warning }
 
-Keep these operational practices in mind when maintaining a Jekyll repository:
+Keep these operational practices in mind when maintaining a Jekyll repository, and split validation responsibilities cleanly across two layers:
 
-- [ ] **Cap individual images at 1 MB**: Crop extra whitespace and compress PNG/WebP files so `git clone` stays fast.
+| Layer | Tool | Execution speed | What it catches |
+| :--- | :--- | :--- | :--- |
+| **Layer 1: Static source QA** | `qa_check.py` (Python) | ~1 second (no Ruby required) | Double-slash paths, hotlink domains, thin stubs under 600 chars, missing `AGENTS.md` exclude, > 1 MB images |
+| **Layer 2: Compiled HTML QA** | `jekyll build` + `htmlproofer` | Full build in CI / Dev Container | Broken internal links, missing rendered `<img>` files, invalid Liquid output, broken anchor targets |
+
+Running Layer 1 before every commit catches authoring and config mistakes immediately even on machines without Ruby installed, while Layer 2 in GitHub Actions guarantees that the compiled `_site/` artifact has zero broken internal references before Pages deploys it.
+
+- [ ] **Cap individual images at 1 MB**: Crop extra whitespace and compress PNG/WebP files so `git clone` stays fast and `qa_check.py` size warnings stay at zero.
 - [ ] **Run `htmlproofer` with `--disable-external` in CI**: Checking external URLs on every push causes flaky deploy failures from transient timeouts or `403`/`429` blocks. Keep CI focused on internal integrity and audit external links quarterly.
 - [ ] **Split static QA and build verification**: Use `qa_check.py` as a 1-second, Ruby-free first line of defense for Markdown and config rules, and let `jekyll build` plus `htmlproofer` validate Liquid rendering and final HTML links.
-- [ ] **Guard internal repo docs in `_config.yml`**: Every root-level guide or script not meant for public visitors belongs in `exclude`.
+- [ ] **Guard internal repo docs in `_config.yml`**: Every root-level guide or script not meant for public visitors belongs in `exclude` and `paths-ignore`.
+
+For CLI flags and external-link ignore patterns in `htmlproofer`, see the official project repository:
+
+{% linkpreview "https://github.com/gjtorikian/html-proofer" %}
