@@ -1,7 +1,7 @@
 ---
 title: "Implementing and testing Stateless MCP 2026-07-28 in TypeScript"
 description: "Implement a Stateless MCP 2026-07-28 server in TypeScript and verify -32020 headers, multi-instance HMAC MRTR, ttlMs caching, and SSE streams."
-date: 2026-12-21 18:00:00 +0900
+date: 2026-12-22 12:00:00 +0900
 tags: [mcp, typescript, sse, caching, testing]
 alt_url: /posts/stateless-mcp-2026-07-28-protocol-implementation/
 mermaid: true

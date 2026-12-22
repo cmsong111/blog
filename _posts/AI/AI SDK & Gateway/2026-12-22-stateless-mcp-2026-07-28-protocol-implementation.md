@@ -1,7 +1,7 @@
 ---
 title: "TypeScript로 Stateless MCP 2026-07-28 프로토콜 구현 및 검증"
 description: "Node.js와 TypeScript로 MCP 2026-07-28 Stateless 서버를 구현하고, 헤더 검증(-32020), 멀티 인스턴스 HMAC MRTR, 캐시 힌트, subscriptions/listen SSE 스트림을 검증합니다."
-date: 2026-12-21 18:00:00 +0900
+date: 2026-12-22 12:00:00 +0900
 tags: [mcp, typescript, sse, caching, testing]
 alt_url: /en/posts/stateless-mcp-2026-07-28-protocol-implementation/
 mermaid: true
