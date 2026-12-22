@@ -13,18 +13,22 @@ alt_url: /posts/editorconfig-ktlint-code-style/
 
 ## Give the editor and build the same rules
 
-A style guide in a README still depends on every contributor remembering to reformat. I use EditorConfig to define the settings the IDE follows during editing or reformatting, and ktlint to check tracked source files during the build. ktlint also reads `.editorconfig`, which removes the need to maintain equivalent settings in two places.
+Pull request reviews lose momentum quickly when reviewers spend time commenting on indentation, wildcard imports, or missing trailing newlines. A written style guide in a README helps, but it still relies on every contributor remembering to format files before pushing. Enforcing rules automatically in both the IDE and CI removes that friction.
 
-| Tool | Role | When it runs | Result |
-| :--- | :--- | :--- | :--- |
-| EditorConfig | Defines settings such as indentation and line endings | While editing or reformatting | Guides the editor |
-| ktlint | Applies and verifies Kotlin style rules | On demand in Gradle and in CI | Fails the check on violations |
+I pair `.editorconfig` with `ktlint` so the editor and the build read from a single source of truth. `.editorconfig` tells IntelliJ IDEA how to format code while you type or run `Reformat Code`. `ktlint` verifies Kotlin conventions during Gradle builds and can rewrite fixable violations in bulk. Because `ktlint` reads `.editorconfig` directly, you don't need to keep two separate style configurations in sync.
 
-A consistent file stops an IntelliJ reformat from unexpectedly changing code that already passes the linter. The build check then catches changes made in other editors or submitted without local formatting.
+| Tool | Role | When it runs | Enforcement | Scope |
+| :--- | :--- | :--- | :--- | :--- |
+| **`.editorconfig`** | Defines editor formatting rules | While editing or reformatting in IDE | Advisory only | Charset, line endings, indentation, imports |
+| **`ktlint` (`ktlint-gradle`)** | Static style check and auto-formatting | Gradle tasks and CI builds | Strict (fails the build) | Full Kotlin coding conventions |
+
+Knowing **when ktlint is not enough** also saves time. `ktlint` focuses strictly on syntax-level formatting and style conventions; it doesn't inspect cyclomatic complexity, unused functions, or bug-prone patterns. If your team needs semantic static analysis, pair it with `detekt`. Conversely, if you want zero configuration debates and strict Google-style formatting with no rule toggles, `ktfmt` (via Spotless) is a simpler fit.
 
 ## Configure EditorConfig at the repository root
 
-IntelliJ IDEA reads `.editorconfig` at the root. Set `root = true` so a developer's parent directories cannot contribute unrelated settings. The following configuration comes from a Spring Boot and Kotlin backend.
+IntelliJ IDEA picks up a root `.editorconfig` automatically without extra plugins and gives it precedence over personal IDE preferences. Always declare `root = true` at the top so an unrelated `.editorconfig` in a developer's parent directory can't bleed into the project.
+
+The configuration below comes from a Spring Boot and Kotlin backend project.
 
 ```ini
 # /.editorconfig
@@ -52,17 +56,18 @@ ij_kotlin_name_count_to_use_star_import_for_members = 2147483647
 ij_kotlin_packages_to_use_import_on_demand = unset
 ```
 
-- `charset`, `end_of_line`, and `insert_final_newline` keep diffs consistent across operating systems.
-- `ktlint_code_style = intellij_idea` aligns the linter's wrapping decisions with IntelliJ's Reformat Code action, which is `Cmd + Option + L` on macOS. Some wrapping differs under `ktlint_official`.
-- The high `ij_kotlin_name_count_to_use_star_import` threshold and the unset list of packages for on-demand imports prevent IntelliJ from collapsing imports into `.*` during optimization.
+- **`charset`, `end_of_line`, and `insert_final_newline`**: Eliminates noisy cross-OS Git diffs caused by CRLF/LF mismatches or missing final newlines.
+- **`ktlint_code_style = intellij_idea`**: The default `ktlint_official` style disagrees with IntelliJ's `Reformat Code` (`Cmd + Option + L` on macOS) on several multiline wrapping rules. Setting `intellij_idea` keeps IDE formatting aligned with `ktlintCheck`.
+- **Blocking wildcard imports**: Setting `ij_kotlin_name_count_to_use_star_import` to `2147483647` and unsetting `ij_kotlin_packages_to_use_import_on_demand` prevents IntelliJ's Optimize Imports action from collapsing imports into `.*`, which satisfies `standard:no-wildcard-imports` and keeps PR diffs explicit.
 
-If CI reformats a file differently from the IDE, start with the active code style and look for nested `.editorconfig` files. Comparing a single affected file in both tools makes it easier to see which rule diverged.
+> Watch out for rule conflicts between `.editorconfig` and `ktlint`. If `ktlint_code_style` stays at `ktlint_official`, if a nested submodule contains a second `.editorconfig`, or if IntelliJ still collapses star imports, running `Reformat Code` in the IDE will immediately break `ktlintCheck` in an endless loop. Always verify `root = true` and test both tools together.
+{: .prompt-warning }
 
-Check both `.kt` and `.kts` files when changing a pattern. The project can have consistent application code and still fail its script check if the rule only applies to one extension. I also check the Gradle plugin's pinned version and any explicit ktlint version setting before changing a style property. The IDE and Gradle read the same file, but a setting only takes effect in tools that recognize it.
+After updating any property, pick a file that contains multiple imports and multiline function signatures, run `Reformat Code` in IntelliJ, and immediately execute `./gradlew ktlintCheck`. Include both `.kt` and `.kts` in the `[*.{kt,kts}]` glob so `build.gradle.kts` follows the same rules as application code. If a single file still formats differently between the IDE and Gradle, check three things in order: whether `ktlint_code_style` is set to `intellij_idea`, whether a submodule contains an older `.editorconfig` overriding the root file, and whether the IntelliJ plugin and Gradle plugin are reading the same ktlint 1.x rule names.
 
 ## Use the Gradle check and format tasks
 
-Apply `org.jlleitschuh.gradle.ktlint` in `build.gradle.kts` so every contributor uses the same plugin and linter configuration. The following pins the plugin used by the project.
+Applying `org.jlleitschuh.gradle.ktlint` in `build.gradle.kts` guarantees that every developer and CI runner executes the exact same ktlint version without installing a global CLI binary. Excluding generated code (`**/generated/**`) prevents build failures on QueryDSL Q-types, OpenAPI client stubs, or protobuf Kotlin classes that developers never edit by hand.
 
 ```kotlin
 // /build.gradle.kts
@@ -80,7 +85,9 @@ ktlint {
 }
 ```
 
-The two day-to-day tasks have different effects. `ktlintCheck` reports violations. `ktlintFormat` rewrites the ones the linter can fix automatically.
+In a multi-module Gradle build, you can apply the plugin across modules via a shared convention plugin or `subprojects` block while keeping a single `.editorconfig` at the repository root. Setting `verbose.set(true)` and `outputToConsole.set(true)` ensures rule IDs print directly in local terminals and CI logs without hunting for XML or plain-text report files under `build/reports/ktlint/`.
+
+Two Gradle tasks cover daily development: `ktlintCheck` inspects files without modifying them, while `ktlintFormat` automatically rewrites fixable violations.
 
 ```bash
 # Check for style violations without editing files
@@ -90,11 +97,11 @@ The two day-to-day tasks have different effects. `ktlintCheck` reports violation
 ./gradlew ktlintFormat
 ```
 
-The Gradle plugin connects `ktlintCheck` to `check`, so an ordinary `./gradlew check` or `./gradlew build` also verifies style. I use `ktlintFormat` before reviewing the diff, then use `ktlintCheck` to find anything that still needs manual attention. Since formatting changes source, review them before committing, especially in an older repository with inconsistent style.
+The plugin wires `ktlintCheck` into Gradle's standard `check` lifecycle task, so `./gradlew check` and `./gradlew build` enforce code style alongside unit tests. Locally, I run `ktlintFormat` first to clean up whitespace and imports, then run `ktlintCheck` to catch anything that still needs a manual edit. Always review the formatted diff before committing—especially when rolling the plugin out to an older repository.
 
 ## Add a pull request check in GitHub Actions
 
-Running `ktlintCheck` early in the pull request workflow gives immediate feedback. There is no reason to spend CI time on tests after a deterministic formatting failure. Run the test task once the style check succeeds.
+To prevent unformatted commits from slipping into `main`, add `./gradlew ktlintCheck` as an early step in your CI workflow. Placing lint ahead of `./gradlew test` gives fast feedback (Fail-Fast) so CI doesn't waste minutes running tests on a branch that will fail a deterministic style check.
 
 ```yaml
 # /.github/workflows/ci-cd.yaml
@@ -130,7 +137,7 @@ jobs:
         run: ./gradlew test
 ```
 
-The task output includes the source file, line and column, and rule ID. Use the location to fix the code and the ID to understand the corresponding rule.
+When a violation occurs, the CI log prints the exact file path, line and column number, and ktlint rule ID so contributors can fix it immediately.
 
 ```text
 > Task :ktlintMainSourceSetCheck FAILED
@@ -138,21 +145,28 @@ The task output includes the source file, line and column, and rule ID. Use the 
 /src/main/kotlin/org/project/domain/OrderService.kt:18:25: Missing spacing around "=" (standard:spacing-around-operators)
 ```
 
-For a new repository, I would require the CI check from the first pull request. For an existing repository, run the check once to see the size of the cleanup. If the initial formatting touches many files, land it separately. The first functional review after that should show behavior changes without a second formatting migration in the diff.
-
-Treat the pull request check as verification. CI can show a violation with the exact location, while the contributor can run the matching format task locally and review the patch. That keeps every source change visible in Git.
+On a brand-new repository, enable the CI gate from the first pull request. On an existing codebase, run `ktlintCheck` once to gauge the blast radius before enforcing it. With `gradle/actions/setup-gradle@v4` caching the Gradle build cache across workflow runs, `ktlintCheck` only re-checks changed source sets on subsequent commits, keeping pull request feedback fast even in larger repositories. Treat CI as a read-only verifier rather than an auto-committing bot so every source change remains deliberate and visible in Git.
 
 ## Roll out formatting without burying feature diffs
 
-- **Separate the initial formatting commit.** A format-only commit is easier to review and easier to add to `.git-blame-ignore-revs`. This keeps working history easier to follow.
-- **Disable only the rule you mean to change.** ktlint 1.x dropped `disabled_rules`. Use a property such as `ktlint_standard_no-wildcard-imports = disabled` when the team has agreed on that particular exception. Record the reason in a comment.
-- **Keep pre-commit checks optional when startup time hurts.** `./gradlew addKtlintCheckGitPreCommitHook` installs a local check, but launching Gradle on each commit adds latency. The GitHub Actions check remains the shared enforcement point.
-- **Check agreement across tools.** Reformat a file in IntelliJ, run `ktlintCheck`, and inspect the resulting diff. Use files with imports and multiline expressions because those expose common style differences.
+- **Separate the initial formatting commit**: Mixing `ktlintFormat` changes into a feature PR makes code review painful and pollutes `git blame`. Land a dedicated format-only commit first and record its full SHA in `.git-blame-ignore-revs` at the repository root. GitHub honors `.git-blame-ignore-revs` automatically in its web blame view, and teammates can opt in locally with `git config blame.ignoreRevsFile .git-blame-ignore-revs` so original authorship stays intact.
+- **Disable individual rules instead of `disabled_rules`**: ktlint 1.0 removed the legacy `disabled_rules` property. When the team agrees to relax a rule, disable only that rule using `ktlint_standard_<rule-id> = disabled` and add a short comment explaining why.
+- **Weigh the trade-off of Git pre-commit hooks**: `./gradlew addKtlintCheckGitPreCommitHook` can block unformatted commits locally, but spinning up Gradle on every commit adds noticeable latency.
 
-## References
+> Keep pre-commit hooks optional so they don't slow down local iteration, and rely on GitHub Actions `ktlintCheck` as the shared enforcement gate for the team.
+{: .prompt-tip }
+
+## Checklist and references
+
+Before rolling out `.editorconfig` and `ktlint` across a Kotlin repository, verify these four items:
+
+- [ ] Root `.editorconfig` declares `root = true`, sets `ktlint_code_style = intellij_idea` under `[*.{kt,kts}]`, and disables IntelliJ wildcard imports.
+- [ ] Running IntelliJ `Reformat Code` followed immediately by `./gradlew ktlintCheck` produces zero rule conflicts.
+- [ ] Any bulk `ktlintFormat` migration on an existing repository is isolated in its own commit and listed in `.git-blame-ignore-revs`.
+- [ ] GitHub Actions runs `./gradlew ktlintCheck` before `./gradlew test` so style violations fail fast.
 
 {% linkpreview "https://editorconfig.org/" %}
 
-{% linkpreview "https://pinterest.github.io/ktlint/latest/" %}
+{% linkpreview "https://github.com/pinterest/ktlint" %}
 
 {% linkpreview "https://github.com/JLLeitschuh/ktlint-gradle" %}

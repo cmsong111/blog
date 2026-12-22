@@ -142,6 +142,13 @@ git revert -m 1 <머지_커밋_해시>
 
 저장소 설정에서 주요 브랜치의 Force Push를 차단해 두고, 로컬 피처 브랜치에서는 `reset --soft`·`rebase -i` → `--force-with-lease --force-if-includes` → 실수 시 `reflog` 복구 흐름을 익혀 두면 안전하게 깔끔한 히스토리를 유지할 수 있습니다.
 
+### 히스토리 정리 전 체크리스트
+
+- [ ] 히스토리를 재작성하려는 브랜치가 혼자 작업 중인 피처 브랜치이며, `main`·`develop` 등 공유 브랜치가 아닌가?
+- [ ] `git reset --hard`나 `git rebase -i` 실행 전에 `git status`로 미추적·미커밋 변경 사항이 없는지 확인하고, 필요 시 임시 커밋이나 `git stash`로 백업했는가?
+- [ ] 원격 피처 브랜치를 갱신할 때 `--force` 대신 `--force-with-lease --force-if-includes` 별칭(`git pushf`)을 사용하고 있는가?
+- [ ] 이미 공유 브랜치에 병합된 커밋을 되돌릴 때 히스토리 재작성 대신 `git revert`(머지 커밋은 `-m 1`)를 선택했는가?
+
 {% linkpreview "https://git-scm.com/docs/git-push" %}
 
 {% linkpreview "https://git-scm.com/docs/git-reflog" %}

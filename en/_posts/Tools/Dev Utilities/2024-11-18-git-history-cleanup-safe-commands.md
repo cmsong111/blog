@@ -14,21 +14,25 @@ mermaid: true
 
 ## Start with the three states Git tracks
 
-Labels like `wip` and `fix typo` may be fine during implementation, but in review I want each commit to explain a change and ideally build on its own. That helps if I later need to bisect a regression or selectively revert a change. For a small pull request that will be squash-merged, the additional cleanup may offer little value.
+While building a feature, it's natural to accumulate checkpoint commits like `wip`, `fix typo`, or `try again`. Opening a pull request with those untouched scatters the intent across noisy diffs, raises review overhead, and breaks tools like `git bisect` or selective `git revert` whenever intermediate commits fail to compile.
 
-Git tracks the current commit through `HEAD`, the staged snapshot in the index, and the editable files in the working tree. The three common commit-level reset modes differ in which states Git updates.
+Knowing **when not to rewrite history** saves effort as well. If your team squash-merges every small PR into a single commit on `main`, spending ten minutes sculpting local commits adds little value. On medium-to-large pull requests that mix refactoring with new behavior, however, grouping changes into clean, buildable logical commits pays off immediately during review and future incident triage.
 
-| Mode | HEAD | Index | Working tree | Use |
-| :--- | :--- | :--- | :--- | :--- |
-| `--soft` | Moves | Preserved | Preserved | Combine commits or rebuild their messages |
-| `--mixed`, the default | Moves | Reset | Preserved | Stage files and hunks again in separate groups |
-| `--hard` | Moves | Reset | Reset | Restore a specific snapshot and discard tracked edits |
+Every cleanup starts with understanding how `git reset` interacts with Git's three state trees: **`HEAD`** (the current branch tip), the **Index / Staging Area**, and the **Working Directory**.
 
-Check `git status` before rewriting, especially before a hard reset. Commit or stash independent edits first. If the branch is important, a temporary backup branch keeps the old commit reachable while you compare the rewrite.
+| Mode | HEAD | Staging Area (Index) | Working Directory | Typical use |
+| :--- | :---: | :---: | :---: | :--- |
+| `--soft` | Moves | Preserved | Preserved | Combine commits or rewrite commit messages |
+| `--mixed` (default) | Moves | Reset | Preserved | Re-stage files and hunks into clean logical commits |
+| `--hard` | Moves | Reset | Reset (discards edits) | Throw away local tracked changes and return to a snapshot |
+
+`--soft` and `--mixed` never touch files in your working directory, so they are safe for everyday reorganization. `--hard`, on the other hand, immediately overwrites tracked working-tree modifications—always check `git status` and commit or stash anything you care about before running it.
 
 ## Amend one commit or rebuild a group
 
-If I missed a file or mistyped the latest commit message, I use `git commit --amend`. The two examples below illustrate adding a staged file while retaining the old message and replacing the message.
+### Polish the latest commit (`git commit --amend`)
+
+When you forget a file or spot a typo in the commit you just created, `--amend` replaces the branch tip in one step.
 
 ```bash
 # Stage a missing file and amend without changing the message
@@ -39,9 +43,11 @@ git commit --amend --no-edit
 git commit --amend -m "feat: validate JWT expiration"
 ```
 
-Amend creates a replacement commit and moves the branch tip. Staging content, editing the commit message, or changing its metadata changes the commit object ID. If the old commit is already on the remote, a normal push may be rejected as non-fast-forward.
+Under the hood, `--amend` doesn't mutate the existing commit object in place; it writes a brand-new commit with a new SHA-1 hash and moves the branch pointer to it. If the previous commit was already pushed to the remote, a plain `git push` will be rejected as a non-fast-forward update.
 
-For a stack of temporary commits, I sometimes reset to the feature's base and rebuild the stack. `git reset --soft main` works for this when the local `main` is an appropriate base, such as when it still points at the commit I branched from. If `main` has moved independently, first identify the intended base so the new commits don't inadvertently undo unrelated changes.
+### Unpack and regroup multiple WIP commits (`git reset --soft`)
+
+When five or six messy WIP commits have piled up on a feature branch, my go-to pattern is resetting softly back to the base branch (`main`) and re-committing cleanly by feature boundary. Make sure local `main` still points to the commit you branched from (or use the exact merge-base commit) so you don't accidentally revert unrelated commits.
 
 ```bash
 # 1. Move back to main and keep all changes staged
@@ -57,21 +63,23 @@ git add -p src/main/kotlin/com/example/user/UserService.kt
 git commit -m "refactor: simplify user lookup dependencies"
 ```
 
-After the soft reset, `git reset` with no arguments resets the index to `HEAD` and leaves the working tree intact. I can stage a whole directory for one change and use `git add -p` for selected hunks in a file with mixed changes. Check `git diff --cached` before each commit.
+Running `git reset` without arguments clears the staging area while keeping every edit intact in the working tree. From there, stage whole directories for cohesive features and use `git add -p` to split mixed edits inside a single file by hunk. Inspect `git diff --cached` before each commit to make sure every commit stands on its own.
 
-### Use interactive rebase for a narrower edit
+### Edit specific middle commits (`git rebase -i`)
 
-If only a few middle commits need updating, I use interactive rebase.
+When most of your branch is already clean and only a few middle commits need squashing or rewording, interactive rebase is faster than rebuilding the entire branch.
 
 ```bash
 git rebase -i HEAD~4
 ```
 
-Use `pick` to retain a commit, `reword` to change its message, `squash` or `fixup` to combine it with the preceding commit, and `drop` to omit it. Git reapplies the results in the order shown. If the original patches are tightly tangled and replay keeps conflicting, rebuilding the staged diff from the base can be simpler. Review the final diff and run the test suite before replacing a remote tip.
+In the editor, change the action word in front of each commit to `pick` (keep), `reword` (edit message), `squash` (merge into previous and edit message), `fixup` (merge into previous and discard message), or `drop` (remove). Git replays the sequence from oldest to newest. If early patches are tightly tangled and replay triggers repeated merge conflicts, abort with `git rebase --abort` and fall back to the `reset --soft` workflow—it's almost always cleaner.
 
 ## Publish rewritten work with a lease
 
-A rewritten tip and its previous remote history have diverged. An unconditional force push can erase commits someone else has added. `--force-with-lease` protects an expected remote value. It lets Git replace the remote reference when the current tip matches the expected value and rejects the push otherwise.
+Once you rewrite local commits, your feature branch diverges from the remote copy, requiring a force push. Plain `git push --force` blindly overwrites the remote branch regardless of what happened on the server, which can silently erase commits pushed by a teammate or a CI bot.
+
+`--force-with-lease` prevents that mistake using a **Compare-And-Swap (CAS)** check. Git sends the expected remote commit hash stored in your local remote-tracking ref (`refs/remotes/origin/<branch>`). The server accepts the update only if the actual remote `HEAD` still matches that expected hash.
 
 ```mermaid
 flowchart TD
@@ -81,7 +89,7 @@ flowchart TD
     D --> E["Fetch and integrate changes"]
 ```
 
-A colleague's update to the remote feature branch can produce this result.
+If a colleague pushed a new commit to `feat/auth` in the meantime, Git rejects the push safely instead of overwriting their work.
 
 ```bash
 $ git push --force-with-lease origin feat/auth
@@ -90,17 +98,20 @@ To github.com:example/backend-api.git
 error: failed to push some refs to 'github.com:example/backend-api.git'
 ```
 
-The implicit lease often uses the local remote-tracking reference as its expectation. An IDE's background fetch may update that reference to a commit you haven't integrated. `--force-if-includes` adds a check for that implicit lease and requires evidence in the local branch reflog that the remote-tracking tip was integrated. You can also pin the explicit expected object ID when you want the lease to protect a known snapshot.
+> Watch out for background `git fetch` in IDEs: if your editor automatically fetches in the background, `refs/remotes/origin/<branch>` silently advances to the new remote tip even though you never merged it locally, bypassing the default `--force-with-lease` check. Pairing it with `--force-if-includes` (Git 2.30+) adds a second check verifying that the remote tip actually appears in your local reflog before allowing the overwrite.
+{: .prompt-warning }
+
+Save the combined flags as a global Git alias so you never fall back to raw `--force`:
 
 ```bash
 git config --global alias.pushf "push --force-with-lease --force-if-includes"
 ```
 
-On a shared branch such as `main` or `develop`, I use a revert commit instead of rewriting history. Prefer protected branch settings where several contributors share the same base.
+When a lease check rejects your push with `stale info`, treat it as a signal to run `git fetch origin`, inspect what changed on the remote branch with `git log origin/feat/auth..HEAD` and `git log HEAD..origin/feat/auth`, and integrate the remote commits via rebase or merge before pushing again. That short verification step keeps rewritten feature branches safe even when multiple engineers collaborate on the same pull request.
 
 ## Recover an old tip from reflog
 
-A hard reset or a mistaken rebase can make a commit disappear from the ordinary log while the commit object still exists. The reflog records local reference updates. By default, Git expires reachable reflog entries after 90 days and unreachable ones after 30 days, subject to repository settings and cleanup.
+Even if a `git reset --hard` or a botched rebase drops commits from `git log`, Git doesn't immediately delete the underlying commit objects. Every movement of `HEAD` is recorded locally in the **reflog**. By default, Git keeps reachable reflog entries for **90 days** (`gc.reflogExpire`) and unreachable entries for **30 days** (`gc.reflogExpireUnreachable`).
 
 ```bash
 $ git reflog -n 5
@@ -111,7 +122,7 @@ $ git reflog -n 5
 acf8597 HEAD@{4}: commit: wip
 ```
 
-Find the entry before the mistake and note its object ID. Reflog positions shift as new updates occur. Starting a recovery branch lets you confirm the proposed restoration before overwriting the working tree. The two commands below illustrate alternative recovery operations.
+Locate the entry right before the mistake (`HEAD@{2}` in this example) and either reset directly or branch off it to compare safely before overwriting your current working tree.
 
 ```bash
 # Option 1: Reset directly to the prior tip
@@ -121,11 +132,13 @@ git reset --hard HEAD@{2}
 git switch -c recovery/login HEAD@{2}
 ```
 
-Reflog entries can help with committed work. They cannot restore arbitrary edits Git never recorded, so either commit or stash local changes you need before a destructive reset.
+Keep one strict limitation in mind: `reflog` only tracks commits and ref movements that Git actually recorded. Uncommitted edits in your working directory that were never staged or committed cannot be recovered from `reflog`, which is why a quick temporary commit or `git stash` before destructive resets is a habit worth keeping.
 
 ## Preserve history that others depend on
 
-A revert adds the inverse change while keeping the shared commits available. Reverting a merge requires the number of the parent that should remain the mainline.
+Limit history rewrites strictly to **personal feature branches**. Changing commit hashes on shared branches like `main` or `develop` forces every teammate's local branch to diverge, causing duplicate commits and cascading merge conflicts across the team.
+
+When you need to undo a commit that has already landed on a shared branch, leave the history intact and append an inverse commit with `git revert`. For a merge commit, specify `-m 1` to keep the mainline (`main`) parent.
 
 ```bash
 git revert <commit-to-revert>
@@ -133,7 +146,14 @@ git revert <commit-to-revert>
 git revert -m 1 <merge-commit>
 ```
 
-Before publishing a rewrite, check the base and the resulting diff, preserve a backup tip, run tests, and use a lease only on the branch you own. If the lease rejects the update, inspect and integrate the remote change before trying again.
+Enable branch protection rules to block force pushes on primary branches, and rely on `reset --soft` / `rebase -i` → `git pushf` (`--force-with-lease --force-if-includes`) → `reflog` recovery on your own feature branches.
+
+### Pre-cleanup checklist
+
+- [ ] Confirmed the branch being rewritten is a personal feature branch and not a shared branch like `main` or `develop`.
+- [ ] Checked `git status` and backed up any uncommitted work with a temporary commit or `git stash` before running `reset --hard` or `rebase -i`.
+- [ ] Configured and used `--force-with-lease --force-if-includes` (`git pushf`) instead of raw `--force` when updating a remote feature branch.
+- [ ] Used `git revert` (with `-m 1` for merge commits) rather than history rewriting whenever undoing commits already merged into shared branches.
 
 {% linkpreview "https://git-scm.com/docs/git-push" %}
 

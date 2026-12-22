@@ -7,16 +7,22 @@ alt_url: /posts/vite-configuration-splitting-strategy/
 mermaid: true
 ---
 
-> A single `vite.config.ts` is easy to start with. When development starts to need local proxies and production needs its own chunk and minification policy, I split the configuration into a shared base and focused overrides.
+> A single `vite.config.ts` is easy to start with, but once local proxies, HMR options, hidden staging source maps, Terser stripping, and manual vendor chunks pile up, nested conditionals make every edit risky. This guide compares single-file branching against `mergeConfig`-based splitting, walks through a three-layer `base`/`dev`/`prod` setup, and covers merge pitfalls and when to keep one file.
 
 > The build examples use Vite and pnpm. The production snippet uses the Rollup-compatible configuration field and includes a note for Vite 8.
 {: .prompt-info }
 
-## Find the settings that belong together
+---
 
-My development config needs a local API proxy, HMR settings, and readable output when debugging. A staging build may use the same chunk policy as production while keeping hidden source maps for error analysis. A production build may remove debug calls, group third-party code into chunks, or emit compressed variants for a hosting stack that can serve them.
+## 1. Why a single `vite.config.ts` grows fragile and how strategies compare
 
-If every mode check lives inside a single config object, a change to one property can take effect in a mode it wasn't meant for.
+At the start of a project, one `vite.config.ts` file is all you need. As the app moves toward production, each environment pulls the config in a different direction:
+
+- **Development (`dev`)**: Fast inline source maps, local API proxying, HMR WebSocket overrides, and mock middleware.
+- **Staging (`staging`)**: Production-like chunk splitting paired with hidden source maps for error tracking and QA triage.
+- **Production (`prod`)**: Stripping `console.log` and `debugger` calls through Terser, splitting long-lived vendor chunks, and hashed asset filenames.
+
+Keeping every branch inside one function quickly produces overlapping ternaries:
 
 ```typescript
 // Example of a single config with overlapping conditions
@@ -35,30 +41,52 @@ export default defineConfig(({ command, mode }) => {
 });
 ```
 
-For a small config, I keep the shared file. The split becomes useful when I can give each override a purpose that can be explained and tested by itself.
+Once that file stretches past a hundred lines, changing a dev proxy or staging source-map flag can accidentally alter production output. The table below compares both approaches so you can pick the right threshold for your repo.
 
-## Split the base, development, and build settings
+| Criterion | Single `defineConfig(({ command, mode }))` file | Modular split with `mergeConfig` (`base` / `dev` / `prod`) |
+| :--- | :--- | :--- |
+| **Initial setup** | Minimal (one file, no extra CLI flags) | Moderate (three files plus `--config` in scripts) |
+| **Isolation between environments** | Low (nested ternaries make unintended edits easy) | High (dev and prod concerns live in separate files) |
+| **Code review clarity** | Hard to scan once the file exceeds ~100 lines | File path immediately signals which environment changed |
+| **Tool auto-discovery (Vitest, IDE)** | Automatically finds root `vite.config.ts` | Needs a root entry or explicit `--config` path |
+| **Best fit** | Small configs (<50 lines) or apps differing only by `.env` | Growing apps with divergent proxy, chunk, and minifier rules |
 
-The base holds shared framework plugins, path resolution, and asset conventions. The development module owns the local server and proxy. The production module owns output paths, chunk rules, and minification. The staging build can reuse the production structure and select different environment values.
+---
+
+## 2. Three-layer config architecture and how `mergeConfig` works
+
+Splitting configuration into three focused modules gives each file one clear owner.
 
 ```mermaid
 flowchart TD
-    Base["vite.config.base.ts (shared)<br/>• React plugin<br/>• tsconfigPaths<br/>• Asset rules"]
-    
-    Dev["vite.config.dev.ts (development)<br/>• Local server and proxy<br/>• HMR WebSocket<br/>• Build options"]
-    
-    Prod["vite.config.prod.ts (production)<br/>• Terser drop_console<br/>• manualChunks<br/>• Hashed asset names"]
+    Base["vite.config.base.ts (shared)<br/>React plugin / tsconfigPaths / extensions"]
+    Dev["vite.config.dev.ts (development)<br/>Local server / API proxy / inline sourcemap"]
+    Prod["vite.config.prod.ts (production)<br/>Terser drop_console / manualChunks / hashed names"]
     Base -->|"mergeConfig()"| Dev
     Base -->|"mergeConfig()"| Prod
 ```
 
-`Object.assign` and top-level spread copy properties shallowly. If an override has a `build` object, a shallow merge can replace the base's entire `build` object, including optional nested settings. Vite's `mergeConfig` merges nested objects and concatenates arrays such as plugins. That lets each overlay contribute what it owns. I still check the resulting plugin order and avoid registering the same plugin in both layers. [Vite JavaScript API](https://vite.dev/guide/api-javascript.html#mergeconfig)
+1. **`vite.config.base.ts`**: Holds framework plugins, path alias resolution, and file extension conventions shared across every command.
+2. **`vite.config.dev.ts`**: Owns the local dev server port, host binding, API proxy rewrites, and dev-side build source maps.
+3. **`vite.config.prod.ts`**: Owns the output directory, minifier policy, vendor chunk rules, and content-hashed filenames.
 
-## Define the base and two overrides
+### Why `mergeConfig` beats `Object.assign` and object spread
 
-### Shared plugins and resolution
+Plain JavaScript `Object.assign` or `{ ...base, ...prod }` only copies top-level keys shallowly. If the production overlay defines `build` or `plugins`, a shallow spread wipes out the entire `build` object or shared `plugins` array from `base`.
 
-The base installs React and loads TypeScript path aliases. It also defines the file extensions supported by the example. The [path alias guide](/en/posts/vite-typescript-path-aliases/) covers the resolver's TypeScript and Vite sides.
+Vite's **`mergeConfig`** helper performs a config-aware deep merge:
+
+- **Arrays (such as `plugins`)**: Concatenates overlay plugins after the base plugins instead of replacing the array.
+- **Nested objects (`server`, `build`, `resolve`)**: Recursively merges nested properties so base defaults survive unless explicitly overridden.
+- **Aliases (`resolve.alias`)**: Normalizes object and array alias forms before merging them.
+
+---
+
+## 3. Implementing `base`, `dev`, and `prod` config modules
+
+### Shared base: `vite.config.base.ts`
+
+The base module registers React and loads TypeScript path aliases. For how `vite-tsconfig-paths` stays aligned with `tsconfig.json`, see [resolving TypeScript path aliases in Vite projects](/en/posts/vite-typescript-path-aliases/).
 
 ```typescript
 // vite.config.base.ts
@@ -77,9 +105,9 @@ export default defineConfig({
 });
 ```
 
-### Local development server
+### Local development server: `vite.config.dev.ts`
 
-The development config combines the base with the local port, proxy target, and rewrite for `/api`. Its source-map option belongs to the build overlay shown here. Vite's ordinary development transforms handle their own source maps.
+The development overlay layers the local port, network host binding, and `/api` proxy rewrite onto the base. Its `build.sourcemap: 'inline'` applies when testing builds with the dev overlay; Vite's dev server transforms handle their own source maps.
 
 ```typescript
 // vite.config.dev.ts
@@ -108,9 +136,9 @@ export default mergeConfig(
 );
 ```
 
-### Production bundle
+### Production bundle: `vite.config.prod.ts`
 
-The production override sets the output directory, disables source maps, and configures Terser to drop debugging calls. Install Terser as a development dependency when using this minifier. The chunk rules separate React and selected UI libraries, and the output filename settings include content hashes.
+The production overlay sets `outDir`, disables source maps, configures Terser to strip console and debugger statements (install `terser` as a dev dependency when selecting `minify: 'terser'`), and splits React and UI utilities into separate vendor chunks with content hashes.
 
 ```typescript
 // vite.config.prod.ts
@@ -157,11 +185,13 @@ export default mergeConfig(
 );
 ```
 
-A shared chunk can be reused by a browser when its URL and content hash stay the same after a deployment. Chunk changes can also modify references and hashes, so I inspect the resulting graph before assuming that every unrelated edit preserves every vendor URL.
+A vendor chunk only helps browser caching when its URL and content hash remain stable across app deployments. Because chunk boundaries can shift module graphs and hashes, inspect the generated output after editing `manualChunks` instead of assuming unrelated edits keep every vendor URL intact.
 
-## Select the config in package scripts
+---
 
-The CLI's `--config` flag picks the config file. In the example, both build commands run the type checker and use the production overlay, while `--mode` selects staging or production values.
+## 4. Wiring `package.json` scripts and verifying builds
+
+Pass `--config` in `package.json` scripts to bind each command to its overlay. Both build commands below run `tsc --noEmit` first and share the production overlay while `--mode` picks staging or production `.env` files—see [configuring Vite environment variables and modes](/en/posts/vite-env-and-mode-configuration/) for the dotenv precedence rules.
 
 ```json
 // package.json
@@ -175,20 +205,52 @@ The CLI's `--config` flag picks the config file. In the example, both build comm
 }
 ```
 
-If staging needs hidden source maps, add a staging-specific override or a small explicit mode check in the build settings. The two commands shown here share the source-map policy. The [environment and mode guide](/en/posts/vite-env-and-mode-configuration/) explains which dotenv files the selected mode loads.
+If staging needs `sourcemap: 'hidden'` while production disables source maps, add a small `vite.config.staging.ts` overlay or wrap `vite.config.prod.ts` in `defineConfig(({ mode }) => ...)` solely for that option.
 
-## Verify what each command actually used
+### Verifying the development server
 
-Run `pnpm dev` and confirm the server opens on the expected port. Send an API request through the proxy and make sure the backend receives the rewritten path.
+Run `pnpm run dev` and confirm the server binds the expected port and proxies `/api` requests to the local backend with the rewritten path.
 
 ![Vite development console showing the merged config and local proxy](/assets/images/2026-08-12/vite-config-splitting-dev-build-console.png)
-_Figure 1. The development overlay adds the backend proxy to the shared configuration._
+_Figure 1. The development overlay merges with the shared base and binds the backend proxy._
 
-Run `pnpm build:prod` and check the emitted directory for `vendor-react` and `vendor-ui`. Inspect the build logs and generated assets instead of assuming that editing an overlay changed the intended command. In Vite 8 prefer `build.rolldownOptions`. The example uses a function-form chunk rule, and output option compatibility depends on the Vite and Rolldown versions.
+### Verifying the production build
+
+Run `pnpm run build:prod` and inspect `dist/assets/js/` to confirm `vendor-react` and `vendor-ui` are emitted as separate chunks. On Vite 8, prefer `build.rolldownOptions`; the function form of `manualChunks` shown here remains compatible across Rollup and Rolldown, though exact output options depend on your installed version.
 
 ![Production output showing separately emitted React and UI vendor chunks](/assets/images/2026-08-12/vite-config-splitting-prod-build-console.png)
-_Figure 2. The production build emits independent vendor chunks for React and the selected UI libraries._
+_Figure 2. The production build emits independent `vendor-react` and `vendor-ui` chunks alongside the app bundle._
 
-I check the development proxy, mode-dependent values, and production output after changes to the base. That reveals surprises from array order or inherited nested properties before the config reaches CI.
+---
+
+## 5. Operational pitfalls and when not to split Vite configs
+
+> **Warning — Function configs and duplicate plugins in `mergeConfig`**: `mergeConfig(defaults, overrides)` only merges **plain config objects**, not callback functions returned by `defineConfig(({ mode }) => ({ ... }))`. Passing a function directly throws at runtime. If an overlay needs `mode` or `loadEnv`, evaluate the callbacks inside an outer `defineConfig((env) => mergeConfig(baseConfig, prodOverrides(env)))`. Also avoid registering the same plugin in both `base` and `dev`/`prod`: because `mergeConfig` concatenates arrays, duplicate entries run twice.
+{: .prompt-warning }
+
+### Watch for tools expecting a root `vite.config.ts`
+
+If you delete `vite.config.ts` completely and keep only `vite.config.dev.ts` and `vite.config.prod.ts`, tools that auto-discover the default filename—such as `vite preview`, Vitest, Storybook, or editor plugins—may run without your aliases or React plugin. When those tools live in the repo, keep a thin root `vite.config.ts` that delegates by `command`, or pass the config file explicitly in each tool's configuration.
+
+### When not to split `vite.config.ts`
+
+Splitting config files reduces cognitive load in complex apps, not in every repo:
+
+- **Small configs under ~50 lines**: If your project only registers two plugins and a single proxy rule, spreading those settings across three files adds indirection without solving a real problem.
+- **Environments that differ only by `.env` values**: When dev, staging, and production share identical chunking, minification, and plugins, stick to one `vite.config.ts` and separate values through `.env.[mode]` files.
+- **Meta-frameworks wrapping Vite**: If a framework owns the top-level config file and exposes a nested `vite` hook, extract plain helper functions inside that framework config instead of maintaining separate `--config` entrypoints.
+
+---
+
+## 6. Summary and checklist
+
+Splitting a growing Vite config into `base`, `dev`, and `prod` modules with `mergeConfig` keeps environment-specific build policies isolated and easy to review. Whenever you edit the shared base, verify both the dev proxy and the production chunk output locally so array ordering or inherited nested keys never surprise CI.
+
+Before adopting a split Vite config, check these four items:
+
+- [ ] Does every `mergeConfig` call receive plain objects (evaluating any `({ mode }) => ...` callbacks first)?
+- [ ] Have you confirmed no plugin is registered in both `vite.config.base.ts` and an environment overlay?
+- [ ] Do `vite preview`, Vitest, and IDE tools either have a thin root `vite.config.ts` entrypoint or an explicit `--config` path?
+- [ ] After editing `base`, have you verified both `pnpm dev` (proxy routing) and `pnpm build:prod` (vendor chunks and source-map policy)?
 
 {% linkpreview "https://vite.dev/config/" %}

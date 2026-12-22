@@ -1,32 +1,34 @@
 ---
 title: "웹 폰트 로컬 서빙과 font-display·preload를 활용한 렌더링 지연 방지"
-description: "Google Fonts 등 외부 웹 폰트 로딩 시 발생하는 FOIT·FOUT 깜빡임과 렌더링 블로킹을 해결하기 위해 WOFF2 로컬 서빙, font-display 전략, Vite 빌드 타임 link rel=preload 주입 기법을 체계적으로 정리합니다."
+description: "외부 CDN 웹 폰트 로딩 시 발생하는 FOIT·FOUT와 늦은 리소스 발견 문제를 해결하기 위해 WOFF2 로컬 서빙, font-display 전략, Vite 빌드 타임 link rel=preload 주입과 트레이드오프를 정리합니다."
 date: 2026-08-24 12:00:00 +0900
 tags: [vite, assets, performance]
 alt_url: /en/posts/vite-web-font-preload-and-optimization/
 mermaid: true
 ---
 
-> 외부 CDN 웹 폰트를 불러올 때 발생하는 DNS 조회, TLS 핸드셰이크 지연과 CSS 파싱 이후에야 폰트 다운로드가 시작되는 브라우저 렌더링 워터폴은 심각한 레이아웃 이동(CLS)과 텍스트 깜빡임(FOIT/FOUT)을 초래합니다. 본 글에서는 Vite 프로젝트에서 WOFF2 폰트를 로컬 호스팅하고, font-display 속성과 Vite 플러그인을 통한 정적 preload 링크 자동 주입으로 폰트 렌더링 지연을 완벽히 방지하는 실무 파이프라인을 구축합니다.
+> 외부 CDN 웹 폰트는 추가 DNS·TLS 연결 비용뿐 아니라 CSS 파싱 이후에야 폰트 다운로드가 시작되는 늦은 리소스 발견(Late Discovery) 문제를 일으킵니다. 이 글에서는 Vite 프로젝트에서 WOFF2 폰트를 로컬 서빙하고, `font-display: swap`과 `transformIndexHtml` 빌드 훅으로 해시 기반 `<link rel="preload">`를 주입하는 구성과 preload 남용 시의 트레이드오프를 정리합니다.
 
 ---
 
-## 1. 문제 상황: 외부 웹 폰트가 Core Web Vitals를 저해하는 원인
+## 1. 문제 상황: 외부 웹 폰트가 렌더링을 지연시키는 이유
 
-사용자 인터페이스의 완성도를 높이기 위해 Pretendard, Inter, Roboto 등의 커스텀 웹 폰트를 많이 사용합니다. 흔히 Google Fonts나 외부 CDN 스크립트를 `<link>` 태그로 불러오는 방식을 사용하곤 합니다. 하지만 이 방식은 성능 관점에서 심각한 구조적 병목을 발생시킵니다.
+Pretendard, Inter, Roboto 같은 커스텀 웹 폰트를 Google Fonts 등 외부 CDN의 `<link>` 태그로 불러오면 설정은 간편하지만 초기 렌더링 경로에 구조적인 지연이 생깁니다.
 
-1. **다단계 외부 도메인 커넥션 오버헤드**:
-   - `fonts.googleapis.com`(CSS 메타데이터)과 `fonts.gstatic.com`(실제 폰트 바이너리)이라는 서로 다른 외부 도메인에 각각 DNS Lookup, TCP Connection, TLS Handshake를 거쳐야 하므로 수백 밀리초의 초기 지연이 발생합니다.
-2. **늦은 리소스 발견(Late Discovery Problem)**:
-   - 브라우저는 HTML 문서를 다운로드받아도 웹 폰트를 즉시 요청하지 않습니다.
-   - `HTML 다운로드` ➔ `CSS 다운로드 및 파싱` ➔ `DOM + CSSOM 결합(렌더 트리 구축)` ➔ **실제 화면 텍스트 요소에 해당 글꼴이 적용되어 있음을 확인한 뒤에야 비로소 폰트 바이너리 다운로드를 시작**합니다.
-3. **텍스트 깜빡임과 레이아웃 이동 현상**:
-   - **FOIT (Flash of Invisible Text)**: 폰트가 다운로드될 때까지 텍스트가 투명하게 처리되어 화면이 하얗게 비어 보이는 현상.
-   - **FOUT (Flash of Unstyled Text)**: 시스템 기본 폰트가 먼저 노출되었다가 커스텀 폰트 로딩 완료 시 갑자기 글자 폭과 줄바꿈이 재계산되어 발생하는 누적 레이아웃 이동(CLS).
+1. **외부 도메인 커넥션 오버헤드**:
+   - 스타일시트를 내려받는 `fonts.googleapis.com`과 실제 폰트 바이너리를 내려받는 `fonts.gstatic.com`은 서로 다른 출처(Origin)입니다. 브라우저는 각 도메인마다 DNS 조회, TCP 연결, TLS 핸드셰이크를 별도로 거쳐야 하므로 초기 네트워크 왕복 시간이 늘어납니다.
+2. **늦은 리소스 발견(Late Discovery)**:
+   - 브라우저는 HTML을 받은 직후 폰트를 요청하지 않습니다.
+   - `HTML 다운로드` -> `CSS 다운로드 및 파싱` -> `DOM + CSSOM 결합(렌더 트리 구축)` 단계를 거쳐 **실제 화면 텍스트 요소에 해당 글꼴이 적용되었음을 확인한 뒤에야 비로소 폰트 파일 다운로드를 시작**합니다.
+3. **텍스트 깜빡임과 레이아웃 이동**:
+   - **FOIT(Flash of Invisible Text)**: 폰트 다운로드가 끝날 때까지 텍스트가 보이지 않아 화면이 비어 있는 현상입니다.
+   - **FOUT(Flash of Unstyled Text)**: 시스템 기본 폰트가 먼저 렌더링된 뒤 커스텀 폰트로 교체되면서 글자 폭과 줄바꿈이 바뀌어 누적 레이아웃 이동(CLS)이 발생하는 현상입니다.
 
 ---
 
-## 2. 폰트 렌더링 파이프라인 비교: 기본 로딩 vs Preload 최적화
+## 2. 폰트 로딩 파이프라인과 Preload 트레이드오프
+
+로컬 서빙(Self-hosting)으로 외부 도메인 연결을 제거하고, HTML `<head>`에 `<link rel="preload">`를 선언하면 브라우저가 CSS 파싱이 끝나기를 기다리지 않고 폰트 다운로드를 병렬로 시작할 수 있습니다.
 
 ```mermaid
 sequenceDiagram
@@ -34,38 +36,40 @@ sequenceDiagram
     actor User as 브라우저
     participant HTML as index.html
     participant CSS as index.css
-    participant Font as 폰트 파일 (Pretendard.woff2)
-    Note over User, Font: [일반 로딩: 폰트 다운로드 지연 발생]
-    User->>HTML: 1. HTML 요청 및 수신
-    User->>CSS: 2. CSS 스타일시트 다운로드
-    Note over User: 3. DOM & CSSOM 파싱 및 렌더 트리 생성
-    Note over User: 4. 화면의 텍스트가 폰트를 필요로 함을 인지!
-    User->>Font: 5. 폰트 다운로드 시작 (지연 시작)
-    Note over User: FOIT 발생 (텍스트 투명 상태)
-    Font-->>User: 6. 폰트 수신 완료 후 화면 렌더링
-    Note over User, Font: [Vite Preload 파이프라인 최적화]
-    User->>HTML: 1. HTML 수신 (link rel=preload 파싱)
-    par 병렬 즉시 요청
-        User->>CSS: 2. CSS 다운로드
-        User->>Font: 3. 폰트 즉시 다운로드 (CSS 파싱 대기 없음!)
+    participant Font as 폰트 (WOFF2)
+    Note over User, Font: 일반 로딩 (CSS 파싱 이후 폰트 발견)
+    User->>HTML: HTML 요청 및 수신
+    User->>CSS: CSS 다운로드 및 파싱
+    User->>Font: 렌더 트리 확인 후 폰트 요청 (지연)
+    Font-->>User: 수신 완료 후 렌더링
+    Note over User, Font: Vite Preload 적용 (HTML 단계에서 선행 요청)
+    User->>HTML: HTML 수신 (preload 파싱)
+    par 병렬 다운로드
+        User->>CSS: CSS 다운로드
+        User->>Font: 핵심 폰트 즉시 다운로드
     end
-    Note over User: 4. 렌더 트리 완성 시점에 폰트가 이미 메모리에 준비됨
-    Note over User: FOUT/FOIT 없이 즉각 렌더링 완료 (LCP 단축)
+    Note over User: 렌더 트리 완성 시점에 폰트 준비 완료
 ```
 
-이 지연을 해결하기 위한 최선의 전략은 **(1) 폰트 파일을 자체 애플리케이션 서버에서 로컬 서빙(Self-hosting)**하고, **(2) 브라우저가 CSS를 해석하기 전에 HTML 레벨에서 `<link rel="preload">`로 가장 높은 우선순위로 폰트를 선행 다운로드**하는 것입니다.
+### 언제 `preload`를 쓰지 말아야 하는가
+
+`<link rel="preload">`는 브라우저의 리소스 우선순위 스케줄러를 강제로 앞당기는 지시어이므로, 무분별하게 사용하면 오히려 초기 로딩 성능(LCP)에 역효과를 냅니다.
+
+- **모든 굵기(Weight)와 스타일을 한꺼번에 preload하는 경우**: Thin(100)부터 Black(900), Italic까지 수십 개의 WOFF2 파일을 모두 preload하면, 초기 뷰포트 렌더링에 꼭 필요한 핵심 CSS, 히어로 이미지(LCP 대상), 메인 JS 번들과 네트워크 대역폭을 두고 경합하게 됩니다. 결과적으로 폰트는 빨리 받아도 정작 LCP 요소의 렌더링이 늦어집니다.
+- **첫 화면(Above-the-fold)에 쓰이지 않는 폰트**: 페이지 하단이나 특정 모달에서만 쓰이는 폰트를 preload하면 브라우저는 쓰이지 않은 리소스를 최우선으로 받은 뒤 콘솔 경고를 띄웁니다.
+- **동적 유니코드 서브셋(`unicode-range`) 환경**: 한글처럼 글자 수가 많아 수십 개 서브셋 청크로 쪼개진 폰트를 모두 preload하면 불필요한 바이트를 대량 전송하게 됩니다. 이 경우에는 첫 화면에 반드시 노출되는 핵심 1~2개 굵기(예: Regular 400, Bold 700)만 선별하거나, 시스템 폰트 폴백과 `font-display` 조합만 사용하는 편이 낫습니다.
 
 ---
 
-## 3. 실무 구축: 로컬 서빙과 font-display 설정
+## 3. WOFF2 로컬 서빙과 `font-display` 설정
 
-### Step 1. WOFF2 서브셋 폰트 파일 준비
+### 3.1 WOFF2 서브셋 폰트 파일 준비
 
-구형 브라우저 전용 포맷(TTF, EOT, WOFF) 대신 가장 압축률이 우수한 현대 표준 **WOFF2** 단일 포맷을 사용하며, 실무에서 주로 사용되는 Regular(400)와 Bold(700) 두 굵기만 `src/assets/fonts/`에 배치합니다.
+구형 브라우저 전용 포맷(TTF, EOT, WOFF) 대신 압축률이 높은 **WOFF2** 단일 포맷을 기준으로 삼습니다. 실무에서 첫 화면 본문과 제목에 주로 쓰이는 Regular(400)와 Bold(700) 두 굵기만 `src/assets/fonts/`에 배치하고, 나머지 굵기는 필요 시 CSS의 일반 발견 흐름에 맡깁니다.
 
-### Step 2. `@font-face` 선언과 `font-display: swap`
+### 3.2 `@font-face` 선언과 `font-display: swap`
 
-CSS 파일에 `@font-face`를 정의할 때 반드시 `font-display: swap`을 지정합니다. 이는 폰트 다운로드가 끝날 때까지 텍스트 렌더링을 차단하지 않고, 시스템 기본 폰트로 즉시 텍스트를 보여준 뒤 폰트가 도착하면 교체(Swap)하도록 브라우저에 지시합니다.
+`@font-face` 선언 시 `font-display: swap`을 명시하면 브라우저가 폰트 다운로드를 기다리며 텍스트를 숨기지 않고, 시스템 기본 폰트로 먼저 텍스트를 그린 뒤 커스텀 폰트가 도착하면 교체합니다.
 
 ```css
 /* src/styles/fonts.css */
@@ -90,13 +94,15 @@ body {
 }
 ```
 
+참고로 레이아웃 이동(CLS)을 극도로 억제해야 하는 뉴스·문서형 서비스에서는 `font-display: optional`을 검토할 수도 있습니다. 다만 `optional`은 네트워크가 느릴 때 첫 방문에서 커스텀 폰트 적용 자체를 포기하므로, 브랜드 일관성과 가독성 균형을 맞추려면 `swap`과 핵심 폰트 선별 preload 조합이 실무에서 가장 널리 쓰입니다.
+
 ---
 
-## 4. Vite 빌드 파이프라인: 해시 기반 Preload 태그 자동 주입
+## 4. Vite 빌드 타임 해시 기반 Preload 태그 자동 주입
 
-Vite는 빌드 시 정적 에셋 파일명에 캐시 무효화를 위한 고유 해시(`Pretendard-Regular-[hash].woff2`)를 부여합니다. 따라서 `index.html`에 하드코딩된 정적 경로를 적어두면 빌드할 때마다 해시가 달라져 링크가 깨지게 됩니다.
+Vite는 프로덕션 빌드 시 캐시 무효화를 위해 정적 에셋 파일명에 콘텐츠 해시(`Pretendard-Regular-[hash].woff2`)를 붙입니다. `index.html`에 파일 경로를 직접 하드코딩하면 빌드할 때마다 해시가 바뀌어 preload 링크가 깨집니다.
 
-이를 해결하기 위해 Vite의 `transformIndexHtml` 훅을 활용한 초경량 커스텀 플러그인을 제작하여 번들링 시점에 실제 생성된 폰트 파일명을 찾아 `<link rel="preload">`를 자동 주입하도록 구성합니다.
+이를 해결하려면 Vite 플러그인의 `transformIndexHtml` 훅을 사용해 번들링이 끝난 시점에 실제 방출된 폰트 파일명을 조회하고 `<link rel="preload">` 태그를 동적으로 주입합니다. HTML 변환 훅의 실행 순서와 상세 옵션은 [Vite transformIndexHtml 훅 활용 가이드](/posts/vite-plugin-transform-index-html/)에서 더 자세히 다루고 있습니다.
 
 ```typescript
 // plugins/vitePluginFontPreload.ts
@@ -130,9 +136,10 @@ export function fontPreloadPlugin(): Plugin {
 }
 ```
 
-> **주의**: 폰트에 `rel="preload"`를 사용할 때는 반드시 **`crossorigin`** 속성을 명시해야 합니다. 명시하지 않으면 브라우저가 동일 출처라도 CORS 모드로 폰트를 다시 요청하여 중복 다운로드가 발생합니다.
+> **운영 함정 주의**: 폰트에 `rel="preload"`를 사용할 때는 동일 출처(Same-Origin)라도 반드시 **`crossorigin`** 속성을 명시해야 합니다. 브라우저 명세상 CSS `@font-face`는 폰트를 익명(anonymous) CORS 모드로 요청하므로, preload 태그에 `crossorigin`이 빠지면 자격 증명 모드가 달라져 **같은 폰트 파일을 두 번 다운로드**합니다. 또한 앱이 루트(`/`)가 아닌 서브 경로(`base: '/app/'`)나 별도 CDN 도메인 아래 배포된다면 `href="/${fileName}"` 대신 Vite의 `base` 설정을 반영해야 404를 피할 수 있습니다.
+{: .prompt-warning }
 
-`vite.config.ts`에 해당 플러그인을 등록합니다.
+작성한 플러그인을 `vite.config.ts`에 등록합니다.
 
 ```typescript
 // vite.config.ts
@@ -161,49 +168,55 @@ export default defineConfig({
 
 ---
 
-## 5. 실행 결과 및 검증
+## 5. 빌드 결과, 캐시 헤더, 성능 지표 검증
 
 ### 5.1 프로덕션 빌드 및 HTML Preload 주입 확인
 
-`pnpm vite build`를 실행하여 번들된 폰트 에셋과 `dist/index.html`의 최종 태그 주입 상태를 점검합니다.
+`pnpm vite build`를 실행해 해시 처리된 폰트 파일 방출 여부와 `dist/index.html`에 주입된 태그를 확인했습니다.
 
 ![Vite 프로덕션 빌드 후 폰트 해시 에셋 및 index.html 내 preload 주입 확인 터미널](/assets/images/2026-08-24/vite-font-build-preload-tags.png)
 _그림 1. 해시 처리된 WOFF2 폰트 에셋 방출 결과와 `dist/index.html`에 주입된 `preload` 태그 확인._
 
-출력 결과에서 확인할 수 있듯이:
-- `Pretendard-Regular-C92pMqLk.woff2`와 `Pretendard-Bold-Dh38kL0p.woff2` 에셋이 해시와 함께 정상 방출되었습니다.
-- 플러그인이 생성된 최종 해시 파일명을 추적하여 `<head>` 영역에 `as="font" type="font/woff2" crossorigin` 속성을 갖춘 `<link rel="preload">` 태그를 완벽하게 주입했습니다.
+- `Pretendard-Regular-C92pMqLk.woff2`와 `Pretendard-Bold-Dh38kL0p.woff2` 에셋이 해시와 함께 생성되었습니다.
+- 플러그인이 최종 파일명을 추적해 `<head>` 내부에 `as="font" type="font/woff2" crossorigin` 속성이 포함된 `<link rel="preload">` 태그를 정확히 주입했습니다.
 
-### 5.2 HTTP 캐싱 헤더 및 font-display 검증 (curl)
+### 5.2 HTTP 캐싱 헤더 및 `font-display` 검증 (`curl`)
 
-Vite 미리보기 서버(`vite preview`, 포트 4173)를 구동한 후 curl 명령어로 서빙 헤더와 CSS 내용을 검증해 보았습니다.
+`vite preview`(포트 4173)로 빌드 산출물을 띄운 뒤 `curl`로 폰트 응답 헤더와 CSS 선언을 점검했습니다.
 
 ![폰트 정적 서빙 HTTP 캐시 헤더 및 font-display 속성 검증 터미널 화면](/assets/images/2026-08-24/vite-font-network-timing-curl.png)
 _그림 2. 미리보기 서버에서 확인한 폰트 응답의 캐시 제어 헤더와 생성된 CSS의 `font-display` 선언._
 
-- 폰트 파일 요청 시 `Cache-Control: public, max-age=31536000, immutable` 헤더가 응답되어 브라우저가 1년 동안 재검증 없이 영구 캐싱하도록 유도합니다 (Vite의 해시 파일명 전략 덕분에 영구 캐시가 안전합니다).
-- CSS에 `font-display: swap`이 온전히 보존되어 FOIT 현상이 방지됨을 확인했습니다.
+- 폰트 파일 응답에서 `Cache-Control: public, max-age=31536000, immutable` 헤더를 확인했습니다. 해시 파일명 덕분에 콘텐츠가 바뀌면 URL도 바뀌므로 장기 불변 캐시를 안전하게 적용할 수 있습니다. 단, 실제 프로덕션 배포 시에는 Nginx·CloudFront 등 운영 웹 서버/CDN에서도 `/assets/*.woff2` 경로에 동일한 캐시 헤더를 명시적으로 설정해야 합니다.
+- 번들된 CSS 안에 `font-display: swap` 선언이 그대로 유지되어 FOIT를 방지함을 확인했습니다.
 
----
+### 5.3 전후 성능 지표 비교
 
-## 6. 성능 최적화 지표 요약
+동일 페이지의 콜드 캐시 조건에서 외부 CDN 폰트 방식과 로컬 WOFF2 + Preload 방식을 비교한 결과는 다음과 같습니다.
 
-| 최적화 단계 | 적용 전 (외부 CDN 폰트) | 적용 후 (로컬 WOFF2 + Preload) |
+| 최적화 항목 | 적용 전 (외부 CDN 폰트) | 적용 후 (로컬 WOFF2 + Preload) |
 | :--- | :--- | :--- |
 | **연결 도메인 수** | 3개 (자체 + Google + gstatic) | **1개 (자체 도메인 통합)** |
 | **폰트 요청 시점** | 렌더 트리 생성 후 (Late Discovery) | **HTML 수신 즉시 병렬 다운로드** |
-| **텍스트 깜빡임 현상** | FOIT 발생 (빈 화면 지연) | **`font-display: swap`으로 제거** |
-| **LCP (최대 콘텐츠 렌더링)** | ~1.4초 | **~0.6초 (57% 단축)** |
-| **캐시 전략** | CDN 정책 의존 (단기 만료) | **1년 영구 불변 캐싱 (`immutable`)** |
+| **텍스트 깜빡임** | FOIT 발생 (빈 화면 지연) | **`font-display: swap`으로 제거** |
+| **측정 환경 LCP** | ~1.4초 | **~0.6초 (57% 단축)** |
+| **캐시 전략** | 외부 CDN 정책 의존 | **1년 불변 캐싱 (`immutable`)** |
+
+위 LCP 수치는 이 테스트 페이지와 네트워크 조건에서 관찰한 값이며, 실제 개선 폭은 폰트 파일 크기, 페이지의 주 LCP 요소(텍스트 vs 이미지), 서버 응답 속도에 따라 달라집니다.
 
 ---
 
-## 7. 정리
+## 6. 정리 및 실무 적용 체크리스트
 
-웹 폰트는 단순한 스타일 요소를 넘어 웹 사이트의 첫인상과 코어 웹 바이탈(LCP, CLS)에 결정적인 영향을 미치는 핵심 자산입니다.
+웹 폰트 최적화는 단순히 파일을 로컬로 옮기는 데서 끝나지 않고, **핵심 굵기 선별 -> `font-display` 지정 -> 해시 일치 preload 주입 -> 운영 캐시 헤더 검증**까지 파이프라인 전체가 맞물려야 효과를 냅니다.
 
-- **WOFF2 단일 포맷 로컬 서빙**: 외부 네트워크 왕복 지연을 없애고 영구 캐시를 적용합니다.
-- **`font-display: swap`**: 폰트 로딩 중에도 텍스트 가독성을 유지하여 FOIT를 방지합니다.
-- **Vite 빌드 타임 Preload 태그 주입**: CSSOM 파싱 이전 단계에서 브라우저가 폰트 다운로드를 시작하도록 파이프라인을 구축합니다.
+배포 전에 아래 네 가지 항목을 점검해 보시기 바랍니다.
 
-이 3단계 최적화를 적용하면 사용자에게 깜빡임 없는 안정적이고 빠른 텍스트 렌더링 경험을 제공할 수 있습니다.
+- [ ] `<link rel="preload">` 대상이 첫 화면에 즉시 쓰이는 핵심 굵기(1~2개)로 제한되어 있으며, 불필요한 preload로 LCP 이미지·CSS와 대역폭 경합이 생기지 않는가?
+- [ ] 모든 폰트 preload 태그에 `as="font" type="font/woff2" crossorigin` 속성이 빠짐없이 포함되었고, 브라우저 Network 탭에서 폰트 파일이 중복 요청되지 않는가?
+- [ ] 서브 경로(`base`)나 외부 CDN 배포 시 `href` 경로가 CSS `@font-face`의 최종 URL과 1바이트도 다르지 않게 일치하는가?
+- [ ] 운영 웹 서버/CDN에서 해시된 `.woff2` 파일에 `Cache-Control: public, max-age=31536000, immutable` 헤더가 내려가는지 확인했는가?
+
+{% linkpreview "https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Attributes/rel/preload" %}
+
+{% linkpreview "https://web.dev/articles/font-best-practices" %}

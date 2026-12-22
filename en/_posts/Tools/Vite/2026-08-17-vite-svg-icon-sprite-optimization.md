@@ -7,58 +7,62 @@ alt_url: /posts/vite-svg-icon-sprite-optimization/
 mermaid: true
 ---
 
-> A dashboard can use dozens of SVG icons without needing dozens of icon requests. I group the files into a symbol sprite at build time and render each symbol through a small Vue component.
+> An admin console or dashboard often renders dozens of UI icons on a single view. Serving each icon as a separate file adds network overhead and blocks CSS color inheritance, while compiling every icon into a JavaScript component inflates your bundle. This guide sets up an automated DOM symbol sprite with `vite-plugin-svg-icons` and Vue 3, verifies a 38-icon production build, and outlines when a sprite is the wrong delivery choice.
 
 > The example uses Vite, Vue 3, TypeScript, and `vite-plugin-svg-icons`.
 {: .prompt-info }
 
-## Choose how the icon reaches the page
+---
 
-Independent `<img>` assets load through the normal image cache and keep vector data out of the JavaScript. The page may request many files, and CSS on the host element cannot directly set the fill of an external SVG's internal paths. Converting icons to components gives every caller direct control over attributes. The generated component and path data can add substantial JavaScript if many icons are eagerly imported.
+## 1. Comparing SVG delivery strategies and trade-offs
 
-A symbol sprite collects shared shapes under `<symbol>` elements. Each icon instance uses `<use>` to reference one symbol. This fits a view that reuses a known set of icons across tables, navigation, and status badges. An independently loaded image or a lazily imported component can be a better fit for large illustrations and rarely visited feature areas.
+Frontend teams typically ship SVG icons in one of three ways:
 
-| Method | Per-icon request | Styling implications |
-| :--- | :--- | :--- |
-| External image | Usually one per distinct uncached file | Host CSS does not control the image's individual paths |
-| SVG component | Delivered with the JavaScript that imports it | Direct access to props, fill, and other attributes |
-| DOM sprite | The shared registration brings the symbols in together | Symbols can follow `currentColor` when the shapes permit it |
+1. **Individual `<img>` files (`<img src="/icons/user.svg">`)**: Uses the browser's image cache and keeps vector paths out of JavaScript. The trade-off is extra HTTP requests on a cold cache and zero direct CSS `fill` or `color` control over the SVG's internal paths.
+2. **SVG-to-component compilation (`@svgr/rollup`, `vite-plugin-vue-svg`)**: Gives callers full control over props, fill, and attributes. However, every imported SVG compiles into JavaScript component code, so eagerly importing dozens of icons enlarges your main bundle and adds parse work.
+3. **DOM symbol sprite (`<svg><use href="#icon-id" /></svg>`)**: Collects icons into `<symbol id="...">` entries inside one hidden SVG container and references each shape with `<use>`. Icons reuse a single registration without per-icon HTTP requests and inherit `currentColor` from host CSS.
 
-## Build the sprite from the icon directory
+The table below compares all three options side by side.
 
-I use `vite-plugin-svg-icons` to avoid manually editing a large sprite whenever a designer replaces a source SVG. The plugin scans the icon directories, applies SVGO, and assigns a symbol ID to each optimized shape. The runtime registration imports the resulting collection.
+| Dimension | Separate `<img>` files | SVG components (`@svgr`, etc.) | DOM sprite (`vite-plugin-svg-icons`) |
+| :--- | :--- | :--- | :--- |
+| **HTTP requests** | One per uncached icon | Zero (bundled in importing JS chunk) | **Zero per icon (one shared registration)** |
+| **JS bundle impact** | None | High (compiled component AST per icon) | **Low (SVGO-minified XML symbol strings)** |
+| **CSS color control** | Not direct (`filter` workarounds) | Full control via props and CSS | **Direct via `currentColor` inheritance** |
+| **Best fit** | Large illustrations, cacheable artwork | Isolated interactive SVGs on lazy routes | **Shared dashboard and navigation UI icons** |
+
+Maintaining a combined sprite XML file by hand breaks down as soon as designers add or tweak icons every sprint. `vite-plugin-svg-icons` automates scanning, SVGO optimization, and DOM registration inside Vite's build pipeline.
+
+---
+
+## 2. How the `vite-plugin-svg-icons` pipeline works
+
+During dev startup and production builds, `vite-plugin-svg-icons` watches your configured icon folders, runs SVGO to strip editor metadata, converts each file into a `<symbol>`, and exposes a virtual module (`virtual:svg-icons-register`) that mounts the hidden sprite container into `document.body`.
 
 ```mermaid
-flowchart LR
-    subgraph Filesystem["1. Local icon files"]
-        SVG1["src/assets/icons/user.svg"]
-        SVG2["src/assets/icons/dashboard.svg"]
-        SVG3["src/assets/icons/settings.svg"]
-    end
-    subgraph VitePlugin["2. vite-plugin-svg-icons pipeline"]
-        Scan["Scan and watch directories"]
-        SVGO["Optimize the SVGs with SVGO"]
-        Symbol["Convert shapes to symbols"]
-        Sheet["Generate one sprite"]
-        Scan --> SVGO --> Symbol --> Sheet
-    end
-    subgraph RuntimeDOM["3. Browser registration"]
-        Virtual["import 'virtual:svg-icons-register'"]
-        DOMInsert["Mount the hidden SVG sprite"]
-        UseTag["Render instances with use"]
-        Virtual --> DOMInsert --> UseTag
-    end
-    SVG2 --> Scan
-    Sheet --> Virtual
+flowchart TD
+    A["Local SVG folder (src/assets/icons/*.svg)"] --> B["Scan and watch files (Chokidar)"]
+    B --> C["Optimize paths with SVGO"]
+    C --> D["Build single symbol sprite sheet"]
+    D --> E["Mount via virtual:svg-icons-register"]
+    E --> F["Render SvgIcon with use tag"]
 ```
 
-Install the plugin as a development dependency.
+In development, the Chokidar watcher detects added or edited `.svg` files, invalidates the virtual module, and refreshes the in-DOM sprite without requiring manual sprite regeneration.
+
+---
+
+## 3. Configuring the plugin, `SvgIcon` component, and TypeScript types
+
+### Step 1. Install and register the plugin
+
+Install `vite-plugin-svg-icons` as a dev dependency.
 
 ```bash
 pnpm add -D vite-plugin-svg-icons
 ```
 
-The config uses absolute source paths and a symbol ID template of `icon-[dir]-[name]`. A directory name can keep two identically named files from colliding. Add only folders whose icons belong in this shared sprite.
+Configure `vite.config.ts` with absolute paths for `iconDirs`, a `symbolId` pattern (`icon-[dir]-[name]` avoids collisions between identically named files in different subfolders), and SVGO rules.
 
 ```typescript
 // vite.config.ts
@@ -92,11 +96,9 @@ export default defineConfig({
 });
 ```
 
-Remove hard-coded fills only for a collection whose icons are intended to inherit color. A multicolor icon, an intentional `fill="none"`, or a meaningful stroke can change appearance when a broad attribute removal rule is applied. Keep original colors or split the source directories when needed.
+### Step 2. Import the virtual module at app entry
 
-## Register the virtual module and render a symbol
-
-Import `virtual:svg-icons-register` in the application entry. The plugin resolves that identifier to generated code. In the browser, the module inserts the hidden sprite into `document.body`.
+Import `virtual:svg-icons-register` once in `src/main.ts`. Vite resolves this virtual specifier to generated JavaScript that injects the hidden `<svg id="__svg__icons__dom__">` container into `document.body`.
 
 ```typescript
 // src/main.ts
@@ -109,7 +111,9 @@ import 'virtual:svg-icons-register';
 createApp(App).mount('#app');
 ```
 
-The Vue component turns the icon name into the matching fragment reference, applies size and color, and uses the sprite without issuing its own image request. The provided component is decorative. Use an accessible label on the surrounding control when the icon conveys the action.
+### Step 3. Build a reusable `SvgIcon` component
+
+This Vue 3 component maps an icon name to `#icon-<name>`, applies sizing and `currentColor`, and marks the `<svg>` as decorative (`aria-hidden="true"`). The same markup works in React JSX. When an icon button carries meaning without visible text, place `aria-label` on the surrounding `<button>` element. Keep in mind that when `symbolId` uses `icon-[dir]-[name]`, an icon nested under `src/assets/icons/nav/dashboard.svg` resolves to `#icon-nav-dashboard`, so callers pass `'nav-dashboard'` as the `name` prop. Note also that the component uses `xlink:href` for broad legacy browser support, while modern SVG 2 browsers also accept plain `href`.
 
 ```vue
 <!-- src/components/SvgIcon.vue -->
@@ -159,11 +163,9 @@ const iconStyle = computed(() => {
 </style>
 ```
 
-The same structure works in JSX. Use names that include the directory segment when it is part of the plugin's symbol ID. An incorrect name points to a fragment that does not exist, which often looks like a missing icon with no obvious JavaScript error.
+### Step 4. Catch icon name typos with TypeScript
 
-## Give icon names to TypeScript
-
-A union makes allowed icon names explicit. Connect it to the component by importing `IconName` and changing `Props.name` from `string` to that union. Maintain the list when adding icons, or generate it from the source if the collection changes often.
+A broken `<use>` fragment doesn't throw a runtime JavaScript exception—it silently renders blank space. Define an `IconName` union and wire it into `Props.name` (replacing `string`) so typos fail at compile time.
 
 ```typescript
 // src/types/icon.d.ts
@@ -175,18 +177,58 @@ export type IconName =
   | 'arrow-right';
 ```
 
-## Inspect the build and the rendered DOM
+---
 
-Run `pnpm vite build` and check the emitted files. The sample contains 38 input SVGs. SVGO reduced the measured icon data from 48.6 KB to 14.2 KB, about 70.8 percent. The compiled sprite replaced separate output files for those icons, and icon instances no longer needed one HTTP request per shape.
+## 4. Verifying production output and the live DOM
+
+### Production build summary
+
+Run `pnpm vite build` to inspect how many icons the plugin aggregated and how much SVGO trimmed them.
 
 ![Terminal output summarizing the Vite SVG sprite production build](/assets/images/2026-08-17/vite-svg-icons-build-summary.png)
-_Figure 1. The measured build combines 38 inputs and emits the optimized sprite data._
+_Figure 1. The production build aggregates 38 SVGs into a single SVGO-optimized sprite._
 
-In development, inspect the live DOM after the registration module runs. The `__svg__icons__dom__` container holds the `<symbol>` definitions. A component refers to one with a fragment such as `#icon-dashboard`. A raw HTML response can help trace the module entry, but the Elements panel shows the DOM after the module executes.
+In the measured build log:
+
+- **38 individual SVG files** under `src/assets/icons` were detected and combined.
+- SVGO reduced the total icon payload from **48.6 KB to 14.2 KB**—roughly a **70.8% reduction**.
+- None of the 38 icons were emitted as separate files under `dist/assets/`, eliminating per-icon HTTP requests on page load.
+
+### Live DOM inspection in development
+
+In development, inspect the DOM after `virtual:svg-icons-register` runs to verify the symbol container and component fragment references.
 
 ![Vite development inspection showing registered symbols and the SvgIcon fragment reference](/assets/images/2026-08-17/vite-svg-sprite-dom-inspect.png)
-_Figure 2. The hidden container holds the symbols, and an icon instance refers to one by ID._
+_Figure 2. The hidden `__svg__icons__dom__` container holds each `<symbol>`, and `SvgIcon` references it via `#icon-dashboard`._
 
-Check both a visual sample and the Network panel when changing the collection. The sprite saves per-icon fetches, but its registration still ships data for the included set. I also add or edit a temporary icon in development to see how the installed plugin version refreshes the sprite.
+The Elements tree confirms `__svg__icons__dom__` is mounted at the top of `document.body` with each `<symbol>` assigned its expected ID, while `SvgIcon` renders `<use xlink:href="#icon-dashboard">`. Checking the raw initial HTML response alone won't show the injected symbols because `virtual:svg-icons-register` mounts the container at runtime—always verify both the live Elements tree and the Network tab (confirming zero standalone `.svg` requests) after adding or renaming icons.
 
-[Plugin documentation](https://github.com/vbenjs/vite-plugin-svg-icons)
+---
+
+## 5. Production pitfalls and when not to use a DOM sprite
+
+> **Warning — Global `removeAttrs: '(stroke|fill)'` breaks multicolor and stroke-only icons**: Design exports from Figma often hardcode `fill="#000000"`, which blocks CSS `color` inheritance. Stripping `(stroke|fill)` globally fixes monochrome icons, but it also destroys multicolor brand marks and intentional `fill="none"` outlined icons. Split monochrome (`src/assets/icons/mono/`) and multicolor (`src/assets/icons/color/`) assets into separate folders so SVGO only strips fills where intended.
+{: .prompt-warning }
+
+### When not to use a DOM SVG sprite
+
+DOM sprites work best for shared, small UI icons—not every vector file in a repo:
+
+- **Large illustrations, hero artwork, or complex maps**: Anything inside `iconDirs` ships eagerly with `virtual:svg-icons-register`, even on routes that never display it. Serve large SVGs as standalone hashed URLs (see [controlling static assets with Vite import queries](/en/posts/vite-static-assets-query-parameters/)) so browsers can lazy-load and cache them independently.
+- **Huge icon catalogs used mostly on rare screens**: If an app has 300+ icons but the landing page only renders 8, an eager global sprite bloats initial JS parse time. Lazy-load rare icon groups per route instead.
+- **Assets referenced from `<img>` or CSS `background-image`**: External image tags and CSS `url()` rules can't address an in-DOM `<symbol>` ID. Keep email, OG, and CSS background vectors as normal static assets.
+
+---
+
+## 6. Summary and checklist
+
+`vite-plugin-svg-icons` removes per-icon HTTP waterfalls for icon-heavy dashboards while keeping CSS `currentColor` styling and local HMR fast. Pairing it with separate monochrome/multicolor directories and a strict `IconName` union prevents both broken fills and silent missing-icon bugs.
+
+Before rolling out an SVG sprite pipeline, check these four items:
+
+- [ ] Are monochrome icons separated from multicolor or `fill="none"` stroke icons so SVGO `removeAttrs` doesn't corrupt artwork?
+- [ ] Is `Props.name` constrained to an `IconName` union type (rather than raw `string`) so missing symbol IDs fail at compile time?
+- [ ] Do icon-only interactive buttons wrapping `aria-hidden="true"` icons provide an accessible `aria-label`?
+- [ ] Have you excluded large illustrations and rare-route SVGs from `iconDirs` so the eager sprite stays small?
+
+{% linkpreview "https://github.com/vbenjs/vite-plugin-svg-icons" %}

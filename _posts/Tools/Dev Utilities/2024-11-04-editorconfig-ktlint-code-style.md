@@ -26,6 +26,8 @@ alt_url: /en/posts/editorconfig-ktlint-code-style/
 | **강제력** | 없음 | 높음 (위반 시 빌드 실패) |
 | **커버 범위** | 인코딩, 줄바꿈, 들여쓰기, import | Kotlin 컨벤션 규칙 전반 |
 
+그렇다고 `ktlint`만으로 모든 코드 품질 검사를 해결하려 해서는 안 됩니다. `ktlint`는 들여쓰기·공백·import·네이밍 같은 **문법적 포맷팅과 스타일 규칙**에 집중하며, 순환 복잡도(Cyclomatic Complexity), 미사용 함수, 잠재적 버그 패턴 같은 의미론적 정적 분석은 다루지 않습니다. 아키텍처·복잡도 규칙까지 검증해야 한다면 `detekt`를 함께 도입하는 편이 적합합니다. 또한 규칙 커스터마이징 여지를 아예 없애고 Google 스타일로 통일하고 싶다면 `ktfmt`(Spotless)를 선택하는 것이 단순합니다.
+
 ## .editorconfig 설정과 IntelliJ 자동 연동
 
 프로젝트 루트에 `.editorconfig`를 두면 IntelliJ IDEA가 별도 플러그인 없이 자동 인식해 로컬 IDE 설정보다 우선 적용합니다. 최상단에 `root = true`를 선언해 상위 폴더 설정이 섞이지 않도록 막아 둡니다.
@@ -61,6 +63,11 @@ ij_kotlin_packages_to_use_import_on_demand = unset
 - **`charset`, `end_of_line`, `insert_final_newline`**: OS별 줄바꿈(CRLF/LF) 차이와 파일 끝 개행 누락으로 생기는 불필요한 Git diff를 방지합니다.
 - **`ktlint_code_style = intellij_idea`**: `ktlint_official` 스타일은 일부 줄바꿈 규칙에서 IntelliJ 정렬(`Cmd + Option + L`)과 어긋날 수 있습니다. `intellij_idea`로 맞춰 두면 IDE 정렬 직후 `ktlintCheck`를 그대로 통과합니다.
 - **와일드카드 import 차단**: `ij_kotlin_name_count_to_use_star_import`를 `2147483647`로 두고 `ij_kotlin_packages_to_use_import_on_demand = unset`을 지정하면 `.*` 자동 축약을 막아 코드 리뷰 가독성과 ktlint 검사를 동시에 챙길 수 있습니다.
+
+> 주의: `.editorconfig`의 IntelliJ 규칙과 `ktlint` 규칙이 충돌하면 IDE에서 `Reformat Code`를 실행할 때마다 `ktlintCheck`가 실패하는 무한 루프가 생깁니다. 특히 `ktlint_code_style`이 기본값(`ktlint_official`)으로 남아 있거나, 하위 모듈에 별도 `.editorconfig`가 중첩되어 있거나, IntelliJ의 와일드카드 import 허용치가 남아 있는 경우 충돌이 자주 발생하므로 반드시 `[*.{kt,kts}]` 섹션과 `root = true`를 함께 검증해야 합니다.
+{: .prompt-warning }
+
+설정을 바꾼 뒤에는 import와 멀티라인 함수 시그니처가 포함된 파일 하나를 골라 IntelliJ에서 정렬(`Cmd + Option + L`)한 직후 `./gradlew ktlintCheck`를 실행해 IDE와 Gradle 결과가 완전히 일치하는지 확인하는 것이 안전합니다. `.kt`뿐만 아니라 `build.gradle.kts` 같은 `.kts` 파일도 검사 대상이므로 글롭 패턴을 `[*.{kt,kts}]`로 함께 묶어 두어야 합니다.
 
 ## Gradle ktlint 플러그인 설정과 태스크 활용
 
@@ -149,10 +156,17 @@ jobs:
 > Pre-commit Hook은 로컬 커밋 흐름을 끊을 수 있으므로 선택 옵션으로 두고, 최종 강제는 GitHub Actions의 `ktlintCheck`에 맡기는 편이 실무에서 더 쾌적합니다.
 {: .prompt-tip }
 
-## 참고 자료
+## 정리 및 적용 체크리스트
+
+팀 프로젝트에 `.editorconfig`와 `ktlint`를 도입한 뒤 아래 네 가지를 점검하면 IDE·로컬·CI 간 스타일 불일치를 막을 수 있습니다.
+
+- [ ] 프로젝트 루트 `.editorconfig` 최상단에 `root = true`가 선언되어 있고, `[*.{kt,kts}]`에 `ktlint_code_style = intellij_idea`와 와일드카드 import 차단 설정이 포함되어 있는가?
+- [ ] IntelliJ에서 `Reformat Code`를 실행한 직후 `./gradlew ktlintCheck`를 돌려 두 도구 사이에 규칙 충돌이 없는지 확인했는가?
+- [ ] 기존 코드베이스 도입 시 일괄 포맷팅 커밋을 기능 PR과 분리하고 `.git-blame-ignore-revs`에 커밋 해시를 등록했는가?
+- [ ] GitHub Actions 워크플로우에서 `./gradlew ktlintCheck`가 `./gradlew test`보다 먼저 실행되도록 Fail-Fast 순서로 배치했는가?
 
 {% linkpreview "https://editorconfig.org/" %}
 
-{% linkpreview "https://pinterest.github.io/ktlint/latest/" %}
+{% linkpreview "https://github.com/pinterest/ktlint" %}
 
 {% linkpreview "https://github.com/JLLeitschuh/ktlint-gradle" %}

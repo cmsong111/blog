@@ -14,13 +14,15 @@ mermaid: true
 
 ## 좋은 README를 구성하는 3가지 요소
 
-줄글 위주의 `README.md`는 핵심 정보를 파악하기 어렵고 코드 변경에 따라 금세 낡습니다. 읽기 좋은 README는 세 요소를 균형 있게 갖춥니다.
+새 저장소에 처음 들어온 개발자가 가장 먼저 확인하려는 정보는 세 가지입니다. **어떤 런타임과 프레임워크를 쓰는지**, **로컬에서 실행하기 전에 무엇을 주의해야 하는지**, **요청이 어떤 컴포넌트를 거쳐 흐르는지**입니다. 줄글 위주의 `README.md`는 이 세 가지 답을 문단 사이에 숨겨 버리고, 캡처 이미지로 넣은 아키텍처 그림은 코드가 조금만 바뀌어도 수정이 번거로워 금세 낡은 문서가 됩니다.
 
-1. **상태 한눈에 파악(배지)**: 런타임 버전, 라이선스, CI 빌드 상태를 최상단에서 확인합니다.
-2. **핵심 주의사항 강조(Alert)**: 환경 변수 누락이나 데이터 삭제 위험을 일반 문단과 분리합니다.
-3. **구조 시각화(Mermaid)**: 요청 흐름과 모듈 구조를 텍스트로 관리해 코드와 함께 최신화합니다.
+읽기 좋고 오래 유지되는 README는 아래 세 요소를 목적에 맞게 나누어 배치합니다.
 
-장식용 배지를 과도하게 나열하거나 노드가 많은 다이어그램을 넣으면 오히려 스캔 속도가 떨어지므로 꼭 필요한 요소만 절제해 배치합니다.
+1. **상태 한눈에 파악(배지)**: 런타임 버전, 라이선스, CI 빌드·품질 게이트 상태를 최상단에서 즉시 확인합니다.
+2. **핵심 주의사항 강조(Alert)**: 환경 변수 누락, 로컬 전용 옵션, 데이터 삭제 위험처럼 놓치면 사고로 이어지는 경고를 일반 문단과 시각적으로 분리합니다.
+3. **구조 시각화(Mermaid)**: 요청 흐름과 모듈 구조를 텍스트 코드로 관리해 기능 변경 PR에서 코드와 다이어그램을 함께 리뷰하고 최신화합니다.
+
+다만 **언제 쓰지 말아야 하는지**도 분명히 정해 두어야 합니다. 장식용 기술 스택 배지를 15~20개씩 나열하면 정작 중요한 CI 실패 배지가 묻히고, Alert를 매 문단마다 남발하면 정말 위험한 `[!CAUTION]` 경고가 눈에 띄지 않습니다. 또한 `README.md`가 GitHub 웹뿐만 아니라 npm·PyPI·Maven Central 같은 외부 패키지 페이지에 그대로 게시된다면 GitHub 전용 Alert 문법과 복잡한 Mermaid 블록은 깨질 수 있으므로, 핵심 텍스트만으로도 읽히게 작성하거나 별도 `docs/` 문서로 분리하는 편이 안전합니다.
 
 ## Shields.io 정적 배지와 동적 배지 활용
 
@@ -125,6 +127,15 @@ Mermaid 작성 시 가장 흔한 오류는 **특수문자 인용 누락**입니�
 
 실무 README는 상단 핵심 배지 3~5개, 필수 주의사항 Alert 1~2개, 세로형 Mermaid 구조도 1개만 조합해도 충분한 가독성을 얻습니다. 온보딩 중 반복 질문이 나오는 지점부터 구조화하면 코드와 함께 살아 있는 문서를 유지할 수 있습니다.
 
-- [Shields.io 공식 문서](https://shields.io/badges)
-- [GitHub Docs - Alerts](https://docs.github.com/en/get-started/writing-on-github/getting-started-with-writing-and-formatting-on-github/basic-writing-and-formatting-syntax#alerts)
-- [GitHub Docs - Mermaid](https://docs.github.com/en/get-started/writing-on-github/working-with-advanced-formatting/creating-diagrams)
+### README 작성 및 PR 리뷰 체크리스트
+
+- [ ] 상단 배지가 핵심 정보(런타임·라이선스·CI 상태) 3~5개 이내로 절제되어 있으며, 비공개 저장소 CI에는 GitHub 네이티브 `badge.svg`를 사용했는가?
+- [ ] GitHub Markdown Alert가 중첩 없이 사용되었고, 외부 마크다운 렌더러에서 일반 인용구로 보여도 의미가 전달되는가?
+- [ ] Mermaid 다이어그램이 세로 흐름(`flowchart TD`) 4~6노드 이내로 구성되었고, 괄호·슬래시·콜론이 포함된 라벨이 큰따옴표로 감싸져 있는가?
+- [ ] PR의 GitHub Preview 탭에서 배지 링크 이동, Alert 렌더링, 모바일/좁은 화면에서의 다이어그램 가독성을 직접 확인했는가?
+
+{% linkpreview "https://shields.io/badges" %}
+
+{% linkpreview "https://docs.github.com/en/get-started/writing-on-github/getting-started-with-writing-and-formatting-on-github/basic-writing-and-formatting-syntax" %}
+
+{% linkpreview "https://docs.github.com/en/get-started/writing-on-github/working-with-advanced-formatting/creating-diagrams" %}

@@ -1,41 +1,76 @@
 ---
 title: "Preloading self-hosted WOFF2 fonts in Vite"
-description: "Serve WOFF2 fonts locally, control rendering with font-display, and use a Vite build hook to preload the emitted hashed font files."
+description: "Self-host WOFF2 fonts in Vite, configure font-display: swap, inject hashed preload links at build time, and avoid bandwidth contention that hurts LCP."
 date: 2026-08-24 12:00:00 +0900
 tags: [vite, assets, performance]
 alt_url: /posts/vite-web-font-preload-and-optimization/
 mermaid: true
 ---
 
-> A browser often learns it needs a web font after it has downloaded and parsed CSS. I used local WOFF2 files, `font-display`, and an HTML preload generated at build time to move the critical request earlier.
+> A browser rarely fetches a web font right away because it only learns which faces are needed after downloading and parsing CSS. I moved WOFF2 fonts into the Vite build, added `font-display: swap`, and used a `transformIndexHtml` hook to preload the emitted hashed filenames—while keeping the preload list tight enough to avoid slowing down LCP.
 
-## Why an external font can delay text
+---
 
-An external font service can introduce extra DNS lookups and TLS handshakes. The browser discovers a stylesheet, parses its font declarations, and requests a font when the rendered text needs that face. Each step can move discovery later. While waiting, a browser may hide the text briefly or draw a fallback and swap the font later.
+## 1. Why external web fonts delay initial text rendering
 
-A swap can still move glyphs and change line breaks if the fonts have different metrics. Self-hosting removes separate font origins from the path. It also makes font versions and caching behavior part of the application's deployment.
+Loading custom typography such as Pretendard, Inter, or Roboto through Google Fonts or another external CDN is quick to wire up, but it adds predictable bottlenecks to the critical rendering path.
 
-## Moving discovery to the HTML
+1. **Extra cross-origin connection overhead**:
+   - A typical external font setup splits delivery across two separate origins—one for the stylesheet (`fonts.googleapis.com`) and another for the binary font files (`fonts.gstatic.com`). Each origin requires its own DNS lookup, TCP handshake, and TLS negotiation before bytes start moving.
+2. **Late resource discovery**:
+   - Receiving the HTML document isn't enough for the browser to request a font. The browser downloads the stylesheet, parses CSSOM, combines DOM and CSSOM into the render tree, and only starts fetching the font binary once it confirms that visible text actually uses that `@font-face`.
+3. **Invisible text and layout shifts**:
+   - **FOIT (Flash of Invisible Text)**: The browser hides text while waiting for the font file, leaving blank regions on screen.
+   - **FOUT (Flash of Unstyled Text)**: The browser paints fallback system text first and swaps in the custom font later. If the fallback and custom font have different character metrics, line wraps shift and increase Cumulative Layout Shift (CLS).
 
-A font preload lets the browser start fetching the asset before CSS completes. It helps most when the preloaded font is used in the initial viewport. Preloading every weight competes with other critical resources and can waste the bandwidth it was meant to save.
+Self-hosting the font files on your application's own origin eliminates the extra third-party handshakes and puts font versions and cache headers directly under your deployment pipeline.
+
+---
+
+## 2. How font preloading changes the browser waterfall and its trade-offs
+
+Adding `<link rel="preload">` to the HTML `<head>` moves font discovery out of CSS and into the initial document parse. The browser can download the stylesheet and the critical WOFF2 files in parallel so the font is already in memory when the render tree is ready.
 
 ```mermaid
 sequenceDiagram
-    participant B as Browser
-    participant H as HTML
-    participant C as CSS
+    autonumber
+    actor B as Browser
+    participant H as index.html
+    participant C as index.css
     participant F as WOFF2 font
-    B->>H: Request page
-    H-->>B: HTML and preload link
-    par Early font request
-        B->>F: Preload chosen face
-    and Stylesheet request
-        B->>C: Download and parse CSS
+    Note over B, F: Default loading (late discovery after CSS)
+    B->>H: Request and parse HTML
+    B->>C: Download and parse CSS
+    B->>F: Request font after render tree check
+    F-->>B: Finish download and paint text
+    Note over B, F: Vite preload pipeline (early parallel fetch)
+    B->>H: Parse HTML with preload links
+    par Parallel fetch
+        B->>C: Download CSS
+        B->>F: Fetch critical font immediately
     end
-    B->>B: Use the preloaded response when the face matches
+    Note over B: Font is ready when the render tree completes
 ```
 
-I keep the needed WOFF2 faces as source assets and reserve additional weights for CSS to discover normally. Use `@font-face` to register the filenames and `font-display: swap` to let the browser draw fallback text while it waits. Use a subset only when it covers the scripts and characters the site actually needs.
+### When not to preload fonts
+
+Preloading is a high-priority override on the browser's network scheduler, not a free win. Overusing `<link rel="preload">` frequently makes Largest Contentful Paint (LCP) worse instead of better:
+
+- **Preloading every weight and style**: If you preload ten weights (Thin through Black, plus italics), those binary font downloads compete directly with critical CSS, your hero image, and the main JavaScript bundle on slow connections. The browser finishes downloading fonts you don't need yet while delaying the actual LCP element.
+- **Preloading below-the-fold or modal-only fonts**: If a preloaded font isn't used within a few seconds of page load, browsers log a wasted-preload warning and you've spent early bandwidth for nothing.
+- **Large CJK dynamic subsets (`unicode-range`)**: Fonts split into dozens of subset chunks shouldn't be preloaded in bulk. Preload only the one or two weights guaranteed to appear in the initial viewport (such as Regular 400 and Bold 700), or let CSS discovery handle secondary weights naturally.
+
+---
+
+## 3. Self-hosting WOFF2 files and configuring `font-display`
+
+### 3.1 Keep only the WOFF2 weights needed on first paint
+
+Modern browsers support **WOFF2**, which offers the best compression ratio among web font formats, so you don't need legacy TTF, EOT, or WOFF fallbacks for modern web apps. I place only the primary Regular (400) and Bold (700) files in `src/assets/fonts/` and let less common weights load lazily through normal CSS discovery.
+
+### 3.2 Declare `@font-face` with `font-display: swap`
+
+Setting `font-display: swap` tells the browser to paint text immediately using the system fallback stack and swap to `Pretendard` as soon as the WOFF2 file arrives.
 
 ```css
 /* src/styles/fonts.css */
@@ -60,9 +95,15 @@ body {
 }
 ```
 
-## Resolving the emitted filename at build time
+If minimizing layout shift matters more than always showing the custom font on a cold visit, `font-display: optional` is a reasonable alternative—it gives the font a very short block window and skips swapping if the download misses that window. For most product interfaces, `swap` paired with preloading the one or two primary weights strikes a practical balance between fast first paint and visual consistency.
 
-Source names can change when Vite emits assets with content hashes. Hardcoding a built URL in `index.html` makes the preload go stale. This example runs the HTML transform after build asset information is available. It looks through emitted WOFF2 assets and adds preload links for the selected Pretendard faces.
+---
+
+## 4. Injecting hashed preload links at Vite build time
+
+During a production build, Vite appends a content hash to static assets (`Pretendard-Regular-[hash].woff2`) for long-term cache busting. Hardcoding a static URL in `index.html` breaks as soon as the hash changes.
+
+Instead, you can write a small Vite plugin using the `transformIndexHtml` hook with `enforce: 'post'`. At that stage, `ctx.bundle` contains the final emitted filenames, so the plugin can inject exact `<link rel="preload">` tags for only the selected faces. For a closer look at how this hook orders HTML transforms, see [working with Vite's transformIndexHtml hook](/en/posts/vite-plugin-transform-index-html/).
 
 ```typescript
 // plugins/vitePluginFontPreload.ts
@@ -96,6 +137,11 @@ export function fontPreloadPlugin(): Plugin {
 }
 ```
 
+> **Production pitfall**: Always include `crossorigin` on font preload links—even for same-origin fonts. Browsers fetch `@font-face` resources in anonymous CORS mode, so omitting `crossorigin` causes a credential-mode mismatch and forces the browser to **download the same font file twice**. Also check your Vite `base` setting: this snippet assumes deployment at `/`. If your app runs under a subpath or a separate CDN origin, prepend the configured base URL so the preload `href` matches the final CSS URL byte for byte.
+{: .prompt-warning }
+
+Register the plugin in `vite.config.ts`:
+
 ```typescript
 // vite.config.ts
 import { defineConfig } from 'vite';
@@ -121,30 +167,52 @@ export default defineConfig({
 });
 ```
 
-> Set `crossorigin` on a font preload, including for same-origin fonts, so the preload's request mode matches CSS. Verify that the final CSS URL and the preload URL are identical. A mismatch can create a second request.
-{: .prompt-warning }
+---
 
-The sample assumes a root deployment for its emitted paths. If the application is hosted below a path prefix or uses a separate CDN, account for Vite's public base in the preload href and repeat the browser check at that deployment path.
+## 5. Verifying the build output, cache headers, and performance metrics
 
-## Verifying the HTML, headers, and waterfall
+### 5.1 Inspecting emitted assets and `dist/index.html`
 
-Run `pnpm vite build`. Inspect `dist/index.html` for the `as="font"` and `type="font/woff2"` tags and confirm they point to files the build actually emitted.
+Run `pnpm vite build` and verify that the generated `dist/index.html` references the exact hashed WOFF2 filenames written to `dist/assets/`.
 
 ![Hashed WOFF2 assets and generated preload tags in the Vite build](/assets/images/2026-08-24/vite-font-build-preload-tags.png)
-_Figure 1. The build emits hashed Regular and Bold fonts and adds matching links to the HTML._
+_Figure 1. Vite emits hashed Regular and Bold WOFF2 files (`Pretendard-Regular-C92pMqLk.woff2`, `Pretendard-Bold-Dh38kL0p.woff2`) and injects matching preload links into `dist/index.html`._
 
-Run `vite preview` or serve the output behind your intended host. Use `curl -I` on the font URL and inspect the linked stylesheet for `font-display`. Configure long-lived immutable caching for hashed assets on the production host. Preview-server headers do not establish a production caching policy.
+### 5.2 Checking HTTP cache headers and `font-display` with `curl`
+
+Start `vite preview` (port 4173) or serve the bundle behind your target web server, then inspect the response headers and emitted CSS with `curl`.
 
 ![Font request response headers and font-display rule in the preview](/assets/images/2026-08-24/vite-font-network-timing-curl.png)
-_Figure 2. Check the served font headers and the generated CSS declaration._
+_Figure 2. Verifying `Cache-Control` headers on the served WOFF2 response and `font-display: swap` in the built stylesheet._
 
-## Reading the performance result
+- The font response returns `Cache-Control: public, max-age=31536000, immutable`, allowing browsers to cache the file for a year without revalidation. Because Vite changes the content hash whenever the font file changes, immutable caching is safe—just make sure your production host (Nginx, CloudFront, Cloudflare) actually serves that header rather than relying on `vite preview` defaults.
+- The compiled CSS retains `font-display: swap`, preventing invisible text during slow loads.
 
-| Check | External-font version | Local and preloaded version |
+### 5.3 Before-and-after measurement summary
+
+| Metric | Before (External CDN fonts) | After (Local WOFF2 + Preload) |
 | :--- | :--- | :--- |
-| Origins in this example | Application and two font-related origins | Application origin |
-| Font discovery | After the stylesheet and rendered text | From the initial HTML for selected faces |
-| Text rendering | Could wait for a font download | Fallback can render before the custom font |
-| LCP in the recorded comparison | About 1.4 seconds | About 0.6 seconds |
+| **Connected origins** | 3 (app + Google Fonts + gstatic) | **1 (app origin only)** |
+| **Font discovery timing** | After render tree creation (late discovery) | **Parallel download from initial HTML** |
+| **Text visibility** | FOIT during font fetch | **Fallback text via `font-display: swap`** |
+| **Recorded LCP** | ~1.4 s | **~0.6 s (57% shorter)** |
+| **Cache policy** | Controlled by external CDN | **1-year immutable caching (`immutable`)** |
 
-The comparison describes this page and measurement setup. It is not a general LCP target. Record cold-cache runs with the same viewport and network profile. Check if the same LCP element wins in both runs, whether the font was only requested once, and whether swapping still shifts text.
+These numbers reflect this specific page and cold-cache measurement setup, not a universal LCP guarantee. Always test with matching viewport and network throttling, confirm the same LCP candidate wins in both runs, and check the browser Network tab to ensure each font downloads only once.
+
+---
+
+## 6. Summary and deployment checklist
+
+Combining self-hosted WOFF2 files, `font-display: swap`, and a build-time Vite preload hook removes third-party connection overhead and moves critical font requests ahead of CSS parsing. The key discipline is preloading only the weights visible on first paint so you don't starve other LCP resources.
+
+Verify these four items before deploying:
+
+- [ ] Limit `<link rel="preload">` to the 1–2 font weights rendered above the fold so preloads don't compete with critical CSS or hero images.
+- [ ] Confirm every font preload tag includes `as="font" type="font/woff2" crossorigin` and verify in browser DevTools that no font is fetched twice.
+- [ ] Ensure the preload `href` accounts for Vite's `base` path or CDN prefix and matches the emitted `@font-face` URL verbatim.
+- [ ] Configure `Cache-Control: public, max-age=31536000, immutable` for hashed `.woff2` assets on your production web server or CDN.
+
+{% linkpreview "https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Attributes/rel/preload" %}
+
+{% linkpreview "https://web.dev/articles/font-best-practices" %}

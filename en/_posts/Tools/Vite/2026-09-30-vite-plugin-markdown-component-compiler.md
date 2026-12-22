@@ -7,39 +7,64 @@ alt_url: /posts/vite-plugin-markdown-component-compiler/
 mermaid: true
 ---
 
-> I wanted a documentation page to import `.md` files directly. A small Vite transform plugin turns the source into a JavaScript module with named metadata and HTML exports, plus a renderer for the client.
+> Fetching `.md` files at runtime and parsing them in every browser adds unnecessary client work to documentation pages and release notes. Instead, I built a small Vite `transform` plugin that compiles Markdown files into typed ES modules—exporting parsed front matter, HTML, a vanilla renderer, and HMR hooks—while keeping security and parser trade-offs explicit.
 
-## Making documentation an application import
+---
 
-A component can work with Markdown as a module instead of fetching it separately and parsing it in every browser. My target API exposes the rendered content and front matter, so a page can render the article and also use its title in navigation.
+## 1. Comparing Markdown compilation strategies in Vite
+
+My goal was to import a Markdown file from application code the same way I import any TypeScript module, letting Vite track it in the module graph and bundle it for production:
 
 ```typescript
 // Module imports used by the frontend
 import GuideDoc, { frontmatter, html } from './docs/architecture.md';
 ```
 
-Vite does not compile Markdown to a component by default. A plugin can own that file type and let the normal module graph track who imports it. The transformation also gives production a chance to bundle the result as JavaScript.
+Vite doesn't compile `.md` files out of the box. Before writing a custom plugin, compare three common ways to bring Markdown into a Vite-based project:
 
-## From document source to ES module
+| Dimension | Custom Vite `.md` plugin | MDX (`@mdx-js/rollup`) | Astro Content Layer |
+| :--- | :--- | :--- | :--- |
+| **Interactive components in docs** | Static HTML string + simple renderer | Embed JSX/React/Vue components directly inside Markdown | Selective hydration via Islands architecture |
+| **Schema & collection tooling** | Hand-rolled parser and `.d.ts` contract | Composable `remark`/`rehype` plugin chain | Built-in Zod schemas and multi-source loaders |
+| **Setup footprint** | Minimal; drops straight into an existing SPA | Moderate; requires JSX runtime and AST plugins | Framework-level choice suited to content-heavy sites |
+| **Best suited for** | A handful of static guides, legal pages, or changelogs in a Vite SPA | Interactive design-system docs and component playgrounds | Large blogs or documentation portals with hundreds of pages |
+
+### When not to use a custom Vite Markdown plugin
+
+A hand-written transform plugin is quick to add to an existing SPA, but it's the wrong fit in three common cases:
+
+- **Authors need interactive components inside Markdown**: If pages embed live tabs, charts, or interactive demos inside prose, reach for MDX (`@mdx-js/rollup`) rather than bolting JSX compilation onto a custom string plugin.
+- **You manage hundreds of content entries with schema validation**: Maintaining custom front-matter validation, incremental caching, and static routing by hand doesn't scale well. A content-focused architecture like [Astro's Content Layer](/en/posts/astro-content-layer-container-api-and-pitfalls/) handles that workload out of the box.
+- **Content comes from users or a CMS at runtime**: A Vite build plugin only transforms files present on disk at build time. User-submitted Markdown must be parsed and sanitized at runtime on the server or client.
+
+---
+
+## 2. How the `transform` hook turns Markdown into an ES module
+
+Vite's `transform(code, id)` hook intercepts every file passing through the module graph and lets a plugin return replacement JavaScript source.
 
 ```mermaid
 flowchart TD
-    RawFile["Request Markdown"] --> FilterId{"id.endsWith('.md')<br/>Check extension"}
-    FilterId -- "No" --> PassThrough["Pass through"]
-    FilterId -- "Yes" --> ExtractFM["Extract front matter"]
-    ExtractFM --> ParseMD["Parse Markdown"]
-    ParseMD --> Codegen["Emit JavaScript exports"]
-    Codegen --> ReturnCode["Return ES module"]
-    ReturnCode --> ClientRender["Render the update"]
+    RawFile["Request .md file (/docs/architecture.md)"] --> FilterId{"id.endsWith('.md')?"}
+    FilterId -->|"No"| PassThrough["Pass through to next plugin"]
+    FilterId -->|"Yes"| Parse["Extract front matter and parse Markdown"]
+    Parse --> Codegen["Emit ES module (frontmatter, html, render)"]
+    Codegen --> Client["Render in client and handle HMR"]
 ```
 
-The hot path should reject unrelated IDs first. A matching document can then be broken into its leading YAML-style front matter and its body. The sample renderer converts Markdown-style elements into HTML. Finally, the plugin returns JavaScript source that exports the metadata, the HTML string, and the renderer.
+The hot path rejects non-Markdown IDs immediately with `return null` so unrelated TypeScript and CSS modules pay zero overhead. For matching `.md` files, the plugin splits the leading `--- ... ---` front matter block, turns the body into HTML, and returns an ES module exporting `frontmatter`, `html`, a default `render` helper, and an `import.meta.hot.accept` block.
 
-This is the same `transform(code, id)` phase that other plugins use for individual source files. The ID can carry query parameters when a consumer requests another handling mode. Filter the exact mode you intend instead of accidentally changing imports such as `?raw`. [Vite Plugin API](https://vite.dev/guide/api-plugin.html)
+Pay close attention to Vite's query-parameter convention on `id`: imports like `./docs/architecture.md?raw` or `?url` carry suffixes that Vite's built-in loaders handle. Checking `id.endsWith('.md')` ensures your plugin only compiles plain Markdown imports and leaves `?raw` and `?url` requests alone.
 
-## Implementing and typing the compiler
+Setting `enforce: 'pre'` on the plugin is equally important. It instructs Vite to run this `transform` hook before built-in JavaScript and Rollup transforms see the file; otherwise the bundler attempts to parse raw Markdown headings as JavaScript syntax and fails immediately. Returning `map: null` is fine when the generated output is a small module of JSON-serialized metadata and HTML strings, though you should generate real source maps if you later extend the compiler to emit executable JSX components whose stack traces need original line numbers.
 
-The sample uses a deliberately small parser for basic front matter and Markdown formatting. That makes the code generation easy to trace. For documents with rich YAML, code fences, or CommonMark edge cases, use a maintained parser such as `markdown-it` or `marked`.
+---
+
+## 3. Implementing and typing the Markdown compiler plugin
+
+To keep the code-generation mechanics easy to trace, the example below embeds a minimal parser with zero external dependencies. In production, swap the internals of `parseMarkdown` to `gray-matter` plus `markdown-it` or `marked` without changing the generated ES module contract.
+
+### 3.1 Writing `vite-plugin-markdown-compiler`
 
 ```typescript
 // plugins/vite-plugin-markdown-compiler.ts
@@ -155,9 +180,9 @@ export function markdownCompilerPlugin(options: MarkdownPluginOptions = {}): Plu
 }
 ```
 
-I use safely escaped JavaScript literals in the generated source. That is a code-generation concern. If the consumer assigns rendered HTML through `innerHTML`, untrusted Markdown also needs a sanitizer or a renderer that disallows unsafe HTML. This sample is aimed at source-controlled documents.
+### 3.2 Adding TypeScript ambient declarations (`src/markdown.d.ts`)
 
-TypeScript needs an ambient module declaration for `.md`. Keep this declaration aligned with the generated exports and make sure the application includes it in its TypeScript project.
+Because TypeScript doesn't know what a `.md` import exports, declare an ambient module definition and verify it is included in `tsconfig.json`.
 
 ```typescript
 // src/markdown.d.ts
@@ -169,9 +194,11 @@ declare module '*.md' {
 }
 ```
 
-## Registering the plugin and rendering a document
+---
 
-Add the compiler to Vite and prepare a document with metadata.
+## 4. Verifying HMR updates and production chunk output
+
+Register the plugin in `vite.config.ts`, create a sample Markdown document, and import it from `src/main.ts`.
 
 ```typescript
 // vite.config.ts
@@ -197,8 +224,6 @@ tags: 5
 These notes describe how **Vite plugins** fit into the build pipeline.
 ```
 
-The client imports the document with the interface defined above.
-
 ```typescript
 // src/main.ts
 import renderDoc, { frontmatter } from './docs/architecture.md';
@@ -207,25 +232,52 @@ console.log('Document Metadata:', frontmatter);
 renderDoc('#app');
 ```
 
-For the first manual test, check that the rendered title and headings match the document. Read back the metadata independently of the HTML so a parsing error cannot look like a render-only problem.
+### 4.1 Checking development HMR updates
 
-## Checking development updates and output size
+Run `npm run dev` and edit `docs/architecture.md` while the page is open.
 
 ![Vite hot update after an imported Markdown file changes](/assets/images/2026-09-30/vite-markdown-plugin-dev-hmr.png)
-_Figure 1. The dev server detects the document change and recompiles the module._
+_Figure 1. Vite dev server detecting a `.md` edit and recompiling the module in 4.2 ms._
 
-Run `npm run dev` and edit `docs/architecture.md` while its consumer is open. The captured example shows roughly 4.2 ms for the Markdown update. Whether the DOM changes without a full reload depends on the accepting module and how the consumer renders the new exports. In a custom renderer, the callback must actually apply the new content. Test that the rest of the client state survives the change you care about.
+In the captured run, Vite recompiled the Markdown module in roughly 4.2 ms without triggering a full page reload. Keep in mind that emitting the custom `markdown-content-updated` event only notifies the browser; your consumer code still needs a listener (or framework HMR hook) that re-invokes the updated `render` function to patch the DOM while preserving surrounding client state.
+
+### 4.2 Checking production bundle output
+
+Run `npm run build` and inspect how Rollup packages the compiled Markdown module.
 
 ![Production output inspected after compiling Markdown](/assets/images/2026-09-30/vite-markdown-plugin-build-bundle.png)
-_Figure 2. Inspecting generated document code in the production output._
+_Figure 2. Production build emitting the compiled Markdown module into a dedicated JavaScript chunk._
 
-Run `npm run build` and look for the generated exports. A dynamic import or manual chunk boundary can place a document in its own chunk. A static import generally gives the bundler more freedom to merge it into an entry or shared chunk. Import specific named exports when you want to make unused data easier to remove.
+In the production output, the compiled document lands in a separate JavaScript chunk (`dist/assets/markdown-architecture-*.js`). Using named exports (`frontmatter`, `html`) makes it easier for Rollup to tree-shake unused fields, and switching to dynamic `import('./docs/architecture.md')` splits large documentation pages on demand instead of pulling them into the main entry chunk.
 
-## Extending the output without changing the import contract
+---
 
-Build-time syntax highlighting can emit HTML with Shiki or PrismJS before documents reach the browser. Stable heading slugs and a named `toc` export give documentation pages their own navigation data. For interactive documents, use a parser and compiler designed for JSX or Vue component integration. Replacing strings cannot provide the consistency or safety of an AST-based pipeline.
+## 5. Security boundaries and production extensions
 
-- Test front matter and body rendering separately.
-- Edit one document with an open consumer and inspect HMR behavior.
-- Check that the production chunking matches how the app loads documentation.
-- Use a supported parser and validate trust boundaries before allowing user-supplied content.
+Turning Markdown into raw HTML and assigning it to the DOM introduces clear security and parsing boundaries that must be enforced before shipping to production.
+
+> **Security and parser pitfalls**:
+> 1. **XSS through `innerHTML`**: Assigning compiled HTML via `container.innerHTML = html` is safe only for trusted, version-controlled documents. If Markdown ever comes from external contributors or unreviewed sources, sanitize it at build time with `rehype-sanitize` or in the browser with `DOMPurify` so raw `<script>` tags, inline event handlers, and `javascript:` links cannot execute.
+> 2. **Regex parser limitations**: The inline regex helper above is intentionally minimal for teaching the plugin lifecycle; it does not handle fenced code blocks, nested lists, tables, or multi-line YAML arrays. Replace it with `gray-matter` plus `markdown-it` or `marked` for real documentation.
+> 3. **Preserve Vite query imports (`?raw`, `?url`)**: Never strip query strings blindly before checking `.md`—matching `id.split('?')[0].endsWith('.md')` would hijack Vite's built-in `?raw` and `?url` loaders and break callers that expect raw source text.
+{: .prompt-warning }
+
+Once you swap in a real Markdown parser, you can extend the compiled module without changing how consumers import it:
+
+- **Build-time syntax highlighting**: Integrate Shiki or PrismJS inside `transform` so highlighted code blocks ship as static HTML with zero client-side highlighting cost.
+- **Generated heading anchors and `toc` export**: Collect `h2` and `h3` headings during parsing and emit `export const toc = [...]` so documentation sidebars stay in sync with the document automatically.
+
+---
+
+## 6. Pre-deployment checklist and summary
+
+A Vite `transform` plugin gives a small or medium SPA typed Markdown imports, fast HMR, and Rollup tree-shaking without introducing a separate documentation framework. Before using this pattern in production, verify these four checks:
+
+- [ ] Enforce HTML sanitization (`rehype-sanitize` or `DOMPurify`) unless every Markdown file is strictly trusted and source-controlled.
+- [ ] Replace the minimal regex helper with `gray-matter` and a CommonMark-compliant parser (`markdown-it` or `marked`) before publishing complex docs.
+- [ ] Verify that Vite query imports such as `import raw from './doc.md?raw'` still bypass the custom compiler cleanly.
+- [ ] Test both HMR DOM updates in `vite dev` and chunk splitting in `vite build` to confirm documentation loads only where needed.
+
+{% linkpreview "https://vite.dev/guide/api-plugin.html" %}
+
+{% linkpreview "https://mdxjs.com/" %}

@@ -25,7 +25,7 @@ IntelliJ HTTP Client는 텍스트 기반 `.http` 파일로 요청을 관리하�
 | 환경 변수 보안 | 공개·비공개 JSON 파일 분리 | 워크스페이스 변수·Vault 지원 |
 | 부가 기능 | JS 검증 스크립트, CI CLI 실행 | Mock Server, 공개 문서 포털 내장 |
 
-백엔드 팀 내부에서 코드와 함께 API 시나리오를 유지하고 CI까지 연결할 때는 HTTP Client가 가볍고 일관적입니다. 반면 IDE를 쓰지 않는 기획·QA 직군과 협업하거나 Mock Server가 필요하다면 Postman이 더 적합합니다.
+백엔드 팀 내부에서 코드와 함께 API 시나리오를 유지하고 CI까지 연결할 때는 HTTP Client가 가볍고 일관적입니다. 반대로 **언제 쓰지 말아야 하는지**도 분명합니다. IntelliJ Ultimate 라이선스가 없는 팀원이 많거나, 비개발자 QA·기획 직군이 직접 요청을 보내고 응답을 확인해야 한다면 진입 장벽이 높습니다. 또한 API 계약 확정 전 프론트엔드에 제공할 Mock Server나 공개 API 문서 포털이 필요하다면 Postman이나 OpenAPI 기반 도구가 더 적합합니다.
 
 ## 환경 변수 파일 분리와 Git 보안 관리
 
@@ -181,6 +181,15 @@ docker run --rm -i \
 2. **`client.global`의 휘발성과 실행 순서**: 전역 변수는 IDE 재시작이나 `ijhttp` 종료 시 사라지므로, 시나리오 파일 상단에 로그인 요청을 배치해 실행 순서 의존성을 명확히 두어야 합니다.
 3. **`multipart/form-data` 빈 줄과 종료 경계선**: 파트 헤더와 본문 사이에는 반드시 **빈 줄 하나**가 있어야 하며, 마지막 경계선은 `--WebAppBoundary--`처럼 하이픈 두 개로 닫아야 400 오류를 피할 수 있습니다.
 
-### 참고 자료
+## 정리 및 적용 체크리스트
+
+팀 저장소에 `.http` 시나리오와 `ijhttp` 실행 흐름을 도입하기 전에 아래 항목을 먼저 점검해 두면 보안 사고와 CI 실패를 줄일 수 있습니다.
+
+- [ ] `**/http-client.private.env.json`과 `.idea/httpRequests/`가 `.gitignore`에 등록되어 있고, 팀원 온보딩용 `.example` 템플릿을 함께 관리하는가?
+- [ ] 로그인 요청을 시나리오 상단에 배치하고 `response.status`와 `accessToken` 존재 여부를 `client.assert()`로 검증하는가?
+- [ ] `@RequestPart` 멀티파트 요청에서 JSON 파트에 `Content-Type: application/json`, 헤더·본문 사이 빈 줄, 종료 경계선(`--boundary--`)이 모두 지켜졌는가?
+- [ ] CI 파이프라인에서 `ijhttp --report`를 실행해 JUnit 리포트가 생성되고, 테스트 실패 시 빌드가 정상적으로 중단되는가?
 
 {% linkpreview "https://www.jetbrains.com/help/idea/http-client-in-product-code-editor.html" %}
+
+{% linkpreview "https://www.jetbrains.com/help/idea/http-client-cli.html" %}

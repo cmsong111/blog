@@ -196,5 +196,23 @@ curl -sS -X POST https://jsonplaceholder.typicode.com/posts \
 
 ## 정리 및 실무 적용 기준
 
-- **로컬 수동 탐색**: Docker **Mailpit**으로 메일 발송을 격리하고, **Webhook.site**로 콜백 스펙을 확인하며, **httpbin.org**와 **JSONPlaceholder**로 클라이언트 타임아웃·장애 처리·JSON 매핑을 검증합니다.
-- **CI 자동화 테스트**: 공용 외부 서비스에 의존하면 테스트가 불안정해지므로 `WireMock`, `MockWebServer`, Testcontainers 기반 로컬 컨테이너로 결정론적인 환경을 유지합니다.
+### 로컬 모킹 도구 vs 실제 외부 연동 (언제 쓰지 말아야 하는가)
+
+위 네 가지 유틸리티는 로컬 개발 속도를 크게 높여 주지만, 모든 검증을 대체하지는 못합니다. 아래 영역은 반드시 스테이징 환경의 실제 샌드박스나 제어 가능한 테스트 더블로 검증해야 합니다.
+
+- **실제 메일 배달률과 인증 헤더(SPF/DKIM/DMARC)**: Mailpit은 메일 본문 렌더링과 첨부파일만 검증합니다. 실제 AWS SES나 Gmail 수신함에서 스팸으로 분류되는지, TLS 인증서나 발송 도메인 인증이 통과하는지는 스테이징 샌드박스 발송으로 별도 확인해야 합니다.
+- **실제 서명 검증·네트워크 경계**: Webhook.site로 페이로드 구조를 파악한 뒤에는, PG사·OAuth 제공자가 요구하는 HMAC 서명 검증, IP 화이트리스트, mTLS·타임아웃 계약까지 실제 연동 구간에서 최종 점검해야 합니다.
+- **CI 자동화 테스트의 공용 서비스 의존 금지**: `httpbin.org`와 `JSONPlaceholder`는 공용 인터넷 서비스이므로 간헐적 지연이나 장애가 발생하면 CI 빌드가 무작위로 실패합니다. 자동화 테스트에는 `WireMock`, `MockWebServer`, Testcontainers 기반 로컬 컨테이너로 결정론적인 환경을 유지해야 합니다.
+
+### 실무 적용 체크리스트
+
+- [ ] `spring.mail`의 Mailpit 설정이 `application-local.yml`로 격리되어 있고, 기본 `application.yml`에 운영 SMTP 계정이 노출되지 않았는가?
+- [ ] Webhook.site에 전송하는 요청이 샌드박스 더미 데이터로만 구성되어 있으며, 실제 고객 PII나 운영 시크릿이 포함되지 않았는가?
+- [ ] `RestClient`의 연결 타임아웃(`connectTimeout`)과 읽기 타임아웃(`readTimeout`)을 분리해 지연(`/delay/2`)과 5xx 오류(`/status/503`) 예외 처리를 각각 검증했는가?
+- [ ] CI 파이프라인의 자동화 테스트는 공용 `httpbin.org`·`JSONPlaceholder` 대신 `WireMock`·`MockWebServer`·로컬 컨테이너를 사용하도록 분리했는가?
+
+{% linkpreview "https://mailpit.axllent.org/" %}
+
+{% linkpreview "https://httpbin.org/" %}
+
+{% linkpreview "https://jsonplaceholder.typicode.com/guide/" %}

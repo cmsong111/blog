@@ -1,58 +1,73 @@
 ---
 title: "Vite server.proxy 설정을 활용한 로컬 CORS 해결 및 인증 쿠키 포워딩"
-description: "Vite 개발 서버의 server.proxy 옵션을 통해 로컬 개발 환경의 CORS 제약과 SameSite 인증 쿠키 누락 문제를 해결하고, proxyRes 후킹으로 Set-Cookie 도메인을 재작성하는 실무 기법을 정리합니다."
+description: "Vite 개발 서버의 server.proxy로 로컬 CORS와 SameSite 인증 쿠키 누락을 해결하고, 대안(CORS 허용·Nginx 프록시) 비교와 proxyRes 훅의 Set-Cookie 재작성 기법을 정리합니다."
 date: 2026-08-28 12:00:00 +0900
 tags: [vite, dev-server, networking, security]
 alt_url: /en/posts/vite-server-proxy-cors-cookie-handling/
 mermaid: true
 ---
 
-> 로컬 개발 환경에서 SPA 프론트엔드와 독립된 백엔드 API 서버를 연동할 때 브라우저의 동일 출처 정책(SOP)으로 인한 CORS 오류와 인증 쿠키 유실은 빈번히 마주하는 장벽입니다. 본 글에서는 Vite 개발 서버의 `server.proxy` 옵션이 내부적으로 어떻게 동작하는지 분석하고, 호스트 헤더 변경(`changeOrigin`), 경로 재작성(`rewrite`), 그리고 `configure` 이벤트 훅을 활용해 백엔드의 `Set-Cookie` 헤더를 로컬 도메인에 맞게 변환하여 세션을 안전하게 유지하는 실무 구현법을 정리합니다.
+> 로컬 개발 환경에서 Vite(`localhost:5173`)와 백엔드 API(`localhost:8080`)를 함께 띄우면 같은 `localhost`라도 포트가 달라 동일 출처 정책(SOP)과 쿠키 저장 규칙에 부딪힙니다. 이 글에서는 Vite `server.proxy`의 동작 원리와 대안 비교, `changeOrigin`·`rewrite`·`ws` 옵션, 그리고 `configure` 훅으로 `Set-Cookie` 헤더를 로컬 환경에 맞게 정제하는 방법을 정리합니다.
 
 ---
 
-## 1. 배경: 로컬 개발 환경에서의 CORS와 인증 쿠키 문제
+## 1. 배경: 로컬 개발 환경의 CORS와 인증 쿠키 분리 이해
 
-현대 웹 애플리케이션 개발에서는 프론트엔드와 백엔드가 서로 다른 포트나 도메인에서 실행되는 경우가 일반적입니다:
+프론트엔드와 백엔드를 별도 프로세스로 실행하는 로컬 개발 환경에서는 보통 다음 구성을 사용합니다.
 
 - **프론트엔드 (Vite Dev Server)**: `http://localhost:5173`
 - **백엔드 API 서버 (Spring Boot / Express)**: `http://localhost:8080`
 
-브라우저는 보안을 위해 **동일 출처 정책(Same-Origin Policy, SOP)**을 강제합니다. 프토토콜, 호스트, 포트 중 하나라도 다르면 브라우저는 서로 다른 출처(Origin)로 간주합니다.
+브라우저는 보안을 위해 **동일 출처 정책(Same-Origin Policy, SOP)**을 적용합니다. 출처(Origin)는 프로토콜, 호스트, 포트의 조합이므로 `http://localhost:5173`과 `http://localhost:8080`은 호스트명이 같아도 서로 다른 출처로 취급됩니다.
 
-이때 백엔드에 `Access-Control-Allow-Origin` 설정이 되어 있지 않거나, 브라우저의 OPTIONS 프리플라이트(Preflight) 요청이 거부되면 즉시 CORS 에러가 발생합니다. 더 큰 문제는 **인증 쿠키(Session Cookie, Refresh Token)**입니다. 백엔드에서 `Set-Cookie` 헤더를 내려줄 때 `Domain`이 백엔드 주소로 지정되어 있거나 `SameSite=Strict/Lax` 및 `Secure` 속성이 걸려 있다면, 다른 출처인 `localhost:5173` 브라우저는 이 쿠키의 저장을 거부하거나 후속 API 요청 시 쿠키를 전송하지 않습니다.
+여기서 실무자가 자주 혼동하는 지점은 **CORS 검사와 쿠키 저장·전송 규칙이 별개**라는 점입니다.
 
-이러한 문제를 해결하기 위해 백엔드 코드 전반에 불필요한 로컬 전용 CORS 완화 코드를 넣는 대신, **Vite 개발 서버 자체를 리버스 프록시(Reverse Proxy)로 동작**시키는 것이 가장 깔끔한 실무적 접근법입니다.
+1. **CORS 제약**: 백엔드에 `Access-Control-Allow-Origin` 및 `Access-Control-Allow-Credentials` 헤더가 없거나 `OPTIONS` 프리플라이트(Preflight)가 거부되면 브라우저가 응답을 차단합니다.
+2. **인증 쿠키(`Set-Cookie`) 제약**: 쿠키는 포트 속성이 없기 때문에 `localhost`의 두 포트는 같은 사이트(Same-Site)로 취급되기도 하지만, 백엔드가 `Domain=.backend.internal`처럼 배포 전용 도메인을 지정하거나 HTTP 로컬 환경에서 `Secure` 플래그를 붙이면 브라우저는 CORS를 허용해 두었더라도 쿠키를 저장하거나 전송하지 않습니다.
+
+로컬 개발 편의를 위해 백엔드 코드에 임시 CORS 예외를 추가하는 대신, **Vite 개발 서버를 리버스 프록시로 두어 브라우저가 단일 출처(`localhost:5173`)와만 통신하도록 맞추는 방식**이 프로덕션 게이트웨이 구조와도 잘 맞습니다.
 
 ---
 
-## 2. Vite `server.proxy` 아키텍처와 동작 원리
+## 2. Vite `server.proxy` 동작 원리와 대안 비교
 
-Vite 개발 서버는 내부적으로 Node.js 기반의 `connect` HTTP 프레임워크와 검증된 프록시 라이브러리인 `http-proxy` 패키지를 사용하여 프록시 파이프라인을 구축합니다.
+Vite 개발 서버는 내부적으로 `connect` 미들웨어와 `http-proxy` 라이브러리를 조합해 지정된 경로 패턴을 백엔드로 중계합니다.
 
 ```mermaid
 sequenceDiagram
     autonumber
-    actor Browser as 브라우저 (localhost:5173)
-    participant Vite as Vite Dev Server (localhost:5173)
-    participant Backend as 백엔드 API (localhost:8080)
+    actor Browser as 브라우저 (5173)
+    participant Vite as Vite Dev Server (5173)
+    participant Backend as 백엔드 API (8080)
     Note over Browser,Vite: 브라우저는 단일 출처(localhost:5173)로 인식
-    Browser->>Vite: GET /api/v1/users/me (Cookie: SESSIONID=...)
-    Note over Vite: 1. server.proxy 라우트 매칭<br/>2. rewrite: /api/v1 제거<br/>3. changeOrigin: Host 헤더 변경
-    Vite->>Backend: GET /v1/users/me (Host: localhost:8080)
-    Backend-->>Vite: 200 OK (Set-Cookie: SESSIONID=...; Domain=8080)
-    Note over Vite: configure(proxyRes) 훅:<br/>Set-Cookie의 Domain을 localhost:5173에 맞게 재작성
-    Vite-->>Browser: 200 OK (Set-Cookie: SESSIONID=...; Path=/; SameSite=Lax)
-    Note over Browser: 출처 일치로 쿠키 정상 저장 & CORS 없음
+    Browser->>Vite: GET /api/v1/users/me (Cookie)
+    Note over Vite: 경로 매칭·rewrite·changeOrigin
+    Vite->>Backend: GET /v1/users/me (Host: 8080)
+    Backend-->>Vite: 200 OK (Set-Cookie)
+    Note over Vite: proxyRes 훅으로 Set-Cookie 정제
+    Vite-->>Browser: 200 OK (Set-Cookie: Path=/; SameSite=Lax)
 ```
 
-브라우저 관점에서는 모든 네트워크 요청이 `localhost:5173`이라는 동일한 출처로 향하기 때문에 브라우저 레벨의 CORS 검사 자체가 발생하지 않습니다. Vite 개발 서버가 중계자 역할을 맡아 백엔드로 요청을 포워딩하고 응답을 다시 브라우저로 반환합니다.
+브라우저 입장에서는 모든 요청이 `localhost:5173`으로 향하므로 CORS 프리플라이트가 발생하지 않습니다. 다만 로컬 통합 방식에는 여러 선택지가 있으므로 프로젝트 구조에 따라 적합한 방식을 골라야 합니다.
+
+| 비교 항목 | Vite `server.proxy` | 백엔드 CORS 직접 허용 | 로컬 Nginx 리버스 프록시 |
+| :--- | :--- | :--- | :--- |
+| **적용 범위** | 로컬 개발 서버(`vite dev`) 전용 | 개발·스테이징·운영 백엔드 공통 | 로컬·운영 인프라 구조 동일화 |
+| **초기 설정 비용** | 매우 낮음 (`vite.config.ts`만 수정) | 낮음 (백엔드 필터/미들웨어 수정) | 중간 (Docker/Nginx 설정 필요) |
+| **브라우저 CORS 발생** | 없음 (단일 출처 유지) | 발생 (`OPTIONS` 프리플라이트 포함) | 없음 (단일 출처 유지) |
+| **쿠키·세션 테스트** | `proxyRes` 훅으로 로컬 조정 가능 | 크로스 오리진 쿠키 정책에 민감 | 프로덕션 쿠키·TLS 정책 그대로 재현 |
+| **권장 상황** | 일반적인 단일 SPA + API 로컬 개발 | 공개 API 또는 프론트/백 도메인 분리 서비스 | 마이크로서비스 다중 라우팅·운영 TLS 정밀 검증 |
+
+### 언제 `server.proxy`를 쓰지 말아야 하는가
+
+- **프로덕션에서도 프론트엔드와 API 도메인이 완전히 분리된 구조**: 실제 운영 환경이 `app.example.com`에서 `api.example.com`을 직접 호출하는 크로스 오리진 아키텍처라면, 로컬에서 `server.proxy`로 CORS를 숨겨 버릴 경우 백엔드의 실제 `Access-Control-*` 헤더 누락이나 `SameSite=None` 쿠키 문제를 배포 전까지 놓치게 됩니다.
+- **실제 TLS·쿠키 보안 속성을 그대로 검증해야 하는 경우**: `proxyRes` 훅으로 `Secure` 플래그를 지우고 HTTP로 테스트하는 방식은 임시 우회책일 뿐입니다. `__Host-` 쿠키 접두사나 `SameSite=None; Secure` 정책을 검증할 때는 프록시로 속성을 깎지 말고 [mkcert 기반 로컬 HTTPS 환경](/posts/vite-local-https-mkcert-setup/)을 구성하는 편이 정확합니다.
 
 ---
 
-## 3. `server.proxy` 핵심 설정 옵션 상세 분석
+## 3. `server.proxy` 핵심 설정 옵션 분석
 
-`vite.config.ts` 파일의 `server.proxy` 속성에 프록시 규칙을 객체 형태로 선언합니다.
+`vite.config.ts`의 `server.proxy`에 경로 접두사별 전달 규칙을 선언합니다.
 
 ```typescript
 // vite.config.ts
@@ -75,29 +90,24 @@ export default defineConfig({
 });
 ```
 
-### 3.1 `target`
-- 프록시된 요청을 최종 전달할 대상 백엔드 서버의 기본 URL입니다.
+각 옵션이 실제로 바꾸는 동작은 다음과 같습니다.
 
-### 3.2 `changeOrigin: true`
-- 프록시 요청 시 HTTP `Host` 헤더를 `target`의 호스트(`localhost:8080`)로 변경할지 여부를 지정합니다.
-- 많은 백엔드 프레임워크(스프링 부트, Nginx 가상 호스트)는 수신된 `Host` 헤더를 검사하여 가상 호스팅 라우팅이나 보안 필터링을 수행합니다. `changeOrigin: true`로 설정해야 백엔드가 올바른 타깃 요청으로 정상 인식합니다.
+- **`target`**: 프록시된 요청을 전달할 백엔드 서버의 기본 URL입니다.
+- **`changeOrigin: true`**: 백엔드로 나가는 요청의 `Host` 헤더를 `target` 호스트(`localhost:8080`)로 바꿉니다. Spring Boot나 Nginx 가상 호스트처럼 `Host` 헤더를 기준으로 라우팅하거나 보안 검증을 수행하는 백엔드에서는 이 옵션이 빠지면 400/404 오류가 날 수 있습니다.
+- **`rewrite`**: 클라이언트가 요청한 경로에서 접두사를 제거하거나 치환합니다. 위 설정에서는 `/api/v1/users`가 백엔드에 `/v1/users`로 전달됩니다.
+- **`secure: false`**: 타깃 백엔드가 자체 서명(Self-signed) HTTPS 인증서를 쓰는 개발 서버일 때 인증서 검증 오류를 우회합니다.
+- **`ws: true`**: WebSocket 업그레이드 요청까지 함께 프록시합니다. SockJS, STOMP, 네이티브 WebSocket을 쓰는 서비스라면 반드시 활성화해야 합니다.
 
-### 3.3 `rewrite`
-- 클라이언트가 요청한 URL 경로에서 특정 접두사(Prefix)를 제거하거나 변경할 때 사용하는 함수입니다.
-- 예를 들어 프론트엔드는 `/api/v1/users`로 호출하고, 백엔드는 `/v1/users` 엔드포인트를 기대할 경우 `path.replace(/^\/api/, '')`를 적용해 일치시킵니다.
-
-### 3.4 `ws: true`
-- WebSocket 프로토콜 프록시를 활성화합니다. 백엔드에서 SockJS, STOMP, 또는 원시 WebSocket을 사용할 때 필수적입니다.
+> **운영 함정 주의**: `server.proxy`는 **Vite 개발 서버(`vite` / `vite dev`)에서만 동작하는 개발 전용 기능**입니다. `vite build`로 생성한 정적 HTML/JS 번들에는 프록시 서버가 포함되지 않으므로, 프로덕션 배포 시 Nginx, Ingress, CloudFront, API Gateway 등에 동일한 `/api` 경로 라우팅과 WebSocket 업그레이드 설정을 반드시 별도로 구성해야 합니다.
+{: .prompt-warning }
 
 ---
 
-## 4. 실무 심화: 인증 쿠키(Set-Cookie) 포워딩 및 도메인 리라이트
+## 4. 인증 쿠키(`Set-Cookie`) 포워딩 및 도메인 리라이트
 
-로컬 개발 환경에서 가장 까다로운 시나리오는 백엔드가 로그인 성공 시 `Set-Cookie` 헤더를 응답할 때 발생합니다. 
+로그인 API 응답에 포함된 `Set-Cookie` 헤더에 배포용 도메인(`Domain=.backend.internal`)이나 `Secure` 속성이 붙어 있으면, 일반 HTTP 로컬 개발 서버(`http://localhost:5173`)의 브라우저는 해당 쿠키를 저장하지 못합니다.
 
-백엔드가 실서버 또는 독립 개발망 도메인(`Domain=.backend.internal`)을 명시했거나 `Secure` 속성을 포함하고 있는 경우, 로컬 HTTP 환경인 브라우저는 해당 쿠키를 거부합니다.
-
-이 문제는 Vite의 `configure` 옵션을 통해 해결할 수 있습니다. `configure` 훅을 사용하면 내부 `http-proxy` 인스턴스의 생명주기 이벤트(`proxyReq`, `proxyRes`, `error`)에 직접 접근할 수 있습니다:
+Vite의 `configure` 옵션을 사용하면 내부 `http-proxy` 인스턴스의 `proxyReq`, `proxyRes`, `error` 이벤트를 직접 후킹해 응답 쿠키 속성을 로컬 개발 환경에 맞게 정제할 수 있습니다.
 
 ```typescript
 // vite.config.ts
@@ -151,35 +161,45 @@ export default defineConfig({
 });
 ```
 
-위 설정을 적용하면 백엔드가 응답한 세션 쿠키에서 문제가 되는 `Domain`과 `Secure` 플래그가 안전하게 정제되어 브라우저(`localhost:5173`)로 전달되므로, 브라우저는 쿠키를 신뢰하고 세션을 지속 유지할 수 있습니다.
+`set-cookie` 헤더는 배열(`string[]`) 형태로 들어오므로 각 쿠키 문자열을 개별 순회해 처리해야 여러 쿠키가 동시에 내려오거나 `Expires` 날짜에 쉼표(`,`)가 포함되어도 깨지지 않습니다. 이때 `HttpOnly` 같은 핵심 보안 속성은 그대로 두고, `Path` 속성이 프론트엔드에서 호출하는 `/api` 경로와 충돌하지 않는지도 함께 확인해야 합니다.
 
 ---
 
-## 5. 실행 결과 및 동작 검증
+## 5. 실행 결과 및 쿠키 리라이트 검증
 
-작성한 Vite 프록시 설정이 정상 동작하는지 터미널에서 API 요청 및 쿠키 응답 헤더를 통해 검증합니다.
+프록시 설정이 의도대로 작동하는지 확인하려면 **(1) 일반 API 경로 전달**과 **(2) 로그인 응답의 `Set-Cookie` 변환 및 후속 요청 쿠키 전송**을 단계별로 나누어 점검합니다.
 
 ### 5.1 프록시 경유 API 요청 및 응답 검증
 
-Vite 개발 서버가 구동 중인 포트(`5173`)로 `/api/v1/users/me`를 호출했을 때, 접두사가 제거되어 백엔드(`localhost:8080`)로 포워딩되고 200 OK 응답이 반환되는 화면입니다.
+Vite 개발 서버(`localhost:5173`)로 `/api/v1/users/me`를 호출했을 때 접두사가 제거되어 백엔드(`localhost:8080`)로 전달되고 200 OK 응답이 돌아오는지 확인했습니다.
 
 ![Vite 개발 서버 프록시를 경유한 API 호출 및 응답 디버깅 검증](/assets/images/2026-08-28/vite-proxy-request-debug-terminal.png)
-_Vite 개발 서버 프록시를 경유한 API 호출 및 응답 디버깅 검증_
+_그림 1. Vite 개발 서버(5173)로 요청한 `/api` 경로가 백엔드(8080)로 전달되어 200 OK 응답을 반환하는 터미널 로그._
 
-브라우저는 백엔드의 실제 포트 번호나 도메인을 직접 알 필요 없이, 동일 출처 내에서 JSON 데이터를 성공적으로 수신함을 확인할 수 있습니다.
+일반 API 호출에서 최종 전달 경로와 상태 코드를 먼저 확인해 두면, 이후 인증이 실패했을 때 단순 라우팅 오류(404)와 쿠키 저장 실패(401)를 혼동하지 않고 빠르게 원인을 좁힐 수 있습니다.
 
-### 5.2 Set-Cookie 헤더 리라이트 검증
+### 5.2 `Set-Cookie` 헤더 리라이트 검증
 
-로그인 API 요청 시 백엔드가 반환한 세션 쿠키가 `configure` 프록시 훅에 의해 `Domain=localhost` 및 `SameSite=Lax` 속성으로 올바르게 변환되어 전달되는 터미널 응답 덤프 화면입니다.
+로그인 요청 시 백엔드가 내려준 세션 쿠키가 `configure` 훅을 거쳐 로컬 브라우저가 수용할 수 있는 형태로 재작성되어 반환되는지 확인했습니다.
 
 ![프록시 configure 훅을 통한 세션 쿠키 도메인 리라이트 및 수신 검증](/assets/images/2026-08-28/vite-proxy-cookie-rewrite-terminal.png)
-_프록시 configure 훅을 통한 세션 쿠키 도메인 리라이트 및 수신 검증_
+_그림 2. `proxyRes` 훅이 세션 쿠키의 속성을 로컬 개발 환경에 맞게 재작성해 응답하는 터미널 출력._
+
+응답 헤더 확인이 끝나면 브라우저 개발자 도구의 Application -> Cookies 탭에 쿠키가 실제로 저장되었는지, 그리고 다음 인증 API 요청 헤더에 `Cookie:`가 실려 나가는지까지 확인해야 검증이 완료됩니다.
 
 ---
 
-## 6. 정리 및 프로덕션 환경과의 일관성 유지
+## 6. 정리 및 프로덕션 전환 체크리스트
 
-Vite의 `server.proxy`는 로컬 개발 환경에서 CORS와 쿠키 정책을 우회하기 위한 훌륭한 도구입니다. 다만 개발을 진행할 때 다음 아키텍처 원칙을 준수하는 것이 중요합니다:
+Vite의 `server.proxy`는 로컬 개발 시 상대 경로(`/api`)를 유지하면서 CORS와 세션 쿠키 문제를 깔끔하게 우회해 줍니다. 핵심은 개발 환경의 프록시 규칙이 프로덕션 리버스 프록시(Nginx, API Gateway)와 어긋나지 않도록 관리하는 것입니다.
 
-1. **상대 경로(Relative Path) 호출 유지**: 프론트엔드 코드 내부의 API 클라이언트(Axios, Fetch 등)는 기본 URL(`baseURL`)을 `http://localhost:8080`처럼 하드코딩하지 않고 `/api`와 같은 상대 경로로 작성해야 합니다.
-2. **프로덕션 인프라와의 일관성**: 개발 환경에서 Vite 개발 서버가 수행한 프록시 역할은, 실제 프로덕션 배포 시 Nginx나 클라우드 API Gateway의 리버스 프록시 설정(`location /api { proxy_pass http://backend; }`)과 1:1로 정확히 대응되므로 추가적인 프론트엔드 코드 수정 없이 매끄럽게 배포할 수 있습니다.
+프로젝트에 적용하기 전에 아래 네 가지를 점검해 보시기 바랍니다.
+
+- [ ] 프론트엔드 HTTP 클라이언트(Axios, Fetch)의 `baseURL`이 `http://localhost:8080` 같은 절대 주소가 아니라 `/api` 같은 상대 경로로 설정되어 있는가?
+- [ ] `server.proxy`는 개발 전용임을 전제로, 운영 Nginx/API Gateway에도 동일한 경로 `rewrite`, `Host` 헤더, WebSocket 업그레이드 규칙이 반영되어 있는가?
+- [ ] `Set-Cookie` 리라이트에서 `HttpOnly`를 유지하고 있으며, 쿠키 `Path` 속성이 브라우저가 호출하는 `/api` 경로를 포함하는가?
+- [ ] `SameSite=None; Secure`나 `__Host-` 쿠키처럼 TLS가 필수인 시나리오는 `Secure`를 제거하는 대신 로컬 HTTPS 환경에서 별도로 검증하고 있는가?
+
+{% linkpreview "https://vite.dev/config/server-options.html" %}
+
+{% linkpreview "https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Set-Cookie" %}

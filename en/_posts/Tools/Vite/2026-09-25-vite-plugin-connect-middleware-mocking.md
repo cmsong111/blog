@@ -7,45 +7,59 @@ alt_url: /posts/vite-plugin-connect-middleware-mocking/
 mermaid: true
 ---
 
-> The API contract was available before the backend was ready. I put a small mock middleware in Vite's development server so the browser could exercise normal responses and failures from the same origin.
+> When an API contract is finalized before the backend endpoints are ready, spinning up a separate mock server or managing a browser service worker adds friction to local setup. I put a small Connect middleware inside Vite's development server via `configureServer` so the browser can exercise same-origin JSON responses, simulated latency, and failure branches from one `npm run dev` command.
 
-## Comparing three mock setups
+---
 
-| Setup | Where requests are handled | When I would use it |
-| :--- | :--- | :--- |
-| Standalone Express, json-server, or NestJS process | Separate HTTP server | Teams need a mock shared across browsers and other clients |
-| Mock Service Worker | Browser service worker | Tests or demonstrations should intercept the network at the browser boundary |
-| Vite Connect middleware | Existing development server | A local UI needs predictable same-origin fixtures under one command |
+## 1. Comparing three frontend mocking approaches
 
-A second HTTP process needs its own port and startup workflow. It may also need a proxy or CORS configuration. A service worker has different lifecycle and cache behavior to debug. The Vite approach keeps the API route on the frontend server's host and port and starts it with `npm run dev`.
+Frontend teams usually pick between three mocking architectures. Each intercepts requests at a different boundary and carries its own trade-offs.
 
-## Registering a Connect middleware at the right point
+| Dimension | Vite `configureServer` middleware | MSW (Mock Service Worker) | Standalone server (`json-server` / Express) |
+| :--- | :--- | :--- | :--- |
+| **Interception point** | Inside Vite's Node.js dev server | Browser Service Worker or Node test runner | Separate HTTP process on its own port |
+| **Startup & CORS** | Single `npm run dev` command, same origin (no CORS) | Same origin, requires `public/mockServiceWorker.js` | Extra terminal/port; requires proxy or CORS config |
+| **Production isolation** | Excluded from builds with `apply: 'serve'` | Needs conditional init guard to stay out of prod | Completely separate from frontend bundle |
+| **Best suited for** | Fast local UI work with predictable fixtures | Browser/component tests, Storybook, preview builds | Sharing one mock server across web and mobile apps |
 
-Connect runs matching middleware in registration order. If a handler calls `res.end()`, the mock response completes there. If it calls `next()`, later middleware can handle the requested file or HTML entry. Match both method and path so a mock cannot accidentally take over unrelated requests.
+Because Vite's middleware listens on the same host and port as the frontend (`http://localhost:5173`), client code can call relative `/api/...` paths without CORS errors or a separate proxy process. Once the real backend is ready, you disable the mock plugin and switch to [Vite's dev server proxy for CORS and cookies](/en/posts/vite-server-proxy-cors-cookie-handling/) without rewriting your API client.
+
+### When not to use `configureServer` middleware
+
+Connect middleware inside Vite is intentionally narrow in scope. Choose a different tool in three situations:
+
+- **You need mocking in `vite preview`, Storybook, or deployed PR previews**: `configureServer` only runs under `vite dev`. If automated browser tests or stakeholder previews need mocked APIs on built assets, MSW is a better fit.
+- **Non-Vite clients share the same fixtures**: Native mobile apps or separate microservices can't rely on a frontend dev server. Stand up a dedicated Express or OpenAPI-backed mock server instead.
+- **You are validating authentication, cookies, or CORS**: Local mock middleware only imitates response payloads; it can't catch real backend `SameSite` cookie rejections, TLS issues, or reverse-proxy CORS headers.
+
+---
+
+## 2. Registering Connect middleware in the right order
+
+Vite's development server (`ViteDevServer`) runs on **Connect**, a lightweight Node.js middleware stack. Connect executes registered handlers in order: calling `res.end()` finishes the HTTP response immediately, while calling `next()` passes control down the chain.
 
 ```mermaid
-flowchart LR
-    Browser["Request /api/v1/users/me"] --> ViteDevServer["Vite Dev Server<br/>(Connect Middleware Engine)"]
-    subgraph MiddlewareChain["Connect middleware chain"]
-        direction TB
-        M_Cors["1. corsMiddleware"]
-        M_CustomMock["Match mock URL"]
-        M_Transform["Transform ESM"]
-        M_Static["Serve static files"]
-        M_Html["5. viteHtmlFallbackMiddleware<br/>(SPA fallback)"]
-        M_Cors --> M_CustomMock
-        M_CustomMock -->|"Matched route"| Res["Return JSON"]
-        M_CustomMock -->|"Call next()"| M_Transform
-        M_Transform --> M_Static --> M_Html
-    end
-    ViteDevServer --> M_Cors
+flowchart TD
+    Req["Browser request (GET /api/v1/users/me)"] --> Mock["Custom mock middleware (pre)"]
+    Mock -->|"Matched path and method"| Res["Return JSON response (res.end)"]
+    Mock -->|"Unmatched: call next()"| Vite["Vite built-in middleware (ESM, static, HTML)"]
+    Vite --> App["Serve module, asset, or SPA fallback"]
 ```
 
-`configureServer` exposes `server.middlewares`. Calling `use` directly within the hook registers middleware before Vite's internal middleware. Returning a function from the hook instead lets the plugin install middleware after the built-ins. The early registration gives the mock API first chance to handle its own route. [Vite configureServer](https://vite.dev/guide/api-plugin.html#configureserver)
+Inside `configureServer(server)`, *where* you register your handler controls whether it runs before or after Vite's internal middleware:
 
-## Implementing delays, responses, and fall-through
+- **Pre-middleware (before Vite's built-ins)**: Calling `server.middlewares.use(...)` directly inside `configureServer` intercepts requests before Vite's static file serving, ESM transforms, and SPA `index.html` fallback. API mocks belong here so `/api/...` routes don't fall through to `index.html`.
+- **Post-middleware (after Vite's built-ins)**: Returning a function from `configureServer` registers middleware that runs after Vite's internal stack—useful for custom 404 handlers or fallback logging, not API interception.
 
-I kept transport mechanics in the plugin and moved scenario definitions to a separate handler file. The plugin reads method and path, finds the matching handler, and builds its response. It can delay delivery to exercise loading UI and return non-success codes for error handling.
+Always match both the HTTP method and the pathname (stripping query strings) so a mock route never swallows unrelated Vite requests. Splitting `req.url` on `?` ensures a request like `GET /api/v1/products?category=laptop&page=2` still resolves to the `/api/v1/products` handler. When a fixture needs pagination or filtering behavior, parse `new URL(req.url, 'http://localhost').searchParams` inside the handler's `response(req, body)` callback rather than registering separate static routes for each query combination. That keeps the route table small while still letting the UI test sorting, empty search results, and page boundaries.
+
+---
+
+## 3. Implementing delays, responses, and fall-through
+
+Keep HTTP transport plumbing inside the plugin and move scenario data into a separate handler array. That keeps `vite.config.ts` readable and makes it easy to update fixtures when the API contract changes.
+
+### 3.1 Writing `vite-plugin-dev-mock`
 
 ```typescript
 // plugins/vite-plugin-dev-mock.ts
@@ -139,7 +153,9 @@ export function devMockPlugin(options: DevMockOptions): Plugin {
 }
 ```
 
-A request with no matching mock continues through Vite. The application can still request its modules and static assets normally. A handler can return a dynamic fixture instead of treating every path as a static JSON file.
+### 3.2 Defining mock route handlers
+
+Each handler receives the raw request and parsed body, so a single route can return both success and validation-failure payloads instead of serving static JSON only.
 
 ```typescript
 // mock/handlers.ts
@@ -212,7 +228,7 @@ export const mockHandlers: MockHandler[] = [
 ];
 ```
 
-Register the plugin alongside the frontend plugin in `vite.config.ts`.
+### 3.3 Registering the plugin in `vite.config.ts`
 
 ```typescript
 // vite.config.ts
@@ -230,26 +246,52 @@ export default defineConfig({
 });
 ```
 
-The mock's login contract uses sample values only. Keeping the client pointed at a relative `/api` path makes it easier to switch from local middleware to an actual same-origin backend or proxy.
+---
 
-## Verifying the developer workflow
+## 4. Verifying the developer workflow and failure branches
+
+Start the dev server with `npm run dev` and confirm the registered endpoints appear in the startup log before testing from the browser or `curl`.
 
 ![Vite startup with the mock routes registered](/assets/images/2026-09-25/vite-mock-middleware-server-boot.png)
-_Figure 1. The dev server prints the routes it can mock at startup._
+_Figure 1. Vite dev server startup printing the registered Connect middleware mock routes._
 
-Start `npm run dev` and send the mock login request with `curl` to `/api/v1/auth/login` on the Vite port. The captured example returned HTTP 200 after the configured 154 ms delay. `X-Powered-By: Vite-Dev-Mock-Plugin` and `X-Mock-Latency: 154ms` identified the middleware response. A nonmatching request should still reach the rest of the server.
+Next, send a `POST` request to `/api/v1/auth/login` on the Vite port with `curl` and inspect both the response headers and the JSON payload.
 
 ![curl response showing Vite mock headers and the JSON body](/assets/images/2026-09-25/vite-mock-middleware-curl-test.png)
-_Figure 2. The response uses the frontend server port and shows the simulated delay._
+_Figure 2. A `curl` request against the Vite dev port returning the simulated 154 ms latency and custom mock headers._
 
-Test more than the success case. A slow reply should keep the loading state visible without leaving duplicate requests behind. An expired session or failed login should cause the expected client behavior. Change representative response fixtures when the API contract changes.
+In the captured run:
+- The endpoint returned `HTTP 200 OK` after the configured delay (154 ms observed).
+- `X-Powered-By: Vite-Dev-Mock-Plugin` and `X-Mock-Latency: 154ms` made it obvious in DevTools that the response came from the local mock rather than a proxied backend.
 
-## Keeping the mock out of deployment
+Don't stop after verifying the happy path. Exercise slow responses to confirm loading spinners stay visible and duplicate clicks are guarded, send invalid credentials to confirm error messages render cleanly, and test a nonmatching asset URL to make sure Vite's module and HMR traffic still passes through untouched.
 
-`apply: 'serve'` restricts setup to serving, and `configureServer` itself only applies to Vite's development server. Check the production output to confirm it contains no route fixture or mock behavior. Development-only credentials and responses should stay behind this boundary. For a team that needs a deployed preview mock, make that a separate and explicitly controlled service.
+---
 
-For richer interactive scenarios, `server.ws` can carry a local toggle for failures such as HTTP 500 or an expired session. `server.watcher` can reload mock definitions when their files change. Keep the registry replacement atomic so a request sees a complete old or new definition. Never count on a dev mock to validate authentication or integration with the actual service.
+## 5. Keeping mocks out of production and handling edge cases
 
-- Confirm file and HMR requests are passed through by the middleware.
-- Exercise the success, invalid input, and deliberately delayed branches.
-- Build production and check that the mock endpoint does not appear in the deployment path.
+Local mocks are safe only when the boundary between dev tooling and production bundles stays airtight.
+
+> **Production and middleware pitfalls**:
+> 1. **Enforce `apply: 'serve'` and never import `mock/handlers.ts` from `src/`**: `configureServer` doesn't execute during `vite build`, but keeping `apply: 'serve'` explicit and keeping handler files outside your client import graph guarantees dummy JWTs and test accounts never leak into production JavaScript.
+> 2. **Avoid overly broad prefixes or missing `return next()`**: Setting `prefix: '/'` or forgetting to return `next()` on unmatched paths can swallow `/@vite/client`, HMR updates, or static assets.
+> 3. **Guard async stream errors**: Because Connect doesn't automatically catch rejected promises in older middleware patterns, wrap body parsing and handler execution in `try/catch` in larger plugins so malformed payloads return a clean `500` JSON response instead of hanging the request.
+{: .prompt-warning }
+
+Once the core middleware is stable, two Vite server hooks make day-to-day testing faster:
+
+- **Live error toggles via `server.ws`**: Send custom WebSocket events from a small dev-only panel to flip routes into HTTP 500 or HTTP 401 mode on demand, letting you verify error boundaries and token-refresh retry loops without editing files.
+- **Hot-reloading handler files via `server.watcher`**: Watch `mock/*.ts` and swap the active handler array atomically on change so you can adjust fixtures without restarting `vite dev`.
+
+---
+
+## 6. Pre-deployment checklist and summary
+
+Putting lightweight API mocks inside Vite's Connect stack eliminates extra local processes and CORS boilerplate while keeping fixtures close to the UI code. Before rolling it out to a team, check these four items:
+
+- [ ] Confirm `apply: 'serve'` is set on the plugin and inspect `dist/` after `npm run build` to verify zero mock routes or dummy tokens exist in the bundle.
+- [ ] Verify that non-API module, static asset, and HMR requests pass cleanly through `return next()`.
+- [ ] Exercise success, delayed-loading, invalid-input, and error-status (`401`/`500`) branches against the UI.
+- [ ] Switch off the mock plugin when integrating with staging or production APIs so real authentication, cookies, and CORS rules are tested end to end.
+
+{% linkpreview "https://vite.dev/guide/api-plugin.html" %}

@@ -7,48 +7,63 @@ alt_url: /en/posts/vite-plugin-markdown-component-compiler/
 mermaid: true
 ---
 
-> 기술 문서 사이트나 사내 위키, 블로그 엔진을 제작할 때 마크다운(`.md`) 문서를 일반 자바스크립트 모듈처럼 `import`하여 렌더링할 수 있다면 콘텐츠 관리가 매우 직관적이고 편리해집니다. 본 글에서는 Vite의 `transform` 훅을 활용하여 마크다운 파일의 Front Matter와 본문 마크업을 추출하고, 이를 런타임 자바스크립트 컴포넌트로 동적 컴파일하는 커스텀 Vite 플러그인을 제작해 봅니다.
+> 사내 위키, 디자인 시스템 문서, 릴리즈 노트 뷰어를 만들 때 마크다운(`.md`) 파일을 일반 모듈처럼 `import`해 바로 렌더링할 수 있으면 콘텐츠 관리가 단순해집니다. 이 글에서는 Vite의 `transform` 훅으로 Front Matter와 본문을 파싱해 ES 모듈과 HMR 코드로 컴파일하는 커스텀 플러그인을 구현하고, MDX·Astro Content Layer와의 선택 기준 및 보안 경계를 정리합니다.
 
 ---
 
-## 1. 배경: 마크다운을 일급 모듈로 취급하기
+## 1. 마크다운 컴파일 방식 비교와 선택 기준
 
-기술 블로그나 디자인 시스템 카탈로그, 릴리즈 노트 뷰어를 개발할 때 가장 직관적인 콘텐츠 관리 방식은 애플리케이션 코드 안에서 문서를 직접 import하는 것입니다.
+애플리케이션 코드에서 마크다운 파일을 아래처럼 직접 불러오면, 브라우저가 문서를 별도로 fetch해 런타임에 파싱하는 비용을 없애고 빌드 시점에 정적 모듈 그래프에 편입할 수 있습니다.
 
 ```typescript
 // 프론트엔드 컴포넌트에서 기대하는 모듈 import 형태
 import GuideDoc, { frontmatter, html } from './docs/architecture.md';
 ```
 
-그러나 기본 상태의 Vite는 `.md` 확장자를 해석할 수 없으므로 알 수 없는 파일 형식이라는 에러를 발생시킵니다. 과거 웹팩 생태계에서는 `raw-loader`나 `markdown-loader`를 복합 구성해야 했지만, Vite에서는 단 하나의 **커스텀 플러그인**을 작성함으로써 파싱, AST 변환, 런타임 모듈 생성, 그리고 HMR(Hot Module Replacement)까지 우아하게 해결할 수 있습니다.
+기본 상태의 Vite는 `.md` 파일을 해석하지 못하므로 별도 컴파일러나 프레임워크 계층이 필요합니다. 실무에서 선택할 수 있는 대표적인 세 가지 접근법은 다음과 같습니다.
+
+| 비교 항목 | 커스텀 Vite `.md` 플러그인 | MDX (`@mdx-js/rollup`) | Astro Content Layer |
+| :--- | :--- | :--- | :--- |
+| **문서 내 컴포넌트 실행** | 정적 HTML 문자열 + 바닐라 렌더러 | 마크다운 본문 안에 JSX/React 컴포넌트 직접 삽입 | Islands 아키텍처로 필요한 컴포넌트만 선택적 하이드레이션 |
+| **스키마·컬렉션 관리** | 직접 파서·타입 선언 작성 | 플러그인 체인(`remark`/`rehype`) 별도 조합 | Zod 스키마 검증·멀티 소스 로더 기본 내장 |
+| **의존성·복잡도** | 매우 낮음 (소규모 SPA에 즉시 추가 가능) | 중간 (JSX 런타임·AST 플러그인 생태계 필요) | 프레임워크 전환 필요 (문서·콘텐츠 중심 사이트에 최적) |
+| **적합한 상황** | 기존 Vite SPA에 소수의 정적 가이드·약관·릴리즈 노트 삽입 | 인터랙티브 문서·디자인 시스템 카탈로그 | 수백 편 이상의 기술 블로그·대규모 문서 포털 |
+
+### 언제 커스텀 Vite 마크다운 플러그인을 쓰지 말아야 하는가
+
+직접 만든 경량 플러그인은 학습 비용이 낮고 기존 SPA에 바로 붙일 수 있지만, 다음 세 가지 요구사항이 생기면 전용 도구를 선택하는 편이 안전합니다.
+
+- **마크다운 본문 안에 인터랙티브 React·Vue 컴포넌트를 섞어야 하는 경우**: 문자열 치환이나 단순 HTML 주입으로는 상태 관리와 이벤트 바인딩을 깔끔하게 처리할 수 없으므로 MDX(`@mdx-js/rollup`)를 사용하는 것이 맞습니다.
+- **수백 편 이상의 문서와 스키마 검증·정적 라우팅이 필요한 경우**: 문서 수가 늘어나면 메타데이터 검증, 증분 빌드, 목차 생성을 직접 유지보수하는 부담이 커집니다. 이런 규모라면 [Astro Content Layer 아키텍처](/posts/astro-content-layer-container-api-and-pitfalls/)처럼 콘텐츠 파이프라인이 내장된 프레임워크가 훨씬 효율적입니다.
+- **사용자가 런타임에 작성하는 마크다운(게시판·댓글)을 렌더링해야 하는 경우**: 빌드 타임 플러그인은 저장소에 커밋된 정적 파일만 처리합니다. 동적 사용자 입력은 서버·클라이언트에서 검증된 파서와 새니타이저로 처리해야 합니다.
 
 ---
 
-## 2. 마크다운 변환 파이프라인 아키텍처
+## 2. `transform` 훅 기반 마크다운 컴파일 파이프라인
 
-Vite의 `transform(code, id)` 훅은 요청된 모든 파일의 원시 텍스트(`code`)와 경로(`id`)를 가로채어 새로운 JavaScript 코드로 변환할 수 있는 강력한 기회를 제공합니다.
+Vite의 `transform(code, id)` 훅은 모듈 그래프를 통과하는 개별 파일의 원시 문자열(`code`)과 경로(`id`)를 받아 새로운 JavaScript ES 모듈로 변환합니다.
 
 ```mermaid
 flowchart TD
-    RawFile[".md 파일 요청<br/>(예: /docs/architecture.md)"] --> FilterId{"id.endsWith('.md')<br/>확장자 검사"}
-    FilterId -- "No" --> PassThrough["다음 플러그인으로 패스"]
-    FilterId -- "Yes" --> ExtractFM["Front Matter 추출<br/>(title, author, tags 등)"]
-    ExtractFM --> ParseMD["마크다운 본문 파싱<br/>(Markdown -> HTML AST)"]
-    ParseMD --> Codegen["런타임 JS 코드 생성<br/>export const frontmatter<br/>export const html<br/>export default Component"]
-    Codegen --> ReturnCode["컴파일된 ES Module 반환"]
-    ReturnCode --> ClientRender["클라이언트 즉시 렌더링 & HMR 반영"]
+    RawFile[".md 파일 요청 (/docs/architecture.md)"] --> FilterId{"id.endsWith('.md')?"}
+    FilterId -->|"No"| PassThrough["다음 플러그인으로 전달"]
+    FilterId -->|"Yes"| Parse["Front Matter 및 마크다운 파싱"]
+    Parse --> Codegen["ES 모듈 코드 생성 (frontmatter, html, render)"]
+    Codegen --> Client["클라이언트 렌더링 및 HMR 반영"]
 ```
 
-1. **확장자 필터링**: 파일 경로(`id`)가 `.md`로 끝나는지 확인합니다.
-2. **Front Matter 파싱**: 상단 YAML 블록(`--- ... ---`)을 파싱하여 메타데이터 객체를 추출합니다.
-3. **HTML 렌더링**: 마크다운 본문을 표준 HTML 문자열로 파싱합니다.
-4. **JS 모듈 코드 생성**: 추출한 메타데이터와 HTML을 `export` 구문을 가진 표준 ES 모듈 문자열로 패키징하여 반환합니다.
+실제 동작 순서는 네 단계로 나뉩니다.
+
+1. **확장자 및 쿼리 필터링**: 가장 먼저 관련 없는 파일(`id`)을 `return null`로 빠르게 건너뜁니다.
+2. **Front Matter 추출**: 문서 상단의 `--- ... ---` 블록에서 메타데이터 객체를 분리합니다.
+3. **HTML 변환**: 남은 마크다운 본문을 HTML 문자열로 렌더링합니다.
+4. **ES 모듈 코드 생성**: 메타데이터와 HTML, 렌더러 함수, 그리고 `import.meta.hot.accept` HMR 수용 코드를 포함한 표준 ES 모듈 문자열을 반환합니다.
 
 ---
 
-## 3. 실습: `vite-plugin-markdown-compiler` 플러그인 구현
+## 3. `vite-plugin-markdown-compiler` 구현과 타입 선언
 
-간단한 마크다운 문법 변환기를 내장하여 외부 의존성 없이도 동작하며, 필요 시 `marked`나 `markdown-it` 라이브러리로 손쉽게 교체할 수 있는 완성형 플러그인을 작성해 보겠습니다.
+코드 생성 흐름이 한눈에 보이도록 외부 의존성 없는 최소 파서를 내장해 플러그인을 작성합니다. 실무에서는 `parseMarkdown` 내부만 `gray-matter`와 `markdown-it`(또는 `marked`)으로 교체하면 동일한 모듈 계약을 그대로 유지할 수 있습니다.
 
 ### 3.1 플러그인 코드 작성
 
@@ -168,7 +183,7 @@ export function markdownCompilerPlugin(options: MarkdownPluginOptions = {}): Plu
 
 ### 3.2 TypeScript 타입 선언 (`src/markdown.d.ts`)
 
-`.md` 파일 import 시 TypeScript 컴파일 에러를 방지하기 위해 앰비언트 모듈을 선언합니다.
+`.md` 파일 import 시 TypeScript 컴파일 에러를 막기 위해 앰비언트 모듈 타입을 선언하고 `tsconfig.json`의 `include` 범위에 포함합니다.
 
 ```typescript
 // src/markdown.d.ts
@@ -182,7 +197,9 @@ declare module '*.md' {
 
 ---
 
-## 4. 애플리케이션 연동 및 실행 검증
+## 4. 애플리케이션 연동 및 HMR·프로덕션 빌드 검증
+
+플러그인을 `vite.config.ts`에 등록하고 샘플 문서를 불러와 개발 서버 HMR과 프로덕션 번들링 결과를 확인합니다.
 
 ### 4.1 설정 등록 및 마크다운 파일 작성
 
@@ -198,8 +215,6 @@ export default defineConfig({
 });
 ```
 
-문서 파일을 준비합니다.
-
 ```markdown
 <!-- docs/architecture.md -->
 ---
@@ -212,8 +227,6 @@ tags: 5
 본 문서는 **Vite 플러그인 생태계**의 내부 구조를 설명합니다.
 ```
 
-클라이언트 코드에서 문서를 import하여 렌더링합니다.
-
 ```typescript
 // src/main.ts
 import renderDoc, { frontmatter } from './docs/architecture.md';
@@ -224,45 +237,52 @@ renderDoc('#app');
 
 ### 4.2 개발 서버 HMR(Hot Module Replacement) 동작 확인
 
-개발 서버(`npm run dev`)를 실행하고, 브라우저가 열려 있는 상태에서 `docs/architecture.md`의 내용을 수정해 봅니다.
+개발 서버(`npm run dev`)를 띄운 상태에서 `docs/architecture.md`를 수정해 모듈 재컴파일 동작을 확인합니다.
 
 ![마크다운 파일 수정 시 Vite 개발 서버 HMR 핫 리로드 발생 로그](/assets/images/2026-09-30/vite-markdown-plugin-dev-hmr.png)
 _그림 1. 마크다운 문서 수정 시 Vite 개발 서버가 변경을 감지하고 모듈을 재컴파일하는 HMR 로그._
 
-- 전체 브라우저 새로고침(Full Reload) 없이 마크다운 모듈만 4.2ms 만에 재파싱되어 클라이언트에 즉시 반영됩니다.
-- 개발 중 문서를 수정하더라도 클라이언트 상태를 유지하면서 즉각적인 피드백을 받을 수 있습니다.
+- 기록된 실행에서 전체 새로고침 없이 마크다운 모듈만 약 4.2ms 만에 재컴파일되었습니다.
+- 실제 DOM까지 새로고침 없이 갱신하려면 클라이언트 측에서 `markdown-content-updated` 이벤트를 구독하거나 `import.meta.hot.accept` 콜백에서 새 `render` 함수를 다시 호출하도록 연결해야 합니다.
 
 ### 4.3 프로덕션 번들링(`npm run build`) 결과 검증
 
-`npm run build`를 실행하여 마크다운 문서들이 어떻게 번들링되는지 확인합니다.
+`npm run build`를 실행해 마크다운 문서가 최종 JavaScript 청크에 어떻게 포함되는지 확인합니다.
 
 ![vite build 실행 시 마크다운 컴포넌트 청크 분할 및 프로덕션 번들링 결과](/assets/images/2026-09-30/vite-markdown-plugin-build-bundle.png)
-_그림 2. 프로덕션 빌드에서 독립된 JavaScript 청크로 분할된 마크다운 컴포넌트 번들 출력._
+_그림 2. 프로덕션 빌드에서 JavaScript 청크로 분할된 마크다운 컴포넌트 번들 출력._
 
-- 컴파일된 마크다운 모듈들은 Rollup의 정적 청크 분할 전략에 따라 독립된 JavaScript 청크(`dist/assets/markdown-architecture-*.js`)로 안전하게 분리되었습니다.
-- 사용되지 않는 불필요한 메타데이터 필드는 트리 쉐이킹되어 최종 번들 용량이 최적화되었습니다.
-
----
-
-## 5. 실무 고도화 방안
-
-1. **신택스 하이라이팅 연동**:
-   코드 블록(`pre > code`) 렌더링 시 서버/빌드 시점에 **Shiki**나 **PrismJS**를 연동하여 별도의 런타임 하이라이팅 비용 없이 완성된 테마 CSS가 적용된 정적 HTML로 변환할 수 있습니다.
-2. **React / Vue 컴포넌트 JSX 변환**:
-   마크다운 파싱 결과를 단순 HTML 문자열 대신 JSX AST로 변환하여 React나 Vue의 컴포넌트 트리로 직접 렌더링하도록 확장하면, 마크다운 본문 내부에서 `<InteractiveButton />`과 같은 인터랙티브 컴포넌트를 직접 호출할 수 있는 MDX 스타일로 발전시킬 수 있습니다.
-3. **헤딩 앵커 링크 및 목차(TOC) 자동 생성**:
-   `h1`, `h2`, `h3` 태그를 순회하며 고유 `id` 슬러그를 생성하고 목차 배열을 `export const toc = [...]` 형태로 추가 제공하면 기술 문서 사이트의 내비게이션 구축이 매우 간편해집니다.
+- 컴파일된 마크다운 모듈은 Rollup 청크 분할 전략에 따라 `dist/assets/markdown-architecture-*.js` 형태로 출력됩니다.
+- named export(`frontmatter`, `html`)로 분리해 두면 호출부가 사용하지 않는 필드를 트리 쉐이킹하기 쉽고, 동적 `import('./docs/architecture.md')`와 결합하면 문서별 지연 로딩도 자연스럽게 구성할 수 있습니다.
 
 ---
 
-## 6. 마치며: Module 5를 정리하며
+## 5. 보안(XSS) 함정과 실무 고도화 방향
 
-이로써 Vite의 플러그인 생태계와 커스텀 제작을 다룬 **Module 5 (총 5편)**의 여정이 모두 마무리되었습니다.
+마크다운을 HTML로 변환해 DOM에 삽입하는 플러그인은 프로덕션 적용 전에 신뢰 경계와 파서 한계를 반드시 점검해야 합니다.
 
-- **1편**: Vite와 Rollup의 듀얼 아키텍처 및 생명주기 훅의 실행 순서를 분석했습니다.
-- **2편**: 널 바이트(`\0`) 규약을 기반으로 컴파일 타임 메타데이터를 인메모리 주입하는 가상 모듈 패턴을 구축했습니다.
-- **3편**: 개발 서버의 Connect 미들웨어를 확장하여 백엔드 없이 동작하는 경량 Mock API 서버를 구현했습니다.
-- **4편**: `transformIndexHtml` 훅을 활용해 환경별 SEO 메타 태그와 CDN 스크립트를 정교하게 제어했습니다.
-- **5편**: `transform` 훅을 통해 비표준 문서 포맷인 마크다운을 일급 자바스크립트 컴포넌트로 컴파일하는 완결형 커스텀 로더를 완성했습니다.
+> **보안 및 파서 운영 함정 주의**:
+> 1. **`innerHTML` 삽입 시 XSS 위험**: 위 예제의 `container.innerHTML = html`은 Git 저장소에서 관리되는 신뢰된 문서를 전제로 합니다. 마크다운 원문에 `<script>`나 인라인 이벤트 핸들러, `javascript:` 링크가 섞일 가능성이 있다면 빌드 단계에서 `rehype-sanitize`를 거치거나 클라이언트에서 `DOMPurify.sanitize(html)`를 적용해야 합니다.
+> 2. **정규식 파서의 문법 한계**: 예제의 정규식 변환기는 코드 블록(` ``` `), 중첩 리스트, 표, 배열형 YAML Front Matter를 정확히 처리하지 못합니다. 실제 서비스에서는 `gray-matter`와 `markdown-it`(또는 `marked`)으로 파서 구현을 교체해야 합니다.
+> 3. **쿼리 파라미터(`?raw`, `?url`) 충돌 방지**: `id.endsWith('.md')` 조건은 `./doc.md?raw` 요청을 건너뛰지만, 반대로 `id.split('?')[0].endsWith('.md')`처럼 쿼리를 무시하고 검사하면 Vite의 내장 `?raw`·`?url` 로더까지 가로채 오동작합니다. 쿼리가 없는 순수 `.md` import만 처리하도록 필터를 명확히 유지해야 합니다.
+{: .prompt-warning }
 
-Vite의 플러그인 API는 복잡한 번들러 내부를 직접 건드리지 않고도 실무의 다양한 요구사항을 우아하게 해결할 수 있는 강력한 무기입니다. 프로젝트의 고유한 요구사항을 해결하는 데 본 시리즈가 실질적인 도움이 되기를 바랍니다.
+파서를 교체한 뒤에는 import 계약을 바꾸지 않고도 실무 기능을 단계적으로 확장할 수 있습니다.
+
+- **빌드 타임 신택스 하이라이팅**: `Shiki`나 `PrismJS`를 `transform` 단계에 연결하면 클라이언트 런타임 하이라이팅 비용 없이 정적 HTML을 출력할 수 있습니다.
+- **목차(`toc`)와 헤딩 앵커 자동 추출**: 파싱 단계에서 `h2`·`h3` 슬러그를 모아 `export const toc = [...]`를 함께 내보내면 문서 사이드바를 별도 파싱 없이 구성할 수 있습니다.
+
+---
+
+## 6. 적용 체크리스트와 정리
+
+Vite `transform` 훅으로 마크다운 컴파일러 플러그인을 만들면 소규모 문서와 릴리즈 노트를 별도 메타 프레임워크 없이 기존 SPA 모듈 그래프에 자연스럽게 통합할 수 있습니다. 도입 전 아래 네 가지를 확인합니다.
+
+- [ ] 신뢰할 수 없는 외부 입력이 마크다운에 포함될 가능성이 있다면 `rehype-sanitize` 또는 `DOMPurify` 새니타이징을 적용했습니다.
+- [ ] 실무 문서의 코드 블록·표·YAML 배열을 처리할 수 있도록 `gray-matter`와 `markdown-it`/`marked` 기반 파서로 교체했습니다.
+- [ ] `docs/architecture.md?raw` 같은 Vite 내장 쿼리 import가 커스텀 플러그인과 충돌하지 않는지 테스트했습니다.
+- [ ] 개발 서버 HMR 시 DOM이 실제로 새 콘텐츠로 갱신되는지와 프로덕션 빌드의 청크 분할이 로딩 전략에 맞는지 확인했습니다.
+
+{% linkpreview "https://vite.dev/guide/api-plugin.html" %}
+
+{% linkpreview "https://mdxjs.com/" %}

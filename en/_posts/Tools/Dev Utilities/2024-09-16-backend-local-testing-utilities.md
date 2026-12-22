@@ -13,20 +13,22 @@ alt_url: /posts/backend-local-testing-utilities/
 
 ## Match the tool to the integration boundary
 
-An email template, a payment callback, and a slow upstream response all require different evidence. I want to inspect the rendered email, capture the callback headers and body, or reproduce a failure that the upstream sandbox rarely emits. It helps to choose tools that reveal the relevant part of the exchange.
+When building a backend service locally, verifying external integration boundaries often takes longer than writing the core domain logic. Sending test emails through a real SMTP server risks hitting quotas or emailing real users. Debugging payment or OAuth callbacks solely from documentation fails whenever a provider sends an undocumented header or nested JSON field. And forcing a healthy sandbox API to emit a 503 error or a slow response so you can test `RestClient` timeouts is rarely straightforward.
 
-| Tool | Use | Where it runs | Limitation |
-| :--- | :--- | :--- | :--- |
-| Mailpit | Inspect outbound SMTP and message rendering | Local Docker container | Select the local mail profile before sending |
-| Webhook.site | Inspect incoming third-party callbacks | Hosted receiver | Keep production data and credentials out |
-| httpbin.org | Request delays, statuses, and header echoes | Public HTTP endpoint | Availability and timing vary |
-| JSONPlaceholder | Explore REST resources and DTO mapping | Public HTTP endpoint | The fake write responses don't persist data |
+Choosing a focused utility for each boundary lets you inspect what actually crosses the wire without touching production infrastructure.
 
-I use public endpoints for interactive investigation. Tests that run in CI need fixtures I control so a remote outage doesn't become a failed build.
+| Tool | Primary use | Where it runs | Key feature | Main limitation |
+| :--- | :--- | :--- | :--- | :--- |
+| **Mailpit** | Local SMTP capture | Local Docker container | SMTP on `1025`, Web UI preview on `8025` | Misconfigured profiles can send via prod SMTP |
+| **Webhook.site** | Third-party callback inspection | Hosted web SaaS | Real-time method, headers, and raw body | Never send real PII or production secrets |
+| **httpbin.org** | HTTP latency and error checks | Public HTTP service | `/status/{code}`, `/delay/{n}`, `/headers` | Unreliable for automated CI pipelines |
+| **JSONPlaceholder** | Quick REST CRUD prototyping | Public REST API | Standard `/posts` and `/users` JSON | Write requests return fake, non-persisted data |
+
+I rely on these four tools for interactive local exploration. Once a check moves into automated CI, replace public endpoints with local test doubles you control so an upstream hiccup never breaks a merge gate.
 
 ## Capture outgoing mail with Mailpit
 
-A local verification email should stay on the development machine. Mailpit provides an SMTP endpoint on port `1025` and a web UI on port `8025`. It captures messages for inspection without relaying them by default. The UI lets me check the HTML and plain-text renderings and see whether an attachment arrived.
+Wiring a local Spring Boot app directly to Gmail SMTP or AWS SES clutters test inboxes and invites accidental sends. **Mailpit** is the actively maintained Go replacement for the archived MailHog project. It runs in a lightweight container, intercepts SMTP traffic on port `1025`, stores messages locally in SQLite or memory without relaying them, and renders HTML, plain-text parts, and attachments immediately in a Web UI on port `8025`.
 
 ```yaml
 # docker-compose.yml
@@ -42,7 +44,7 @@ services:
       MP_MAX_MESSAGES: 500
 ```
 
-Point the local Spring Boot profile, `application-local.yml`, at the capture service. Mailpit's default local SMTP configuration does not require authentication or TLS.
+Point your local Spring Boot profile (`application-local.yml`) at Mailpit. By default, Mailpit accepts local SMTP connections without authentication or STARTTLS.
 
 ```yaml
 # src/main/resources/application-local.yml
@@ -58,23 +60,23 @@ spring:
             enable: false
 ```
 
-After starting Compose and activating the local profile, send the message through `JavaMailSender` and open `http://localhost:8025`. I check the recipient and subject first, then the actual link in both MIME versions. If the Spring process also runs in Compose, use the Mailpit service name for the mail host. Inside its own container, `localhost` refers to the Spring container.
+Start Docker Compose, activate the `local` profile, trigger `JavaMailSender`, and open `http://localhost:8025`. Every outgoing message lands in the local inbox where you can verify recipients, subject encoding, HTML layout, and verification links across both MIME parts. If the Spring Boot application itself runs inside Docker Compose, replace `localhost` with the `mailpit` service name so container networking resolves the SMTP host properly.
 
-> Keep the test SMTP settings in the local profile. A production SMTP account in the default configuration can send development messages to real recipients by accident.
+> Keep Mailpit settings strictly inside `application-local.yml` and never leave live production SMTP credentials in the default `application.yml`. A missing profile flag during local testing can send verification emails to real customers.
 {: .prompt-warning }
 
 ## Record a sandbox callback with Webhook.site
 
-Payment providers and OAuth integrations can be difficult to debug from docs alone. A sandbox callback captured by [Webhook.site](https://webhook.site/) shows the incoming HTTP method, query parameters, headers, and raw body. For example, a provider may deliver a signature in `X-Hub-Signature-256`, or encode a nested value differently from the documentation sample.
+Asynchronous callbacks—such as payment gateway notifications or OAuth webhooks—are notoriously hard to debug when the live payload differs slightly from the provider's docs. [Webhook.site](https://webhook.site/) generates a unique public receiver URL on arrival and streams every incoming request's HTTP method, query string, headers (such as `X-Hub-Signature-256`), and raw body over WebSocket in real time.
 
-I use the service's `Copy as cURL` action to capture the request, point the copied sandbox request at `localhost:8080`, and replay it when working on the controller and DTO mapping. Keep the original body encoding when the verification logic depends on raw bytes. A tunnel such as ngrok or Cloudflare Tunnel is useful later if the provider must call the development server directly.
+My preferred local loop is to point the provider's sandbox webhook at Webhook.site first, inspect the exact headers and raw payload, and then click `Copy as cURL`. Pointing that copied command at `http://localhost:8080` lets me replay the exact request repeatedly while iterating on controller deserialization and signature verification. Keep the original raw body bytes intact when checking HMAC signatures. Only introduce a tunnel like ngrok or Cloudflare Tunnel later, when the provider must receive a live HTTP response from your local server during end-to-end integration.
 
-> Anyone with a free receiver URL may be able to view incoming requests. Send sandbox data and sample secrets only. Keep production API keys, real payment records, and customer information out of hosted captures.
+> Anyone who knows a free Webhook.site URL can read the captured requests. Send only sandbox dummy payloads and sample secrets—never route customer PII, production API keys, or live payment data through a hosted receiver.
 {: .prompt-warning }
 
 ## Reproduce delays and server errors with httpbin
 
-The normal success response doesn't exercise a timeout or a 503 branch. [httpbin](https://httpbin.org/) makes those responses easy to ask for directly.
+A healthy sandbox that always returns `200 OK` won't tell you whether your HTTP client actually enforces timeouts or handles `5xx` responses cleanly. [httpbin.org](https://httpbin.org/) lets you request exact status codes, artificial delays, and header echoes on demand. Here is what the live responses look like with `curl`.
 
 ```bash
 # Inspect a 503 response
@@ -88,7 +90,7 @@ content-length: 0
 content-type: text/html; charset=utf-8
 ```
 
-A second request introduces a two-second delay. The time shown by `curl` includes network overhead and can vary.
+A second request asks the server to hold the response for two seconds. Total elapsed time includes network round-trip overhead and varies with latency.
 
 ```bash
 # Inspect a two-second delay (about 2.6 seconds with network overhead in this example)
@@ -110,7 +112,7 @@ curl -sS -w "\nHTTP_CODE:%{http_code} TIME:%{time_total}s\n" https://httpbin.org
 HTTP_CODE:200 TIME:2.595131s
 ```
 
-To see whether a request header made it to the server, send it to the echo endpoint.
+To confirm that a custom trace or authorization header actually leaves your client intact, hit `/headers` and read the echoed JSON.
 
 ```bash
 # Ask the server to echo a custom header
@@ -128,7 +130,7 @@ curl -sS -H "X-Trace-Id: req-20240916" https://httpbin.org/headers
 }
 ```
 
-Spring's `JdkClientHttpRequestFactory` can give a `RestClient` a one-second read timeout. With that setup, `/delay/2` exercises `ResourceAccessException` and `/status/503` exercises `HttpServerErrorException.ServiceUnavailable`. Keeping them separate makes the handling policy easier to verify. A read timeout and a completed HTTP response with an error status provide different evidence about what happened upstream.
+Configuring Spring's `RestClient` with `JdkClientHttpRequestFactory` and a one-second connect and read timeout lets you verify both failure paths directly. Calling `/delay/2` raises `ResourceAccessException`, while `/status/503` raises `HttpServerErrorException.ServiceUnavailable`. Separating those two branches matters in production because a read timeout leaves upstream state ambiguous, whereas an explicit `503` confirms the server rejected the request.
 
 ```kotlin
 // src/main/kotlin/com/example/demo/client/HttpBinClientConfig.kt
@@ -162,11 +164,11 @@ class HttpBinClientConfig {
 }
 ```
 
-Use the public endpoint for an interactive check. A self-hosted httpbin container, WireMock, or MockWebServer gives repeatable timing and response fixtures for automated tests.
+Because public `httpbin.org` can slow down under shared traffic, keep it for manual local checks. For automated CI tests, run a local Docker container (`kennethreitz/httpbin`), WireMock, or MockWebServer for deterministic latency and responses.
 
 ## Prototype REST mapping with JSONPlaceholder
 
-[JSONPlaceholder](https://jsonplaceholder.typicode.com/) provides sample `/posts` and `/users` resources. I can check that the client maps the shape of a conventional REST response while a partner API is still unavailable.
+When a partner API is still under construction and you want to verify `RestClient` serialization and DTO deserialization right away, [JSONPlaceholder](https://jsonplaceholder.typicode.com/) exposes clean `/posts` and `/users` REST resources with zero setup.
 
 ```bash
 # Fetch one post
@@ -182,7 +184,7 @@ curl -sS https://jsonplaceholder.typicode.com/posts/1
 }
 ```
 
-The write endpoints are useful for exercising request serialization and mapping the returned body.
+You can also exercise `POST`, `PUT`, `PATCH`, and `DELETE` requests to check request-body serialization and response parsing.
 
 ```bash
 # Send a create request (simulated response)
@@ -200,14 +202,27 @@ curl -sS -X POST https://jsonplaceholder.typicode.com/posts \
 }
 ```
 
-That `id: 101` is a simulated response. A subsequent `GET /posts/101` returns 404 because the API didn't persist the POST. Use a stateful local mock or a test database when the test needs to prove create-then-read behavior.
+Keep one critical caveat in mind: every mutating call returns a **simulated (fake) response**. The `POST` above returns `id: 101`, but nothing is written on the server, so a follow-up `GET /posts/101` returns `404`. Use JSONPlaceholder to check client wiring and JSON mapping, and switch to a stateful local mock server whenever your test needs create-then-read consistency.
 
 ## Choose repeatable checks for CI
 
-- Check a rendered message in Mailpit before testing mail delivery with a sandbox account.
-- Replay a sanitized callback locally when verifying payload mapping or header handling.
-- Exercise the timeout and HTTP error paths separately with a server you control.
-- Use JSONPlaceholder to explore response shapes and local stateful fixtures for write semantics.
-- Keep CI independent of shared public services by using WireMock, MockWebServer, or Testcontainers.
+### Local mock tools vs. live external integrations (when not to use them)
 
-[JSONPlaceholder guide](https://jsonplaceholder.typicode.com/guide/)
+These four utilities accelerate local feedback loops, but they cannot replace every integration check. Move to a staging sandbox or a controlled local test double in three cases:
+
+- **Real email deliverability and DNS authentication (SPF/DKIM/DMARC)**: Mailpit verifies message content and MIME rendering, not whether AWS SES or Gmail accepts your sending domain without flagging spam. Validate deliverability and TLS handshakes in staging.
+- **Live signature verification and network policies**: Once Webhook.site reveals the payload shape, verify real HMAC signing keys, IP allowlists, and mTLS handshakes against the provider's actual sandbox environment.
+- **Automated CI pipelines**: Depending on public `httpbin.org` or `JSONPlaceholder` in CI turns third-party downtime into flaky builds. Keep CI deterministic with WireMock, MockWebServer, or Testcontainers.
+
+### Practical checklist
+
+- [ ] Mailpit settings live strictly in `application-local.yml`, and no production SMTP credentials remain in the default `application.yml`.
+- [ ] Only sanitized sandbox payloads and dummy secrets are sent to Webhook.site—never real customer PII or live API keys.
+- [ ] `RestClient` configures both `connectTimeout` and `readTimeout`, and tests timeout (`/delay/2`) and 5xx (`/status/503`) exception paths separately.
+- [ ] Automated CI suites use WireMock, MockWebServer, or local containers instead of calling public `httpbin.org` or `JSONPlaceholder`.
+
+{% linkpreview "https://mailpit.axllent.org/" %}
+
+{% linkpreview "https://httpbin.org/" %}
+
+{% linkpreview "https://jsonplaceholder.typicode.com/guide/" %}

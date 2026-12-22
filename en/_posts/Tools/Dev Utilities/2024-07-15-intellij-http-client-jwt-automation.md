@@ -14,25 +14,26 @@ mermaid: true
 
 ## Keep API scenarios next to the code
 
-A separate Postman collection meant updating two places every time I changed an endpoint or added a required field. A text-based `.http` file can live in the same Git repository as the endpoint. When a pull request changes an API contract, reviewers can see the request change in the diff and run it from the IDE.
+Testing an endpoint dozens of times a day quickly exposes the friction of keeping API requests outside the repository. With a separate Postman collection, every renamed path or added request field meant updating two places by hand. Copying a freshly issued JWT from a login response and pasting it into an `Authorization` header broke my focus even more often.
 
-| Concern | IntelliJ HTTP Client | Postman |
+IntelliJ HTTP Client stores requests in plain-text `.http` files, so they live in the same Git repository as the controller code. When a pull request changes an API contract, reviewers see the matching `.http` diff right next to the endpoint and can run the scenario directly from the IDE without importing a separate collection.
+
+| Concern | IntelliJ HTTP Client (`.http`) | Postman |
 | :--- | :--- | :--- |
-| Version history | Text files in Git and reviewable diffs | Workspace synchronization or JSON export |
-| Access | IDE integration in Ultimate and a separate free CLI | Free plan and a GUI that works for non-developers |
-| Environment values | Shared and private JSON files | Workspace variables and Vault |
-| Related workflows | JavaScript assertions and a CI runner | Mock servers and documentation tools |
+| Version history | Plain-text files in Git with reviewable PR diffs | Cloud workspace sync or manual JSON export |
+| License and access | Built into IntelliJ IDEA Ultimate; `ijhttp` CLI is free | Free tier available; approachable GUI for QA and PMs |
+| Environment secrets | Separate shared and private JSON files | Workspace variables and Vault support |
+| Extended workflows | JavaScript response assertions and CI CLI runner | Built-in mock servers and public API doc portals |
 
-I use `.http` files when the team primarily works in the codebase and wants to run the same requests in CI. A shared GUI or an API mock server can still be a better fit when product or QA teammates need direct access.
+I use `.http` files when backend engineers own the scenarios, work inside the codebase, and want the same requests to run in CI. Knowing **when not to use it** is just as important. If many teammates don't hold an IntelliJ Ultimate license, or if non-developer QA and product teammates need to trigger endpoints and inspect payloads themselves, `.http` files add unnecessary friction. When a frontend team needs a hosted mock server or a public documentation portal before the backend is ready, Postman or an OpenAPI-first tool is a better fit.
 
 ## Split shared settings from private credentials
 
-I track base URLs and test account names in `http-client.env.json`. I keep passwords and API keys in `http-client.private.env.json`. The client merges properties under the selected environment name and gives the private file precedence for duplicate keys. Both files should use the same keys for environments such as `local` and `dev`.
+Checking `.http` files into Git only works if you separate shared environment hosts from sensitive credentials. IntelliJ HTTP Client supports this split natively with two files: `http-client.env.json` for shared defaults and `http-client.private.env.json` for secrets that never enter version control.
 
-`http/http-client.env.json`
+`http/http-client.env.json` (tracked in Git)
 
 ```json
-
 {
   "local": {
     "baseUrl": "http://localhost:8080",
@@ -45,10 +46,9 @@ I track base URLs and test account names in `http-client.env.json`. I keep passw
 }
 ```
 
-`http/http-client.private.env.json`
+`http/http-client.private.env.json` (listed in `.gitignore`)
 
 ```json
-
 {
   "local": {
     "testPassword": "local-dev-password"
@@ -59,20 +59,22 @@ I track base URLs and test account names in `http-client.env.json`. I keep passw
 }
 ```
 
+When you execute a request, the client loads `http-client.env.json` first and then reads `http-client.private.env.json`, merging properties under the active environment key (`local` or `dev`). If the same key appears in both files, the private file takes precedence and overrides the shared value. That lets you keep safe base URLs and non-sensitive test emails in Git while overriding passwords, client secrets, and API keys locally.
+
 ```gitignore
 # .gitignore
 **/http-client.private.env.json
 .idea/httpRequests/
 ```
 
-> The IDE's `.idea/httpRequests/` history may contain bearer tokens and response bodies. Ignore it along with the private environment file. If a credential was pushed, rotate it and follow your repository's procedure for removing it from history.
+> The IDE stores request execution history—including bearer tokens and full response bodies—under `.idea/httpRequests/`. Add both `http-client.private.env.json` and `.idea/httpRequests/` to `.gitignore` before running your first authenticated request. If a credential is pushed by mistake, rotate it immediately and scrub it from Git history.
 {: .prompt-warning }
 
-An example file with empty secret fields is enough to tell teammates which private variables they need. CI should obtain the actual values from its secret store. Make sure your scenario targets the intended test environment before running a request that changes data.
+Commit an `http-client.private.env.json.example` template with empty values so new teammates immediately see which keys they need to populate locally. In CI, generate or mount the private file from the pipeline's secret store at runtime, and double-check the active environment selector before running any state-changing request against a shared `dev` server.
 
 ## Capture the access token from the login response
 
-A {% raw %}`> {% ... %}`{% endraw %} JavaScript response handler runs after its request. It can validate a login response, store the access token in `client.global`, and make that token available to later requests. Separating requests with `###` keeps the login sequence and protected request together.
+Appending a {% raw %}`> {% ... %}`{% endraw %} JavaScript response handler block to a request lets you inspect the response, assert its contract, and store values for downstream requests. Grouping the login call and authenticated endpoints in the same file with `###` separators turns manual token copying into a single repeatable flow.
 
 ```mermaid
 flowchart TD
@@ -109,13 +111,13 @@ Accept: application/json
 ```
 {% endraw %}
 
-When the response advertises `application/json`, the HTTP Client exposes a parsed object as `response.body`. That gives the handler direct access to `accessToken` without `JSON.parse()`. Later requests, including requests in other `.http` files in the same client session, can expand {% raw %}`{{accessToken}}`{% endraw %} in the authorization header.
+When the server responds with `Content-Type: application/json`, the HTTP Client automatically parses the response body into a JavaScript object. You can read `response.body.accessToken` or nested JSON fields directly without calling `JSON.parse()`. Values saved through `client.global.set()` live in the IDE's session memory, so any subsequent request—even in a different `.http` file during the same session—can expand {% raw %}`{{accessToken}}`{% endraw %} in its `Authorization` header.
 
-`client.global` is session state. Restarting the IDE or launching a fresh `ijhttp` process clears it. Run the login before protected requests and pay attention to its test result if you are running requests one by one. A stale token from an earlier IDE run can obscure a failing login.
+Because `client.global` is volatile session state, restarting IntelliJ or starting a fresh `ijhttp` process clears every stored token. Always place the login request at the top of a scenario file so execution order is obvious. When running individual requests in the IDE, watch the login assertion result closely: if login fails while a previous token is still cached in memory, downstream requests can temporarily succeed with a stale token and hide an authentication regression.
 
 ## Assert the response and upload a file
 
-`client.test()` groups related assertions, and `client.assert()` marks a test as failed when its condition is false. IntelliJ shows the results in the Services window. For a multipart request, `< ./fixtures/avatar.png` reads a local file relative to the request file.
+`client.test()` groups related checks and `client.assert()` fails the test whenever a condition evaluates to false. IntelliJ reports the pass/fail breakdown in the **Services** tool window under the `Tests` tab, giving you feedback similar to a JUnit run. For endpoints that accept file uploads, `multipart/form-data` requests can stream local binary fixtures directly via the `< ./path` syntax.
 
 {% raw %}
 ```http
@@ -149,13 +151,13 @@ Content-Type: image/png
 ```
 {% endraw %}
 
-The multipart boundary named in the request header must match every part separator. Leave one empty line between the part headers and the body, and end the request body with `--WebAppBoundary--`. With a Spring MVC endpoint that uses `@RequestPart` for a JSON DTO and a file, giving the metadata part its own `Content-Type: application/json` lets Spring select the JSON converter. A missing content type can lead to a 415 response.
+File paths after `<` resolve relative to the `.http` file's own directory. If you prefer an explicit project-root path, use {% raw %}`< {{$projectRoot}}/http/fixtures/avatar.png`{% endraw %} so the request stays portable across developer machines and CI checkouts.
 
-To reference the project root explicitly, use {% raw %}`< {{$projectRoot}}/http/fixtures/avatar.png`{% endraw %}. Keeping the fixture path relative makes the request portable to another checkout.
+Two multipart formatting details cause most 400 and 415 errors. First, each part must have **one blank line** between its part headers and its body, and the final boundary must close with two trailing hyphens (`--WebAppBoundary--`). Second, when calling a Spring MVC endpoint that binds a JSON DTO and a file via `@RequestPart`, declare `Content-Type: application/json` on the metadata part itself. Without it, Spring falls back to `application/octet-stream` and rejects the request with `415 Unsupported Media Type`.
 
 ## Run the same request file in CI
 
-JetBrains' `ijhttp` runs the scenario from a terminal. On macOS, the CLI can be installed through Homebrew.
+JetBrains publishes the standalone **`ijhttp`** CLI so the exact `.http` scenarios you run in the editor can act as smoke or contract checks in a terminal or CI pipeline. On macOS, you can install it with Homebrew.
 
 ```bash
 # Install through Homebrew and run the scenario
@@ -167,7 +169,7 @@ ijhttp --env-file http/http-client.env.json \
        http/auth-and-profile.http
 ```
 
-The Docker image is another option when your CI runner already has Docker. It resolves the request paths under the mounted `/workdir` directory.
+If your CI runner already has Docker, the official container image avoids installing a separate binary and resolves paths under the mounted `/workdir` directory.
 
 ```bash
 # Run in Docker and produce a JUnit report
@@ -181,10 +183,21 @@ docker run --rm -i \
   http/auth-and-profile.http
 ```
 
-With `--report`, the CLI produces a JUnit XML report at `reports/report.xml`. The runner can publish that file alongside the build log and fail the job when assertions fail. Run both the IDE and CLI version of the scenario when first adding it to CI. Check that login runs first, the private values resolve, and the upload path works relative to the checkout.
+Passing `--report` writes a JUnit XML file to `reports/report.xml`, which CI platforms can parse to surface failing assertions and fail the build automatically. Before wiring a scenario into a merge gate, watch out for three operational pitfalls:
 
-## References
+1. **Accidentally committing private environments**: Configure `.gitignore` first and commit an empty `.example` file so contributors never copy real credentials into tracked files.
+2. **Hidden ordering dependencies on `client.global`**: Since every `ijhttp` invocation starts with empty global state, verify that the file runs cleanly from top to bottom rather than relying on tokens left over from an earlier IDE run.
+3. **Malformed multipart boundaries or missing fixtures**: Relative paths must exist in the repository checkout, and any missing blank line or closing `--` on the boundary will break the upload with a 400 error.
+
+## Checklist and references
+
+Before standardizing `.http` scenarios and `ijhttp` checks across a repository, confirm these four items:
+
+- [ ] Both `**/http-client.private.env.json` and `.idea/httpRequests/` are listed in `.gitignore`, and a safe `.example` template is committed for onboarding.
+- [ ] The login request sits at the top of the scenario file and asserts both `response.status` and the presence of `accessToken` via `client.assert()`.
+- [ ] Multipart `@RequestPart` requests specify `Content-Type: application/json` on JSON parts, include a blank line before each body, and close with `--boundary--`.
+- [ ] The CI job runs `ijhttp --report`, publishes `reports/report.xml`, and fails the pipeline when any assertion fails.
 
 {% linkpreview "https://www.jetbrains.com/help/idea/http-client-in-product-code-editor.html" %}
 
-[JetBrains HTTP Client CLI documentation](https://www.jetbrains.com/help/idea/http-client-cli.html)
+{% linkpreview "https://www.jetbrains.com/help/idea/http-client-cli.html" %}

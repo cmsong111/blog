@@ -7,60 +7,53 @@ alt_url: /en/posts/vite-plugin-connect-middleware-mocking/
 mermaid: true
 ---
 
-> 백엔드 API 명세가 확정되었지만 구현이 완료되지 않은 초기 개발 단계에서, 별도의 모킹 서버를 띄우거나 브라우저 서비스 워커를 구성하는 일은 프로젝트 설정의 복잡도를 높입니다. 본 글에서는 Vite 개발 서버의 `configureServer` 훅과 Connect 미들웨어 파이프라인을 활용하여, 단일 개발 서버 프로세스 안에서 CORS 없이 지연 시간과 상태 코드를 제어하는 무서버(Serverless) Mock API 플러그인을 직접 구현해 봅니다.
+> 백엔드 API 명세는 확정되었지만 실제 서버 구현이 아직 끝나지 않은 단계에서, 별도의 Mock 프로세스를 띄우거나 브라우저 서비스 워커를 관리하면 로컬 개발 환경이 빠르게 복잡해집니다. 이 글에서는 Vite 개발 서버의 `configureServer` 훅과 Connect 미들웨어 스택을 활용해 단일 포트 안에서 CORS 없이 지연 시간과 상태 코드를 제어하는 경량 Mock API 플러그인을 구현하고, 다른 모킹 방식과의 트레이드오프를 비교합니다.
 
 ---
 
-## 1. 배경: 프론트엔드 Mocking 아키텍처 비교
+## 1. 프론트엔드 모킹 방식 비교와 선택 기준
 
-프론트엔드 프로젝트를 진행하다 보면 백엔드 API 개발 일정과의 격차로 인해 모킹(Mocking) 솔루션이 반드시 필요해집니다. 흔히 쓰이는 방식들은 각각 장단점을 지니고 있습니다.
+프론트엔드와 백엔드가 병렬로 개발할 때 주로 선택하는 모킹 전략은 크게 세 가지입니다. 팀 규모와 테스트 범위에 따라 장단점이 뚜렷하게 갈립니다.
 
-1. **독립된 백엔드 Mock 서버 (Express, json-server, NestJS)**:
-   - 별도 프로세스를 실행해야 하므로 터미널 세션이 늘어나고 포트 충돌 위험이 있습니다.
-   - 로컬 개발 환경에서 CORS(Cross-Origin Resource Sharing) 문제를 해결하기 위해 Vite 프록시 설정을 추가해야 합니다.
-2. **서비스 워커 기반 Mocking (MSW - Mock Service Worker)**:
-   - 브라우저 레벨에서 네트워크 요청을 가로채므로 실제 서버와 동일하게 동작합니다.
-   - 단, `mockServiceWorker.js` 정적 에셋을 `public` 폴더에 복사해야 하고, Service Worker의 수명 주기 및 브라우저 캐시 이슈를 관리해야 합니다.
-3. **Vite 개발 서버 내부 Connect 미들웨어**:
-   - 프론트엔드 개발 서버(`http://localhost:5173`)와 동일한 호스트/포트를 공유하므로 **CORS 문제가 원천적으로 발생하지 않습니다.**
-   - 별도 프로세스나 브라우저 워커 등록 없이 `npm run dev` 명령 하나로 즉시 동작합니다.
-   - 필요 시 `apply: 'serve'` 설정을 통해 프로덕션 빌드 번들에 1바이트의 오염도 남기지 않습니다.
+| 비교 항목 | `configureServer` Connect 미들웨어 | MSW (Mock Service Worker) | 독립 서버 (`json-server` · Express) |
+| :--- | :--- | :--- | :--- |
+| **요청 가로채기 위치** | Vite 개발 서버(Node.js) 내부 | 브라우저 Service Worker 또는 Node 테스트 러너 | 별도 포트의 독립 HTTP 프로세스 |
+| **실행 및 CORS** | `npm run dev` 단일 프로세스, 동일 출처(CORS 없음) | 동일 출처, `public/mockServiceWorker.js` 등록 필요 | 별도 터미널·포트 필요, Vite 프록시 또는 CORS 설정 필요 |
+| **프로덕션 격리** | `apply: 'serve'`로 빌드 번들에서 완전 제외 | 조건부 초기화 누락 시 번들 포함 주의 | 배포 파이프라인과 완전 분리 |
+| **적합한 상황** | 로컬 UI 개발용 경량·동일 출처 픽스처 | 브라우저 단위 테스트·Storybook·프리뷰 환경 공유 | 모바일 앱·외부 클라이언트와 Mock 서버 공유 |
+
+Vite Connect 미들웨어는 프론트엔드 개발 서버(`http://localhost:5173`)와 같은 호스트·포트를 쓰기 때문에 CORS나 별도 프록시 설정 없이 상대 경로(`/api/...`)를 그대로 호출할 수 있습니다. 백엔드 서버가 준비된 뒤에는 플러그인만 끄고 [Vite 개발 서버 프록시와 CORS·쿠키 설정](/posts/vite-server-proxy-cors-cookie-handling/)으로 전환하면 클라이언트 코드를 거의 건드리지 않아도 됩니다.
+
+### 언제 `configureServer` 미들웨어를 쓰지 말아야 하는가
+
+- **E2E 테스트나 배포된 프리뷰(`vite preview`)에서도 모킹이 필요한 경우**: `configureServer`는 `vite dev`에서만 실행됩니다. 빌드 결과물이나 Storybook·정적 프리뷰 환경에서 네트워크를 가로채야 한다면 MSW가 훨씬 적합합니다.
+- **iOS·Android 앱이나 다른 서비스와 같은 Mock 서버를 공유해야 하는 경우**: 프론트엔드 개발 서버에 종속된 미들웨어보다 독립 Express·Prism(OpenAPI) 서버로 분리하는 편이 협업에 유리합니다.
+- **실제 인증·쿠키·CORS 검증이 필요한 통합 단계**: 로컬 미들웨어는 계약된 JSON 형태만 흉내 낼 뿐, 실제 백엔드의 `SameSite` 쿠키나 CORS 프리플라이트 오류를 재현해 주지 못합니다.
 
 ---
 
-## 2. Vite의 Connect 미들웨어 아키텍처
+## 2. Vite Connect 미들웨어 실행 순서와 훅 구조
 
-Vite의 개발 서버(`ViteDevServer`)는 내부적으로 Node.js 진영의 고전적이면서도 경량화된 HTTP 미들웨어 프레임워크인 **Connect**를 기반으로 작동합니다.
+Vite의 개발 서버(`ViteDevServer`)는 Node.js의 경량 HTTP 미들웨어 엔진인 **Connect** 위에서 동작합니다. 등록된 미들웨어는 순서대로 실행되며, 응답을 끝내면(`res.end`) 체인이 종료되고 `next()`를 호출하면 다음 미들웨어로 넘어갑니다.
 
 ```mermaid
-flowchart LR
-    Browser["브라우저 요청<br/>GET /api/v1/users/me"] --> ViteDevServer["Vite Dev Server<br/>(Connect Middleware Engine)"]
-    subgraph MiddlewareChain["Connect 미들웨어 파이프라인"]
-        direction TB
-        M_Cors["1. corsMiddleware"]
-        M_CustomMock["2. 커스텀 Mock 미들웨어<br/>(URL 매칭 & JSON 응답)"]
-        M_Transform["3. viteTransformMiddleware<br/>(ESM 모듈 변환)"]
-        M_Static["4. viteServeStaticMiddleware<br/>(정적 파일 서빙)"]
-        M_Html["5. viteHtmlFallbackMiddleware<br/>(SPA fallback)"]
-        M_Cors --> M_CustomMock
-        M_CustomMock -->|"매칭 성공 시 응답 종료 (res.end)"| Res["브라우저로 JSON 반환"]
-        M_CustomMock -->|"미매칭 시 next() 호출"| M_Transform
-        M_Transform --> M_Static --> M_Html
-    end
-    ViteDevServer --> M_Cors
+flowchart TD
+    Req["브라우저 요청 (GET /api/v1/users/me)"] --> Mock["커스텀 Mock 미들웨어 (pre 등록)"]
+    Mock -->|"경로·메서드 매칭"| Res["JSON 응답 반환 (res.end)"]
+    Mock -->|"미매칭 시 next() 호출"| Vite["Vite 내부 미들웨어 (ESM 변환·정적·HTML)"]
+    Vite --> App["모듈·정적 에셋 또는 SPA 응답"]
 ```
 
-Vite 플러그인의 `configureServer(server)` 훅은 이 미들웨어 스택에 직접 접근할 수 있는 `server.middlewares` 인스턴스를 제공합니다.
+`configureServer(server)` 훅에서는 `server.middlewares`에 등록하는 위치에 따라 실행 우선순위가 결정됩니다.
 
-### 미들웨어 등록 시점 제어
-- **Vite 내부 미들웨어 이전(pre)**: `server.middlewares.use(...)`를 직접 호출하면 정적 에셋 서빙이나 HTML 변환보다 먼저 HTTP 요청을 가로챕니다. API Mocking은 이 시점에 등록해야 합니다.
-- **Vite 내부 미들웨어 이후(post)**: `configureServer`에서 함수를 `return`하면, Vite 내부 미들웨어가 모두 등록된 뒤 맨 마지막에 실행되는 후순위 미들웨어를 등록할 수 있습니다.
+- **Vite 내부 미들웨어 이전(pre)**: `configureServer` 본문에서 바로 `server.middlewares.use(...)`를 호출하면 ESM 변환이나 SPA HTML 폴백보다 먼저 요청을 가로챕니다. API 모킹은 이 시점에 등록해야 `/api/...` 요청이 `index.html`로 떨어지는 현상을 막을 수 있습니다.
+- **Vite 내부 미들웨어 이후(post)**: `configureServer`에서 함수를 `return`하면 Vite 기본 미들웨어가 모두 등록된 뒤 실행되는 후순위 미들웨어를 붙일 수 있습니다.
 
 ---
 
-## 3. 실습: `vite-plugin-dev-mock` 커스텀 플러그인 제작
+## 3. `vite-plugin-dev-mock` 플러그인과 핸들러 구현
 
-지연 시간(latency), 상태 코드(status code), 동적 데이터 생성을 지원하는 완성형 Mock 플러그인을 작성해 보겠습니다.
+전송 처리(요청 본문 파싱, 지연 시간, 헤더 주입)는 플러그인에 두고, 엔드포인트별 시나리오는 별도 핸들러 파일로 분리하면 유지보수가 깔끔해집니다.
 
 ### 3.1 플러그인 구현
 
@@ -158,8 +151,6 @@ export function devMockPlugin(options: DevMockOptions): Plugin {
 
 ### 3.2 Mock 핸들러 정의
 
-실제 프로젝트에서 사용할 Mock 데이터 라우트를 정의합니다.
-
 ```typescript
 // mock/handlers.ts
 import type { MockHandler } from '../plugins/vite-plugin-dev-mock';
@@ -231,7 +222,7 @@ export const mockHandlers: MockHandler[] = [
 ];
 ```
 
-### 3.3 Vite 설정에 등록
+### 3.3 `vite.config.ts` 등록
 
 ```typescript
 // vite.config.ts
@@ -253,39 +244,52 @@ export default defineConfig({
 
 ## 4. 실행 및 동작 검증
 
+개발 서버 기동 로그와 `curl` 응답을 차례로 확인해 Mock 라우트가 의도대로 가로채고, 비매칭 경로는 Vite 기본 파이프라인으로 통과하는지 검증합니다.
+
 ### 4.1 개발 서버 부팅 확인
 
-`npm run dev` 명령어로 개발 서버를 실행하면, 플러그인이 모킹 엔드포인트를 콘솔에 명확하게 나열하며 부팅됩니다.
+`npm run dev`로 서버를 실행하면 등록된 Mock 엔드포인트와 설정된 지연 시간·상태 코드가 터미널에 출력됩니다.
 
 ![Vite 개발 서버 기동 시 Connect 미들웨어에 Mock 라우트 등록 화면](/assets/images/2026-09-25/vite-mock-middleware-server-boot.png)
 _그림 1. Vite 개발 서버 부팅 시 Connect 미들웨어에 등록된 Mock API 라우트 출력 화면._
 
-### 4.2 curl을 통한 Mock API 호출 검증
+### 4.2 `curl`을 통한 Mock API 호출 검증
 
-터미널에서 `curl`을 통해 로그인 엔드포인트(`/api/v1/auth/login`)로 POST 요청을 전송해 봅니다.
+개발 서버 포트로 로그인 엔드포인트(`/api/v1/auth/login`)에 POST 요청을 보내 지연 시간과 커스텀 헤더를 확인합니다.
 
 ![curl을 통한 Vite Mock API 엔드포인트 호출 및 지연 응답 검증](/assets/images/2026-09-25/vite-mock-middleware-curl-test.png)
 _그림 2. 개발 서버 포트로 보낸 `curl` 요청에 모킹 헤더와 지연 시간이 반영된 JSON 응답 확인._
 
-- 설정한 154ms의 지연 시간 후에 HTTP 200 OK와 함께 모킹된 JSON 데이터가 정확히 반환됩니다.
-- 응답 헤더에 `X-Powered-By: Vite-Dev-Mock-Plugin`과 `X-Mock-Latency: 154ms`가 정상적으로 주입되었습니다.
-- 별도의 프록시나 외부 서버 없이 Vite 개발 서버 자체에서 클라이언트의 API 호출을 완벽하게 처리합니다.
+- 설정한 지연 시간 뒤 약 154ms 만에 HTTP 200 OK와 모킹된 JSON 응답이 반환됩니다.
+- 응답 헤더에 `X-Powered-By: Vite-Dev-Mock-Plugin`과 `X-Mock-Latency: 154ms`가 포함되어 모킹 응답임을 즉시 식별할 수 있습니다.
+- 정상 케이스뿐 아니라 잘못된 이메일 입력, 지연 응답 중 중복 요청 방지, 401·500 상태 코드 분기까지 함께 점검해야 실제 UI 에러 처리가 검증됩니다.
 
 ---
 
-## 5. 실무 적용 팁
+## 5. 운영 격리와 확장 시 주의사항
 
-1. **`apply: 'serve'` 보장**:
-   Mock 플러그인은 로컬 개발 전용이므로 반드시 `apply: 'serve'`를 지정해야 합니다. 이를 통해 `npm run build` 시 플러그인 로직 자체가 완전히 비활성화되어 번들 용량 및 성능에 영향을 주지 않습니다.
-2. **WebSocket 기반 동적 에러 주입**:
-   `server.ws` 채널을 활용하면 브라우저 개발자 도구 패널에서 버튼 하나로 500 에러 모드, 401 인증 만료 모드를 실시간 토글하여 프론트엔드의 에러 바운더리(Error Boundary)나 재시도(Retry) 로직을 손쉽게 테스트할 수 있습니다.
-3. **파일 변경 감지(HMR)**:
-   Mock 정의 파일(`mock/*.ts`)의 변경을 감지하고 싶다면 `server.watcher.on('change', ...)`를 등록하여 핸들러 목록을 동적으로 다시 읽어들이도록 구성할 수 있습니다.
+개발용 미들웨어가 프로덕션이나 다른 라우트에 영향을 주지 않도록 경계를 명확히 지켜야 합니다.
+
+> **운영 함정 주의**:
+> 1. **`apply: 'serve'` 누락 및 클라이언트 직접 import 금지**: `configureServer` 자체는 빌드 시 실행되지 않지만, `apply: 'serve'`를 명시하고 `mock/handlers.ts`가 프론트엔드 소스(`src/`)에서 직접 import되지 않도록 분리해야 더미 토큰과 픽스처 데이터가 프로덕션 번들에 섞이지 않습니다.
+> 2. **광범위한 `prefix`와 `next()` 누락**: `prefix`를 `/`로 두거나 비매칭 분기에서 `return next()`를 빠뜨리면 `/@vite/client`, HMR WebSocket, 정적 모듈 요청이 멈추거나 빈 응답을 반환합니다.
+> 3. **스트림 예외 처리**: 비동기 `server.middlewares.use` 콜백 내부에서 `req` 에러나 핸들러 예외를 잡지 않으면 요청이 타임아웃될 때까지 응답이 닫히지 않을 수 있으므로, 실무 확장 시 `try/catch`로 `next(err)` 또는 500 JSON을 반환하도록 보강해야 합니다.
+{: .prompt-warning }
+
+실무에서는 두 가지 확장이 특히 유용합니다.
+
+- **WebSocket 기반 에러 토글(`server.ws`)**: 브라우저 개발 패널에서 500 에러나 401 세션 만료 모드를 실시간 전환해 에러 바운더리와 재시도(Retry) 흐름을 즉시 검증할 수 있습니다.
+- **핸들러 핫 리로드(`server.watcher`)**: `mock/*.ts` 파일 변경을 감시해 핸들러 배열을 원자적으로 교체하면, 개발 서버를 재시작하지 않고도 새 응답 시나리오를 반영할 수 있습니다.
 
 ---
 
-## 6. 마치며
+## 6. 적용 체크리스트와 정리
 
-Vite 개발 서버의 Connect 미들웨어를 활용하면 외부 인프라에 의존하지 않고도 가볍고 직관적인 개발 전용 API 서버를 구성할 수 있습니다.
+Vite 개발 서버 내부에 Connect 미들웨어 플러그인을 두면 별도 프로세스나 CORS 설정 없이도 지연·오류 시나리오를 빠르게 재현할 수 있습니다. 팀에 적용하기 전 아래 네 가지를 확인합니다.
 
-다음 포스트에서는 `transformIndexHtml` 훅을 활용하여 배포 환경별로 메타 태그, Google Analytics, CDN 스크립트를 동적으로 주입하는 **HTML 변환 플러그인**을 구현해 보겠습니다.
+- [ ] 플러그인에 `apply: 'serve'`가 선언되어 있고, `npm run build` 산출물에 `mock/handlers.ts`의 더미 데이터나 토큰이 포함되지 않음을 확인했습니다.
+- [ ] API 경로(`/api`) 외의 정적 파일·ESM 모듈·HMR 요청이 `return next()`로 정상 통과하는지 확인했습니다.
+- [ ] 성공 응답뿐 아니라 지연(로딩 스피너), 잘못된 입력, 401/500 오류 분기를 모두 테스트했습니다.
+- [ ] 실제 백엔드 연동 시점에는 Mock 플러그인을 끄고 실제 인증·쿠키·CORS 동작을 별도로 검증할 계획을 세웠습니다.
+
+{% linkpreview "https://vite.dev/guide/api-plugin.html" %}

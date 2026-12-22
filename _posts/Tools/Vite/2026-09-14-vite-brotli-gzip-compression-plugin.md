@@ -7,53 +7,57 @@ alt_url: /en/posts/vite-brotli-gzip-compression-plugin/
 mermaid: true
 ---
 
-> 웹 서버가 클라이언트 요청 시마다 실시간으로 텍스트 에셋을 압축(On-the-fly Compression)하면 트래픽이 몰릴 때 심각한 CPU 병목과 첫 바이트 수신 시간(TTFB) 지연이 발생합니다. 본 글에서는 Vite 빌드 파이프라인에 `vite-plugin-compression`을 도입하여 빌드 타임에 Gzip과 Brotli 파일(`.gz`, `.br`)을 사전 생성(Pre-compression)하고, Nginx의 `gzip_static` 및 `brotli_static` 모듈과 연계하여 고성능 무부하 서빙 인프라를 구축하는 방법을 다룹니다.
+> 웹 서버가 클라이언트 요청마다 텍스트 에셋을 실시간 압축(On-the-fly Compression)하면 트래픽 급증 구간에서 CPU 병목과 첫 바이트 수신 시간(TTFB) 지연이 함께 커집니다. 이 글에서는 Vite 빌드 파이프라인에 `vite-plugin-compression`을 연결해 `.gz`와 `.br` 파일을 미리 생성하고, Nginx의 `gzip_static`·`brotli_static` 모듈로 서빙하는 구조와 트레이드오프를 정리합니다.
 
 ---
 
 ## 1. 런타임 실시간 압축 vs 빌드 타임 사전 압축
 
-웹 성능 최적화에서 Gzip과 Brotli는 텍스트 자원(HTML, CSS, JS)의 용량을 70~80% 가까이 줄여주는 필수 기술입니다. 그러나 **어느 시점에 압축하는가**에 따라 서버 성능과 사용자 경험은 크게 달라집니다.
+웹 성능 최적화에서 Gzip과 Brotli는 HTML, CSS, JavaScript 같은 텍스트 자산의 전송량을 크게 줄여 주는 기본 수단입니다. 다만 압축 자체보다 **어느 계층에서, 어느 시점에 CPU를 쓸 것인가**가 인프라 비용과 응답 지연에 직접적인 차이를 만듭니다.
 
-| 비교 항목 | 런타임 실시간 압축 (On-the-fly) | 빌드 타임 사전 압축 (Pre-compression) |
+| 비교 항목 | 런타임 실시간 압축 (Nginx·CDN 동적 압축) | 빌드 타임 사전 압축 (`vite-plugin-compression`) |
 | :--- | :--- | :--- |
-| **압축 시점** | 사용자가 HTTP 요청을 보낼 때마다 서버 CPU가 실시간 압축 | CI/CD 빌드 단계에서 Vite가 단 한 번 압축 |
-| **서버 CPU 부하** | 동시 접속자 증가 시 급증 (CPU Spike 발생 원인) | **0% (디스크에서 사전 압축된 파일 즉시 서빙)** |
-| **적용 가능 압축 레벨** | 지연 방지를 위해 낮은 레벨(Brotli 4~5)로 타협 | **최고 압축률(Brotli 레벨 11) 적용 가능** |
-| **TTFB (첫 바이트 시간)**| 압축 연산 시간만큼 지연 발생 | 원본 파일 서빙과 동일하게 즉각 반환 |
+| **압축 시점** | HTTP 요청 처리 또는 CDN 캐시 미스 시점마다 수행 | CI/CD 빌드 단계에서 해시된 파일당 단 한 번 수행 |
+| **오리진 CPU 부하** | 동시 요청 증가 시 압축 연산으로 CPU 사용량 상승 | 온라인 인코딩 연산 없음 (디스크 I/O와 전송만 수행) |
+| **적용 가능 압축 레벨** | 응답 지연을 막기 위해 낮은 레벨(Brotli 4~5 수준)로 타협 | 빌드 예산이 허용하면 높은 레벨(Brotli 11 등) 적용 가능 |
+| **TTFB 영향** | 압축 연산과 버퍼링 시간만큼 초기 응답 지연 가능 | 원본 정적 파일 서빙과 동일한 속도로 즉시 스트리밍 |
+| **적용 대상** | 동적 API 응답, SSR HTML, 요청마다 달라지는 콘텐츠 | 내용이 고정된 정적 빌드 산출물(`.js`, `.css`, `.svg`) |
 
-사전 압축을 적용하면 서버는 별도의 연산 없이 브라우저의 `Accept-Encoding` 헤더에 맞춰 디스크에 존재하는 `.br` 또는 `.gz` 파일을 읽어 즉시 스트리밍하므로, 고사양 하드웨어 없이도 대규모 트래픽을 가뿐하게 처리할 수 있습니다.
+사전 압축을 도입하면 웹 서버는 요청 헤더의 `Accept-Encoding`만 확인한 뒤 디스크에 준비된 `.br` 또는 `.gz` 파일을 그대로 스트리밍합니다. 트래픽이 몰리는 배포 직후에도 오리진 서버가 같은 번들을 반복 압축하느라 CPU를 낭비하지 않습니다.
+
+### 언제 빌드 타임 사전 압축을 쓰지 말아야 하는가
+
+모든 프로젝트에 빌드 타임 사전 압축이 정답은 아닙니다. 다음과 같은 환경에서는 오히려 복잡도와 빌드 시간만 늘어날 수 있습니다.
+
+- **앞단 CDN이 엣지 압축과 캐싱을 전담하는 경우**: Cloudflare, CloudFront, Fastly 같은 매니지드 CDN은 오리진에서 받은 텍스트를 엣지에서 Brotli·Gzip으로 변환해 캐시합니다. 오리진에서 `.br` 파일을 미리 구워 올려도 CDN 설정에 따라 재압축되거나 `Accept-Encoding` 전달 정책 때문에 무시될 수 있으므로, 실제 사용자가 거치는 경로의 응답 헤더부터 확인해야 합니다.
+- **이미 압축된 바이너리 비중이 큰 경우**: PNG, JPEG, WebP, AVIF, WOFF2, MP4 파일은 이미 포맷 자체에 압축이 적용되어 있습니다. 이런 파일을 다시 Gzip·Brotli로 감싸면 CPU와 디스크만 소비하고 용량은 거의 줄지 않거나 오히려 커집니다.
+- **CI 빌드 시간과 아티팩트 저장 공간이 빠듯한 경우**: Brotli 최고 레벨(11)은 Gzip보다 훨씬 느립니다. 번들 파일이 수백 개에 달하는 모노레포라면 압축 단계가 빌드 시간을 눈에 띄게 늘리고, 원본·`.gz`·`.br` 세 벌을 함께 배포해야 하므로 스토리지와 전송 용량도 증가합니다.
 
 ---
 
 ## 2. 정적 사전 압축 서빙 아키텍처
 
-사용자가 정적 리소스를 요청하면 Nginx는 클라이언트가 지원하는 압축 방식을 확인하고, 디스크에 이미 존재하는 최적의 압축 파일을 찾아 그대로 응답합니다.
+브라우저는 요청 시 자신이 디코딩할 수 있는 인코딩 목록을 `Accept-Encoding: br, gzip` 형태로 보냅니다. Nginx는 요청된 URL과 파일 경로는 그대로 유지하면서, 디스크에 같은 이름의 `.br` 또는 `.gz` 파일이 있는지 순서대로 확인해 가장 효율적인 파일을 선택합니다.
 
 ```mermaid
 flowchart TD
-    Client["브라우저 클라이언트 (Accept-Encoding: br, gzip)"] --> Nginx["Nginx 웹 서버"]
-    
-    subgraph Storage["dist/assets 디렉토리 (Vite 빌드 산출물)"]
-        Raw["index.js (112.4 kB)"]
-        Gz["index.js.gz (29.1 kB)"]
-        Br["index.js.br (24.8 kB)"]
-    end
-    Nginx -->|"1. Brotli 지원 여부 확인"| CheckBr{"index.js.br 존재?"}
-    CheckBr -->|"Yes (brotli_static)"| ServeBr["Content-Encoding: br (24.8 kB 전송)"]
-    CheckBr -->|"No"| CheckGz{"index.js.gz 존재?"}
-    CheckGz -->|"Yes (gzip_static)"| ServeGz["Content-Encoding: gzip (29.1 kB 전송)"]
-    CheckGz -->|"No"| ServeRaw["Content-Encoding 없음 (112.4 kB 전송)"]
-    ServeBr --> Client
-    ServeGz --> Client
-    ServeRaw --> Client
+    Client["브라우저 (Accept-Encoding: br, gzip)"] --> Nginx["Nginx 정적 서빙"]
+    Nginx --> Check{"사전 압축 파일 확인"}
+    Check -->|"br 지원 + .br 존재"| ServeBr["index.js.br 서빙 (Content-Encoding: br)"]
+    Check -->|"gzip 지원 + .gz 존재"| ServeGz["index.js.gz 서빙 (Content-Encoding: gzip)"]
+    Check -->|"미지원 또는 파일 없음"| ServeRaw["index.js 원본 서빙"]
+    ServeBr --> Done["Vary: Accept-Encoding 응답"]
+    ServeGz --> Done
+    ServeRaw --> Done
 ```
+
+여기서 핵심은 **공개 URL과 `Content-Type`이 변하지 않는다는 점**입니다. 브라우저는 `/assets/index-D7a2.js`를 요청했고, 서버는 실제 본문만 `index-D7a2.js.br`에서 읽어 보내면서 응답 헤더에 `Content-Encoding: br`과 `Content-Type: application/javascript`를 함께 내려줍니다. 덕분에 프론트엔드 코드나 HTML `<script>` 태그를 수정할 필요가 전혀 없습니다.
 
 ---
 
-## 3. vite-plugin-compression 설정
+## 3. `vite-plugin-compression` 설정
 
-`vite-plugin-compression`을 사용하면 단 몇 줄의 설정으로 빌드 파이프라인에 Gzip과 Brotli 압축 과정을 추가할 수 있습니다.
+`vite-plugin-compression`을 사용하면 Vite 빌드 마지막 단계(`closeBundle`)에서 출력 디렉토리의 정적 파일을 순회하며 Gzip과 Brotli 사본을 자동으로 생성합니다.
 
 ### 3.1 플러그인 설치
 
@@ -62,9 +66,9 @@ flowchart TD
 pnpm add -D vite-plugin-compression
 ```
 
-### 3.2 vite.config.ts 파이프라인 구성
+### 3.2 `vite.config.ts` 파이프라인 구성
 
-Brotli와 Gzip을 모두 지원하기 위해 플러그인을 두 번 호출하여 각각의 알고리즘으로 산출물을 생성합니다:
+Brotli를 지원하는 최신 브라우저와 Gzip만 지원하는 구형 환경·사내 프록시를 모두 대응하려면 플러그인을 두 번 등록해 `.gz`와 `.br` 산출물을 함께 생성합니다.
 
 ```typescript
 // vite.config.ts
@@ -100,14 +104,17 @@ export default defineConfig({
 });
 ```
 
-- `threshold: 1024`: 1kB 미만의 극소형 파일은 압축 헤더 오버헤드로 인해 오히려 용량이 증가할 수 있으므로 압축 대상에서 제외합니다.
-- `deleteOriginFile: false`: 압축을 지원하지 않는 극소수 클라이언트나 내부 헬스체크 도구를 위해 비압축 원본 파일도 반드시 함께 보존해야 합니다.
+각 옵션이 실무에서 갖는 의미는 다음과 같습니다.
+
+- `threshold: 1024`: 1kB 미만의 작은 파일은 압축 헤더 오버헤드 때문에 용량 절감 효과가 미미하거나 오히려 커질 수 있어 제외합니다.
+- `deleteOriginFile: false`: 압축을 지원하지 않는 클라이언트, 사내 보안 프록시, 혹은 `Accept-Encoding: identity`로 요청하는 헬스체크 도구가 원본 파일을 받을 수 있도록 반드시 `false`로 유지합니다.
+- `build.reportCompressedSize: false`: Vite가 빌드 후 자체적으로 gzip 크기를 한 번 더 계산해 출력하는 과정을 생략해 중복 연산을 줄입니다.
 
 ---
 
 ## 4. Nginx 웹 서버 연동 설정
 
-Vite가 생성한 `.gz` 및 `.br` 정적 파일을 Nginx가 런타임 CPU 연산 없이 바로 전송하도록 `nginx.conf`를 구성합니다.
+Vite가 생성한 `.gz`와 `.br` 파일을 Nginx가 런타임 압축 없이 디스크에서 바로 읽도록 `nginx.conf`를 구성합니다.
 
 ```nginx
 # /etc/nginx/conf.d/default.conf
@@ -135,48 +142,56 @@ server {
 }
 ```
 
-> `brotli_static`을 활성화하려면 Nginx에 `ngx_brotli` 모듈이 설치되어 있어야 합니다. Alpine 기반 공식 Docker 이미지나 OpenResty에서는 손쉽게 모듈을 로드할 수 있습니다.
+> `brotli_static`을 활성화하려면 Nginx 바이너리에 `ngx_brotli` 모듈이 포함되어 있어야 합니다. 기본 공식 Nginx 이미지에는 `gzip_static`만 내장된 경우가 많으므로, 배포 전 `nginx -V`와 `nginx -t`로 모듈 로드 여부와 설정 문법을 반드시 검증해야 합니다.
 {: .prompt-info }
+
+> **캐시 오염 및 `immutable` 적용 주의**: `Vary: Accept-Encoding` 헤더가 빠지면 중간 프록시나 CDN이 Brotli로 압축된 응답을 단일 키로 캐시해 Gzip 전용 클라이언트에 그대로 내려주는 장애가 발생할 수 있습니다. 또한 `Cache-Control: immutable`과 1년 만료 정책은 파일명에 콘텐츠 해시가 포함된 빌드 에셋 디렉토리(`/assets/`)에만 한정해야 하며, 덮어쓰기 배포되는 정적 파일에 적용하면 사용자가 갱신된 파일을 받지 못합니다.
+{: .prompt-warning }
 
 ---
 
 ## 5. 프로덕션 빌드 및 HTTP 서빙 검증
 
+압축 파이프라인은 빌드 로그와 실제 HTTP 응답 헤더 두 단계를 모두 확인해야 설정 누락을 잡을 수 있습니다.
+
 ### 5.1 빌드 콘솔 압축률 확인
 
-`pnpm build`를 실행하여 Vite 빌드 파이프라인에서 파일들이 어떻게 압축되는지 점검합니다.
+`pnpm build`를 실행해 Vite 빌드 파이프라인이 생성한 원본·`.gz`·`.br` 파일 크기를 비교합니다.
 
 ![vite-plugin-compression 빌드 산출물 압축 화면](/assets/images/2026-09-14/vite-compression-build-output-log.png)
-_Gzip 및 Brotli 사전 압축을 통해 원본 대비 최대 77.9% 용량이 절감된 빌드 콘솔 화면_
+_그림 1. Gzip 및 Brotli 사전 압축을 통해 원본 대비 최대 77.9% 용량이 절감된 빌드 콘솔 화면._
 
-- `vendor-core-A1.js`: 284.10 kB
-  - `.gz`: 78.20 kB (**72.4% 절감**)
-  - `.br`: 64.50 kB (**77.3% 절감**)
-- `index-D7a2.js`: 112.40 kB
-  - `.gz`: 29.10 kB (**74.1% 절감**)
-  - `.br`: 24.80 kB (**77.9% 절감**)
+| 에셋 파일 | 원본 크기 | Gzip (`.gz`) | Brotli (`.br`) |
+| :--- | :--- | :--- | :--- |
+| `vendor-core-A1.js` | 284.10 kB | 78.20 kB (72.4% 절감) | 64.50 kB (77.3% 절감) |
+| `index-D7a2.js` | 112.40 kB | 29.10 kB (74.1% 절감) | 24.80 kB (77.9% 절감) |
 
-Brotli 알고리즘이 Gzip 대비 평균 5~7%p 이상 추가적인 압축률을 보여주며, 파일 크기가 1/4 이하 수준으로 축소되었습니다.
+두 번들 모두 Brotli가 Gzip 대비 3.8~4.9%p 추가 절감 효과를 보였고, 원본 대비 전송량이 1/4 이하로 줄어들었습니다. 압축으로 전송 바이트를 줄이기 전에 [번들 시각화 분석으로 트리 쉐이킹 감사하기](/posts/vite-bundle-visualizer-tree-shaking-audit/)처럼 불필요한 의존성 자체를 먼저 제거하면 두 단계의 개선 폭이 깔끔하게 누적됩니다.
 
-### 5.2 curl 명령을 통한 Brotli 서빙 검증
+### 5.2 `curl` 명령을 통한 Brotli 서빙 검증
 
-Nginx에 배포한 후 터미널에서 `Accept-Encoding: br, gzip` 헤더를 포함하여 요청을 전송해 봅니다.
+Nginx에 배포한 뒤 `Accept-Encoding: br, gzip` 헤더를 포함해 요청을 보내 실제 응답 헤더와 바이트 크기를 확인합니다.
 
 ![curl을 통한 Content-Encoding: br 응답 확인 콘솔](/assets/images/2026-09-14/curl-content-encoding-brotli-response.png)
-_curl 요청을 통해 서버가 사전 압축된 Brotli 파일(Content-Encoding: br)을 즉시 반환함을 확인_
+_그림 2. `curl` 요청을 통해 서버가 사전 압축된 Brotli 파일(`Content-Encoding: br`)을 반환하는 확인 화면._
 
-- `content-encoding: br`: Nginx가 사전 생성된 `index-D7a2.js.br` 파일을 정확히 인식하여 응답했습니다.
-- `vary: Accept-Encoding`: 프록시 및 CDN 캐시가 브라우저의 인코딩 지원 여부에 따라 올바른 콘텐츠를 캐싱할 수 있도록 지시합니다.
-- `content-length: 25395`: 약 24.8kB 크기만 실제 네트워크로 전송되었습니다.
+- `content-encoding: br`: Nginx가 사전 생성된 `index-D7a2.js.br` 파일을 인식해 그대로 전송했습니다.
+- `vary: Accept-Encoding`: 프록시와 CDN이 클라이언트의 지원 인코딩별로 응답을 구분해 캐시하도록 지시합니다.
+- `content-length: 25395`: 약 24.8 kB 크기만 네트워크로 전송되었습니다.
+
+실무 배포 전에는 `Accept-Encoding: br, gzip`뿐 아니라 `Accept-Encoding: gzip` 단독 요청과 `Accept-Encoding: identity` 요청도 각각 보내 `.gz` 폴백과 원본 파일 응답이 정상 동작하는지 확인해야 합니다.
 
 ---
 
-## 6. 마치며
+## 6. 운영 함정과 적용 체크리스트
 
-빌드 타임 사전 압축(Pre-compression)은 프론트엔드 빌드 도구와 인프라 웹 서버가 가장 우아하게 협업할 수 있는 최적화 영역입니다. 
+빌드 타임 사전 압축은 프론트엔드 빌드와 웹 서버 설정이 맞물려 동작하기 때문에, 어느 한쪽의 규칙이 어긋나면 원본 파일이 그대로 나가거나 캐시 오염이 발생합니다. 배포 전 아래 항목을 순서대로 점검합니다.
 
-Vite에서 단 몇 줄의 플러그인 설정으로 고효율 Brotli 파일을 미리 구워두고 Nginx 정적 모듈로 서빙함으로써, 웹 서버의 CPU 부하를 0으로 유지하면서도 사용자에게는 최고의 다운로드 속도를 제공할 수 있습니다.
-
-다음 포스트에서는 최신 자바스크립트 스펙을 유지하면서도 구형 브라우저(IE11, 구형 모바일 웹뷰)를 완벽히 호환할 수 있도록 이중 번들을 생성하는 `@vitejs/plugin-legacy` 활용법을 다루겠습니다.
+- [ ] `deleteOriginFile: false`를 유지해 원본·`.gz`·`.br` 세 파일이 동일한 해시 버전으로 함께 배포되는지 확인했습니다.
+- [ ] 운영 Nginx 바이너리에 `gzip_static`과 `ngx_brotli`(`brotli_static`) 모듈이 로드되어 있고 `nginx -t` 검증을 통과했습니다.
+- [ ] `curl`로 `Accept-Encoding`을 `br, gzip`, `gzip`, `identity` 세 가지로 바꿔 요청해 `Content-Encoding`, `Vary: Accept-Encoding`, `Content-Length`가 기대대로 내려오는지 확인했습니다.
+- [ ] `Cache-Control: immutable` 규칙이 콘텐츠 해시가 붙은 에셋 경로에만 적용되어 있고, 앞단 CDN이 오리진의 사전 압축 헤더를 덮어쓰지 않는지 확인했습니다.
 
 {% linkpreview "https://github.com/vbenjs/vite-plugin-compression" %}
+
+{% linkpreview "https://nginx.org/en/docs/http/ngx_http_gzip_static_module.html" %}

@@ -7,40 +7,63 @@ alt_url: /posts/vite-typescript-path-aliases/
 mermaid: true
 ---
 
-> Moving a deeply nested component often means rewriting a string of `../` imports. Path aliases make those imports easier to read, as long as TypeScript and Vite agree on the files they point to.
+> Moving a deeply nested component often forces you to rewrite a chain of `../../../../` imports. Path aliases keep imports readable and refactor-friendly, but only if TypeScript and Vite resolve them to the exact same files. This guide compares manual `resolve.alias`, `vite-tsconfig-paths`, and Node.js subpath imports, and covers CI type checking, monorepo boundaries, and cases where aliases create more friction than value.
 
-> The examples use Vite, TypeScript, and pnpm. The plugin example uses `vite-tsconfig-paths`.
+> The examples use Vite, TypeScript, and pnpm. The plugin setup uses `vite-tsconfig-paths`.
 {: .prompt-info }
 
-## Why an alias can work in the editor and fail in Vite
+---
 
-With a feature-oriented folder tree, even a small refactor can change the number of parent directory segments required to reach a shared component. A path such as `@components/UserCard` names the dependency without encoding the caller's folder depth.
+## 1. Why relative imports break and tools disagree
+
+In a feature-oriented or layered frontend codebase, components several folders deep often import shared UI primitives, API clients, and helpers from the root of `src/`.
 
 ```typescript
-// Relative imports change when the caller moves
+// Relative imports break whenever the caller moves to another folder depth
 import { UserCard } from '../../../../components/UserCard';
 import { fetchUserProfile } from '../../../../services/userService';
 import { formatDate } from '../../../../utils/formatDate';
 ```
 
-TypeScript's `compilerOptions.paths` describes how the type checker resolves module names. It does not rewrite those imports for whatever tool runs the application. Vite also needs to resolve each import to a real module. An IDE can offer correct completions while the development server throws `[plugin:vite:import-analysis] Failed to resolve import "@/components/Button"`. The opposite happens if only Vite knows the mapping and TypeScript reports TS2307.
+Deep relative imports create two recurring costs:
+
+- **Fragile refactors**: Moving a component up or down one directory changes the number of `../` segments and breaks every relative import inside it.
+- **Higher reading overhead**: You have to mentally count parent folders from the current file just to tell where a dependency lives in the project tree.
+
+Replacing those paths with `@components/UserCard` or `@/services/userService` decouples the import from the caller's folder depth. The catch is that **TypeScript (your IDE and `tsc`)** and **Vite (the dev server and Rollup/esbuild bundler)** read different configuration files.
 
 ```mermaid
 flowchart TD
-    subgraph TwoToolsProblem["TypeScript and Vite use separate resolution settings"]
-        TS["tsconfig.json (compilerOptions.paths)"] -->|"Resolve paths"| IDE["VS Code types and completions work"]
-        Vite["vite.config.ts (resolve.alias missing)"] -->|"Module not found"| DevServer["Vite serve and build fail"]
-    end
+    TS["tsconfig.json (compilerOptions.paths)"] -->|"Resolves types"| IDE["VS Code types and autocomplete work"]
+    Vite["vite.config.ts (resolve.alias missing)"] -->|"Module not found"| DevServer["Vite dev server and build fail"]
 ```
 
-| Setup | Advantage | Maintenance |
-| :--- | :--- | :--- |
-| TypeScript paths plus explicit Vite aliases | Few moving parts for a small project | Update two sets of entries together |
-| TypeScript paths through `vite-tsconfig-paths` | TypeScript and Vite share source import patterns | Ensure the plugin sees the right project configs and file types |
+TypeScript's `compilerOptions.paths` only tells the type checker where to look for types. TypeScript doesn't rewrite those import specifiers for the runtime or bundler.
 
-## Define matching aliases by hand
+- **Configured only in `tsconfig.json`**: VS Code shows clean autocomplete and zero red squiggles, yet Vite fails immediately with `[plugin:vite:import-analysis] Failed to resolve import "@/components/Button"`.
+- **Configured only in `vite.config.ts`**: Vite serves and builds the bundle, but the editor and `tsc` fail with `TS2307: Cannot find module`.
 
-Vite accepts aliases under `resolve.alias`. For filesystem substitutions, use absolute targets. In a Node.js ESM config, `fileURLToPath(import.meta.url)` provides a reliable path that can be passed to `path.resolve`.
+---
+
+## 2. Comparing `resolve.alias`, `vite-tsconfig-paths`, and Node subpath imports
+
+In a Vite + TypeScript codebase, you have three practical options for path aliases. The right pick depends on how many aliases you maintain, whether CSS files need them, and whether you publish packages.
+
+| Option | Where mappings live | Extra plugin | CSS / SCSS `@import` support | Monorepo & library publishing | Best fit |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Vite `resolve.alias`** | Both `vite.config.ts` and `tsconfig.json` | None (built into Vite) | Works reliably | Manual sync per package | Small apps with 1–2 aliases or CSS alias needs |
+| **`vite-tsconfig-paths`** | Single source in `tsconfig.json` | Yes (`vite-tsconfig-paths`) | Requires extra care or explicit alias | Configurable via `projects`; watch `.d.ts` emit | Medium-to-large TS apps with evolving aliases |
+| **Node subpath imports (`#...`)** | Single source in `package.json` `"imports"` | None (Node, Vite, TS 5.4+ standard) | Varies by preprocessor | Clean per-package isolation | Shared Node/test/Vite setups preferring standards |
+
+Node.js subpath imports (`"#components/*": "./src/components/*"` in `package.json`) require the `#` prefix, but Node, TypeScript (`moduleResolution: "bundler"` or `"nodenext"`), and Vite all understand them natively without extra plugins. If your team already standardizes on `@/` or `@components/` prefixes, you'll choose between manual `resolve.alias` and `vite-tsconfig-paths`.
+
+---
+
+## 3. Approach 1: Manual mapping with `resolve.alias`
+
+The zero-dependency approach defines aliases directly under `resolve.alias` in `vite.config.ts` and mirrors them in `tsconfig.json`.
+
+Because Node.js ESM configs don't provide CommonJS `__dirname`, use `fileURLToPath` with `new URL(..., import.meta.url)` to build OS-safe absolute paths.
 
 ```typescript
 // vite.config.ts
@@ -61,7 +84,7 @@ export default defineConfig({
 });
 ```
 
-The TypeScript project should describe the same prefixes. The wildcard in `paths` applies to the portion of the module name after the prefix.
+Mirror the exact same prefixes in `tsconfig.json` so the type checker and IDE agree with Vite.
 
 ```json
 // tsconfig.json
@@ -78,9 +101,15 @@ The TypeScript project should describe the same prefixes. The wildcard in `paths
 }
 ```
 
-I keep manual mappings when there are only a couple of aliases or when a bundler substitution deliberately has no TypeScript equivalent. Once the structure changes frequently, two config files make drift easy.
+I keep manual mappings when a repo only has `@/` or when a bundler alias intentionally points to a shim that TypeScript shouldn't see. Once a team adds feature-level aliases frequently, maintaining two lists side by side invites config drift.
 
-## Read TypeScript paths through the Vite plugin
+---
+
+## 4. Approach 2: Single source of truth with `vite-tsconfig-paths`
+
+When you want `tsconfig.json` to be the single source of truth, `vite-tsconfig-paths` reads `baseUrl` and `paths` during Vite/Rollup's `resolveId` hook and maps imports automatically.
+
+### Installing and registering the plugin
 
 Install the plugin as a development dependency.
 
@@ -89,7 +118,7 @@ Install the plugin as a development dependency.
 pnpm add -D vite-tsconfig-paths
 ```
 
-Register it in the Vite plugin array. The plugin participates in module resolution and uses the importing file's TypeScript configuration to map supported aliases.
+Register it in `vite.config.ts`. If you split your Vite config across base, dev, and prod layers as described in [splitting Vite configuration by command and mode](/en/posts/vite-configuration-splitting-strategy/), put `tsconfigPaths()` in `vite.config.base.ts` so every command shares the same resolver rules.
 
 ```typescript
 // vite.config.ts
@@ -106,7 +135,7 @@ export default defineConfig({
 });
 ```
 
-The root config defines the following paths.
+Define `moduleResolution: "bundler"` and your `paths` table in the root `tsconfig.json`.
 
 ```json
 // tsconfig.json
@@ -130,14 +159,22 @@ The root config defines the following paths.
 }
 ```
 
-The editor uses these paths for type resolution, and the Vite plugin uses them when resolving imports it handles. CSS imports have different resolution requirements, so check the plugin documentation or use an explicit Vite alias for those imports.
+### Verifying alias resolution in a production build
+
+Run `pnpm build` to confirm Rollup resolves every aliased import cleanly without falling back to unresolved external modules.
 
 ![Vite production build showing successful TypeScript alias resolution](/assets/images/2026-08-10/vite-path-alias-build-success.png)
-_Figure 1. The sample production build completes in 368 milliseconds with four TypeScript path patterns._
+_Figure 1. The sample production build resolves all four `tsconfig.json` path patterns and finishes in 368 milliseconds._
 
-## Run the type checker as a separate build step
+The build log shows all four alias patterns picked up from `tsconfig.json` and bundled cleanly with zero missing-module errors.
 
-Vite transpiles TypeScript without running TypeScript's full type checker. A successful bundle proves Vite could resolve and transform imports in that bundle. It does not prove the compiler found no type errors. I run `tsc --noEmit` before `vite build` in CI.
+---
+
+## 5. CI type checking, monorepo pitfalls, and when not to use aliases
+
+### Running `tsc --noEmit` alongside Vite
+
+Vite uses esbuild to strip TypeScript syntax quickly without running full type checking. A green `vite build` proves Vite resolved and transformed the imports, not that your types are valid. Always gate CI and production builds with `tsc --noEmit`.
 
 ```json
 // package.json
@@ -150,14 +187,16 @@ Vite transpiles TypeScript without running TypeScript's full type checker. A suc
 }
 ```
 
+Run the type check locally to confirm every aliased import resolves cleanly under `tsc`.
+
 ![Terminal output confirming a clean tsc noEmit run](/assets/images/2026-08-10/vite-tsc-type-check-verification.png)
-_Figure 2. The sample project's TypeScript check finds no alias errors._
+_Figure 2. `pnpm exec tsc --noEmit` resolves all aliased paths with zero errors._
 
-When diagnosing a mismatch, `--traceResolution` shows how the TypeScript resolver interpreted each import. `--explainFiles` can show why the resolved files are in the program. Compare that information with the Vite error or plugin log. A typo in the alias prefix and an importer outside a config's include pattern can look identical in the browser.
+When an alias fails in only one tool, run `tsc --noEmit --traceResolution` to see how TypeScript walked the filesystem, and use `--explainFiles` to verify why `@components/UserCard` or `@services/userService` entered the compilation graph. A typo in a prefix and a file sitting outside `include` often look identical in browser error messages.
 
-## Check project ownership in a monorepo
+### Scoping `projects` in a monorepo
 
-A pnpm workspace, Nx monorepo, or Turborepo can have several `tsconfig.json` files. Confirm which package owns each importer and which configuration it inherits. The plugin can discover configurations automatically, and the `projects` option provides an explicit selection where discovery chooses an unintended project.
+In a pnpm workspace, Nx repo, or Turborepo with multiple `tsconfig.json` files, automatic config discovery can accidentally bind an importer to the wrong parent or sibling config. Pass the `projects` option explicitly to lock down which configs the plugin reads.
 
 ```typescript
 // vite.config.ts (monorepo)
@@ -173,6 +212,30 @@ export default defineConfig({
 });
 ```
 
-I verify one alias import from each package that builds an application. Then I check that shared libraries don't rely on aliases defined only in one app. An alias is useful when it makes package boundaries clearer. If it hides an accidental cross-package dependency, I prefer an explicit package import.
+> **Warning — CSS imports and published `.d.ts` files**: `vite-tsconfig-paths` targets JS/TS module resolution, so CSS or SCSS `@import` statements using aliases may still fail unless you define an explicit Vite `resolve.alias` or use relative paths. Also, if you publish an npm library with `tsconfig.json` `@/` aliases, emitted `.d.ts` files keep the raw `@/` specifiers and break downstream consumers unless you rewrite or bundle declarations.
+{: .prompt-warning }
 
-{% linkpreview "https://www.npmjs.com/package/vite-tsconfig-paths" %}
+### When not to use path aliases or `vite-tsconfig-paths`
+
+Path aliases help inside applications, but they aren't the right default everywhere:
+
+- **Published npm libraries**: If you ship a package built in Vite library mode, unrewritten `@/` aliases in `.d.ts` files break consumer type checking. Stick to relative imports, Node `#` subpath imports, or a verified declaration bundler.
+- **Small single-app repos with one alias**: If you only ever need `@/` pointing to `src/`, three lines in `resolve.alias` avoid an extra third-party plugin to maintain across Vite major upgrades.
+- **Cross-package imports in a monorepo**: Shared packages (such as `packages/ui`) should never rely on an app-specific `@/` alias. Always import across workspace boundaries through explicit package names (`@org/ui`) so dependency edges stay visible.
+
+---
+
+## 6. Summary and checklist
+
+Reliable path aliases come down to keeping `tsc` and Vite on the same resolution rules. For growing TypeScript apps, declaring paths once in `tsconfig.json`, wiring `vite-tsconfig-paths`, and gating builds with `tsc --noEmit && vite build` prevents config drift without slowing down local development.
+
+Before rolling out path aliases across a repo, verify these four items:
+
+- [ ] Does your `build` script and CI pipeline run `tsc --noEmit` before `vite build` so type errors cannot ship silently?
+- [ ] Have you tested any CSS or SCSS alias imports in a full production build, or kept them on `resolve.alias` / relative paths?
+- [ ] In a monorepo, have you scoped `vite-tsconfig-paths` with `projects` and verified that shared packages never depend on app-local aliases?
+- [ ] If the package publishes `.d.ts` files to npm, have you confirmed no unresolved `@/` aliases leak into the emitted declarations?
+
+{% linkpreview "https://vite.dev/config/shared-options.html#resolve-alias" %}
+
+{% linkpreview "https://github.com/aleclarson/vite-tsconfig-paths" %}
