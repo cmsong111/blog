@@ -5,6 +5,8 @@ date: 2026-07-12 12:00:00 +0900
 tags: [spring-boot, kotlin, transaction, concurrency, rest-client]
 alt_url: /posts/ai-payment-toss-confirm-pipeline-connection-isolation/
 mermaid: true
+redirect_from:
+  - /posts/ai-payment-toss-confirm-subscription-webhook-implementation/
 ---
 
 > If you call a payment confirmation API inside `@Transactional`, the request holds a DB connection for as long as the provider takes to answer. Moving the call out fixes the pool, but you then need an `UNKNOWN` state and a way to apply a lost response only once.
@@ -14,7 +16,7 @@ mermaid: true
 
 ## 1. The connection held while waiting for confirmation
 
-Toss Payments is a Korean payment provider with a two-step flow. The customer authenticates in a payment window, and then your server confirms the payment with an API call. Suppose you sell 1,000 AI credits for KRW 10,000. Your server receives `paymentKey`, `orderId`, and `amount`, calls the confirmation API, marks the order as done, and grants the credits.
+Toss Payments is a Korean payment provider with a two-step flow. The customer authenticates in a payment window, and then your server confirms the payment with an API call. Suppose you sell 1,000 AI credits for 10,000 KRW. Your server receives `paymentKey`, `orderId`, and `amount`, calls the confirmation API, marks the order as done, and grants the credits.
 
 The order status and the credits must change together, so wrapping everything in one transaction looks natural:
 
@@ -151,7 +153,7 @@ Tampered amount (10000->100): pgCalls=0 local=READY
 10 concurrent threads: confirmingAcquired=1 rejected=9 pgCalls=1 local=DONE credits=1000
 ```
 
-The request that changed the amount from KRW 10,000 to KRW 100 was rejected with no provider calls. When 10 threads confirmed the same order, one of them called the provider and the user received 1,000 credits once.
+The request that changed the amount from 10,000 KRW to 100 KRW was rejected with no provider calls. When 10 threads confirmed the same order, one of them called the provider and the user received 1,000 credits once.
 
 The controller also checks that the order belongs to the signed-in user. A matching amount doesn't give someone the right to confirm another user's order.
 
@@ -179,6 +181,7 @@ val paymentNotFound: Boolean get() = status == 404 && code == "NOT_FOUND_PAYMENT
 private companion object {
     val AMBIGUOUS_CODES = setOf(
         "ALREADY_PROCESSED_PAYMENT", "ALREADY_COMPLETED_PAYMENT", "ALREADY_PROCESSING_REQUEST", "ALREADY_REFUNDING_PAYMENT",
+        "ALREADY_CANCELED_PAYMENT", "ALREADY_REFUND_PAYMENT",
         "PROVIDER_ERROR", "CARD_PROCESSING_ERROR", "FORBIDDEN_CONSECUTIVE_REQUEST",
     )
 }
@@ -206,7 +209,7 @@ fun execute(orderId: String, isRetry: Boolean, pgCall: () -> TossPayment): Payme
 
 The client throws `TossAmbiguousException` when it can't read a complete HTTP response. Without a timeout, the thread would keep waiting and never reach that branch. The example uses a 2-second connect timeout. Read timeouts are 30 seconds for confirmation, 65 seconds for automatic billing-key charges, and 5 seconds for lookups. See [Configuring Spring RestClient timeouts and connection pools](/en/posts/restclient-timeout-connection-pool/) for the setup.
 
-`ALREADY_REFUNDING_PAYMENT` is there for refunds, which use the same client and shouldn't assume a result either. The lookup in section 6 uses `paymentNotFound`.
+`ALREADY_REFUNDING_PAYMENT`, `ALREADY_CANCELED_PAYMENT`, and `ALREADY_REFUND_PAYMENT` are there for refunds, which use the same client and shouldn't assume a result either. The lookup in section 6 uses `paymentNotFound`.
 
 Don't treat every 4xx as a final failure. The confirmation errors that Toss Payments lists include `400 PROVIDER_ERROR`, a temporary error, and `400 ALREADY_PROCESSING_REQUEST`, which means the request is already being processed. By status code alone they look like rejections, but the example saves them as `UNKNOWN` and checks again. Go through the error list and add any code that doesn't settle the result to `AMBIGUOUS_CODES`.
 
@@ -294,7 +297,7 @@ You must call the confirmation API within 10 minutes of customer authentication.
 
 ### Grant credits once, whichever path finishes first
 
-The confirmation response, the retry, and the lookup all end in the same `complete()` method:
+The confirmation response, the retry, the lookup, and [webhooks](/en/posts/toss-payments-webhook-duplicate-order-external-cancel/) all end in the same `complete()` method once the approval is confirmed:
 
 ```kotlin
 // payment/PaymentCompletionService.kt

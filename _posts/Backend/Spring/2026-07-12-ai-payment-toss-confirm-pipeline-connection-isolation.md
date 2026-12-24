@@ -5,6 +5,8 @@ date: 2026-07-12 12:00:00 +0900
 tags: [spring-boot, kotlin, transaction, concurrency, rest-client]
 alt_url: /en/posts/ai-payment-toss-confirm-pipeline-connection-isolation/
 mermaid: true
+redirect_from:
+  - /posts/ai-payment-toss-confirm-subscription-webhook-implementation/
 ---
 
 > 결제 승인 API를 `@Transactional` 안에서 호출하면 응답을 기다리는 동안 DB 커넥션을 놓지 못합니다. 호출을 밖으로 빼면 커넥션 고갈은 사라지지만, 응답을 놓친 결제를 `UNKNOWN`으로 남기고 나중에 한 번만 반영하는 절차가 필요합니다.
@@ -179,6 +181,7 @@ val paymentNotFound: Boolean get() = status == 404 && code == "NOT_FOUND_PAYMENT
 private companion object {
     val AMBIGUOUS_CODES = setOf(
         "ALREADY_PROCESSED_PAYMENT", "ALREADY_COMPLETED_PAYMENT", "ALREADY_PROCESSING_REQUEST", "ALREADY_REFUNDING_PAYMENT",
+        "ALREADY_CANCELED_PAYMENT", "ALREADY_REFUND_PAYMENT",
         "PROVIDER_ERROR", "CARD_PROCESSING_ERROR", "FORBIDDEN_CONSECUTIVE_REQUEST",
     )
 }
@@ -206,7 +209,7 @@ fun execute(orderId: String, isRetry: Boolean, pgCall: () -> TossPayment): Payme
 
 `TossAmbiguousException`은 HTTP 응답을 끝까지 읽지 못했을 때 클라이언트가 던지는 예외입니다. 타임아웃이 없으면 이 분기까지 오지 못하고 스레드가 계속 기다립니다. 예제의 연결 타임아웃은 2초이고, 읽기 타임아웃은 결제 승인 30초, 빌링키 자동결제 65초, 조회 5초로 나눴습니다. 설정 방법은 [RestClient 타임아웃과 커넥션 풀 설정](/posts/restclient-timeout-connection-pool/)을 참고하세요.
 
-`ALREADY_REFUNDING_PAYMENT`는 같은 클라이언트를 쓰는 환불에서 결과를 단정하지 않으려고 넣은 코드입니다. `paymentNotFound`는 6절의 조회에서 씁니다.
+`ALREADY_REFUNDING_PAYMENT`, `ALREADY_CANCELED_PAYMENT`, `ALREADY_REFUND_PAYMENT`는 같은 클라이언트를 쓰는 환불에서 결과를 단정하지 않으려고 넣은 코드입니다. `paymentNotFound`는 6절의 조회에서 씁니다.
 
 4xx를 모두 확실한 실패로 보면 안 됩니다. 토스페이먼츠의 승인 에러 목록에는 일시적인 오류를 뜻하는 `400 PROVIDER_ERROR`와 이미 처리 중이라는 `400 ALREADY_PROCESSING_REQUEST`도 있습니다. 상태 코드만 보면 거절이지만, 예제는 `UNKNOWN`으로 저장하고 다시 확인합니다. 이처럼 결과를 단정할 수 없는 코드는 에러 목록에서 골라 `AMBIGUOUS_CODES`에 넣습니다.
 
@@ -294,7 +297,7 @@ fun reconcile(orderId: String): PaymentOrderStatus {
 
 ### 어느 경로로 와도 한 번만 지급하기
 
-승인 응답, 재시도, 조회는 모두 같은 `complete()`로 끝납니다.
+승인 응답, 재시도, 조회에 [웹훅](/posts/toss-payments-webhook-duplicate-order-external-cancel/)까지, 승인이 확인되면 모두 같은 `complete()`로 끝납니다.
 
 ```kotlin
 // payment/PaymentCompletionService.kt

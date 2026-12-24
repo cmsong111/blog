@@ -7,6 +7,7 @@ alt_url: /posts/ai-credit-double-entry-ledger-fefo/
 mermaid: true
 redirect_from:
   - /posts/ai-credit-double-entry-ledger-fefo-reset-refund/
+  - /posts/ai-credit-ledger-fefo-reset-metering-template-implementation/
 ---
 
 > Promotional, subscription, and purchased credits all expire on different dates. This post builds a design that spends the earliest-expiring credits first and records every movement in a double-entry ledger, so you can prove why a balance is what it is. A test with 20 concurrent requests checks that spending stops at the balance.
@@ -23,6 +24,8 @@ The simplest credit system adds a `credit_balance` column to the users table and
 | Promotional | 300 as a signup gift | In 7 days |
 | Subscription | 500 included in the plan | In 30 days |
 | Purchased | 1,000 bought separately | Never |
+
+The example's actual policy expires purchased credits after 12 months. I leave the expiry off here to show the no-expiry case too.
 
 This user has 1,800 credits. If you store only that number, you can't tell which credits shrank after a 100-credit request. You also can't work out how much to expire in seven days. When the user asks "Why do I only have 550 left?", you end up piecing together logs and guessing.
 
@@ -81,22 +84,22 @@ fun post(idempotencyKey: String, type: String, lines: List<LedgerLine>): Long {
     lines.groupBy { it.account.unit }.forEach { (unit, group) ->
         val debit = group.sumOf { it.debit }
         val credit = group.sumOf { it.credit }
-        if (debit != credit) throw UnbalancedLedgerException("$unit 불균형 전표: debit=$debit, credit=$credit")
+        if (debit != credit) throw UnbalancedLedgerException("$unit entry out of balance: debit=$debit, credit=$credit")
     }
-    check(TransactionSynchronizationManager.isActualTransactionActive()) { "원장 기록에는 트랜잭션이 필요합니다" }
+    check(TransactionSynchronizationManager.isActualTransactionActive()) { "Ledger entries require a transaction" }
 
     // Omitted: INSERT one ledger_entries row and its ledger_lines, then return the entry id
 }
 ```
 
-The messages are in Korean in the project. The first says "unbalanced entry" and the second says "writing to the ledger requires a transaction."
+I translated the messages in this post from Korean.
 
 Callers never pass the unit. Each `LedgerAccount` enum value carries its own, which makes it harder to post AI credits to a KRW account by mistake. The final `check` fails any call made outside a transaction. It guards against a lot changing without its ledger entry.
 
 An entry with a debit of 100 and a credit of 99 was rejected, and no row reached the ledger:
 
 ```text
-CREDIT 불균형 전표: debit=100, credit=99
+CREDIT entry out of balance: debit=100, credit=99
 ```
 
 An entry's `idempotency_key` has a `UNIQUE` constraint. With a key taken from the business event, such as `consume:<request-id>`, the same event can't be stored twice.
@@ -123,7 +126,7 @@ The next function walks the sorted lots and takes what it needs from each.
 ```kotlin
 // ledger/CreditLedgerService.kt
 private fun selectFefo(userId: String, amount: Long, now: Instant, types: Set<CreditLotType> = ALL_TYPES): List<LotSlice> {
-    require(amount > 0) { "차감량은 양수여야 합니다" } // "the amount must be positive"
+    require(amount > 0) { "The amount must be positive" }
     val usable = lots(userId).filter { it.type in types && it.remaining > 0 && !it.isExpired(now) }
     val available = usable.sumOf { it.remaining }
     if (available < amount) throw InsufficientCreditException(userId, amount, available)
@@ -186,6 +189,8 @@ success=18 insufficient=2 fefo={PROMO=3, SUBSCRIPTION=5, TOPUP=10} remaining=0
 ```
 
 Eighteen requests used up the 1,800 credits, and two were rejected for insufficient balance. The test also checks the sequence of consumption lines in the ledger: three promotional, then five subscription, then ten purchased. That's the reverse of the grant order, so expiry decided the order.
+
+This test spends every kind of credit together, just to show the order. Real AI requests in the example don't mix credits included in the plan with purchased credits. Each request picks one source first, and expiry order applies only within that source. Purchased credits are used only after the user turns on extra usage, which I cover in [Capping extra usage and auto top-up](/en/posts/ai-credit-extra-usage-cap-auto-topup/).
 
 ### What happens without the lock
 
@@ -257,15 +262,13 @@ A ledger is only evidence if nobody can change the past. Not having `UPDATE` cod
 ```sql
 -- db/vendor/postgresql/V1_1__ledger_triggers.sql
 CREATE OR REPLACE FUNCTION reject_ledger_change() RETURNS trigger LANGUAGE plpgsql AS
-'BEGIN RAISE EXCEPTION ''원장은 append-only 입니다. 정정은 역분개로 처리하세요.''; END;';
+'BEGIN RAISE EXCEPTION ''The ledger is append-only. Post a reversing entry to correct it.''; END;';
 
 CREATE OR REPLACE TRIGGER trg_ledger_entries_immutable BEFORE UPDATE OR DELETE OR TRUNCATE ON ledger_entries
     FOR EACH STATEMENT EXECUTE FUNCTION reject_ledger_change();
 CREATE OR REPLACE TRIGGER trg_ledger_lines_immutable BEFORE UPDATE OR DELETE OR TRUNCATE ON ledger_lines
     FOR EACH STATEMENT EXECUTE FUNCTION reject_ledger_change();
 ```
-
-The error message says "The ledger is append-only. Correct mistakes with a reversing entry."
 
 `TRUNCATE` triggers only support `FOR EACH STATEMENT`; a row-level trigger can't catch it. Statement-level triggers also fire when no rows match, so an `UPDATE` that would touch nothing is rejected too. On PostgreSQL 17, I ran `UPDATE`, `DELETE`, and `TRUNCATE` against both tables. All six statements failed with the `append-only` message.
 

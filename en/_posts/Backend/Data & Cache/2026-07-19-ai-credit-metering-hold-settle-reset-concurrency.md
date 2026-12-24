@@ -41,7 +41,7 @@ flowchart TD
 - **Release:** Return the whole hold when the call fails.
 - **Expire:** A batch job returns holds that a crashed server never finished.
 
-Real services also enforce five-hour or weekly usage limits, but this post covers only the credit balance.
+Real services also enforce five-hour or weekly limits, which I cover in [Enforcing AI usage limits](/en/posts/ai-usage-limits-five-hour-weekly-model/). This post covers only the credit balance.
 
 ## 2. Implementing hold, settle, and release
 
@@ -111,6 +111,8 @@ fun hold(
 
 `withAccountLock` opens a transaction and locks the user's `credit_accounts` row with `SELECT ... FOR UPDATE`. Holds, settlements, and resets for the same user all queue on that lock. The transaction ends once the hold is saved, so neither the lock nor the connection stays open while the AI responds.
 
+`funding` selects which kinds of credit to hold. The default, `ANY`, is only for calls that skip plan limits, like the tests in this post. Real requests specify either included or purchased credits.
+
 A repeated `requestId` is rejected. If the method returned the existing hold instead, one hold could pay for two AI calls.
 
 ### Settle and release
@@ -170,7 +172,7 @@ SETTLE 300->120: status=SETTLED returned=180 available=280
 
 Two layers prevent over-reservation. When I removed the account row lock, this test still didn't reserve more than the balance. `CHECK (remaining_amount >= 0)` stopped the update with a `DataIntegrityViolationException`.
 
-You still need the lock. Another test runs 20 concurrent charges against lots with different expiry dates. Without the lock, only 8 succeeded and 1,000 credits were left over. With it, 18 succeeded and used the whole balance. The constraint prevents a negative balance. The lock prevents failures when the user still has enough credits.
+You still need the lock. Without it, a request that picked lots from stale data fails on the constraint even though credits remain. The experiment is in [the post on the double-entry credit ledger](/en/posts/ai-credit-double-entry-ledger-fefo/).
 
 ## 3. Reclaiming abandoned holds and surviving a monthly reset
 

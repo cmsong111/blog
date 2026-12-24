@@ -44,7 +44,7 @@ flowchart TD
 
 `INCOMPLETE` keeps you from treating a signup as active when you don't know whether you were paid. `PAST_DUE` means a renewal failed but retries remain.
 
-The payment itself lives in a separate order that moves through `READY → CONFIRMING → DONE`. A clear rejection becomes `FAILED`, and an unknown result becomes `UNKNOWN`. I covered how to call the provider outside a transaction and classify its responses in [Keeping Toss Payments confirmation outside the DB transaction](/en/posts/ai-payment-toss-confirm-pipeline-connection-isolation/). This post is about how those order results change the subscription. Plan-change pricing and annual billing are separate topics that I don't cover here.
+The payment itself lives in a separate order that moves through `READY → CONFIRMING → DONE`. A clear rejection becomes `FAILED`, and an unknown result becomes `UNKNOWN`. I covered how to call the provider outside a transaction and classify its responses in [Keeping Toss Payments confirmation outside the DB transaction](/en/posts/ai-payment-toss-confirm-pipeline-connection-isolation/). This post is about how those order results change the subscription. I cover plan-change pricing and annual billing in [Versioning subscription plans](/en/posts/subscription-plan-versioning-upgrade-annual-billing/).
 
 ## 2. One subscription from concurrent signups
 
@@ -196,6 +196,8 @@ After 3 retries: status=CANCELED chargeCalls=4 topupCredits=50
 
 That's four charges: one on the billing date and three retries. When the subscription ends, the credits included in the plan expire and the 50 credits bought separately remain. Running the batch again a month later sent no more charges.
 
+Retries don't block usage. The example sets subscription credits to expire three days after the paid period ends, so the customer can keep spending leftover credits under the same plan limits. In a test, an overdue subscriber could still spend 40 credits, and three days later a request was rejected because no monthly credits were left. New credits arrive only after a payment is confirmed. If every retry fails, you don't recover the cost of that usage. If usage is expensive for you, consider blocking it as soon as a payment is overdue.
+
 The attempt number (`attempt`) and the failure count (`renewal_failures`) are separate columns. The first keeps order IDs unique, and the second decides when to give up. If you merge them, a declined plan-change payment also uses up a renewal retry.
 
 ### Charge the new card now, without using up a retry
@@ -224,7 +226,7 @@ This has a cost. Each declined new card pushes the next attempt to a day later, 
 Cancellation depends on the current state:
 
 - **In use:** Mark the subscription to end when the paid period does. If the billing date has passed and the renewal hasn't gone through, end it immediately. If the customer changes their mind within the period, the server clears the mark. There's no new charge, and the billing date stays the same.
-- **Overdue:** End it immediately, since there's no paid time left. The remaining retries go with it, so a customer who has canceled isn't charged by a retry days later.
+- **Overdue:** End it immediately, since the paid period is already over. Any credits still in the grace period and the remaining retries go with it, so a customer who has canceled isn't charged by a retry days later.
 
 The hard case is a customer who cancels after the batch has read the subscription. If the batch trusts what it read, it charges a canceled subscription. So the code locks the row and checks again just before it creates the order.
 
