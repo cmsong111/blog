@@ -80,7 +80,7 @@ name: database
 
 services:
   postgres:
-    image: postgres:latest
+    image: postgres:17
     container_name: postgres
     restart: unless-stopped
     environment:
@@ -257,7 +257,7 @@ You should see `lldap`, `authelia`, `gitea`, and `outline` owned by `lldap_user`
 
 ## Production caveats and checklist
 
-> **Pin the PostgreSQL major version before upgrading**: The snippet above uses `postgres:latest` for brevity, which works until a new major version (e.g., 17 → 18) drops and refuses to boot against an older `PG_VERSION` data directory. In daily operation, pin the major tag such as `postgres:17` and plan `pg_dumpall` or `pg_upgrade` explicitly.
+> **Pin the PostgreSQL major version before upgrading**: The example pins `postgres:17`. Starting with version 18, the volume belongs at `/var/lib/postgresql`, and the server can't open a version 17 data directory. Changing only the tag stops the container from starting. For a new install or an upgrade, see [moving PostgreSQL 17 data to version 18](/en/posts/postgresql-17-to-18-docker-volume-migration/).
 {: .prompt-warning }
 
 - **Password rotation**: Because the script skips existing roles, rotating a password in `.env` won't automatically update PostgreSQL. Run `ALTER ROLE <user> WITH PASSWORD '...'` explicitly when rotating secrets.

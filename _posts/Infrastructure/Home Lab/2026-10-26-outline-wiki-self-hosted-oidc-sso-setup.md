@@ -147,7 +147,7 @@ Nginx Proxy Manager 뒤에서 Outline을 띄울 때 가장 자주 겪는 장애�
 # identity/authelia/configuration.yml (Outline OIDC 발췌)
       - client_id: outline
         client_name: Outline
-        client_secret: '$pbkdf2-sha512$310000$/xmjkLoxQOA.zHN4vXwdqg$OXtGoOfLtdVVDA8Y0EiZ.zaSffbl/f9U8KKg8g7yUbTrLV6MIcsVGirISKsM7bfe5MPcia8sCNcFsEbj5S8mxg'
+        client_secret: 'replace-with-pbkdf2-hash'
         public: false
         authorization_policy: one_factor
         require_pkce: false

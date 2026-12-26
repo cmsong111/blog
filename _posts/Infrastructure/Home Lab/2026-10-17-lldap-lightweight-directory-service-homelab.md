@@ -55,7 +55,7 @@ flowchart TD
 세 개의 Docker 브릿지 네트워크로 트래픽 경계를 나눕니다.
 
 - **`proxy_network`**: Nginx Proxy Manager가 LLDAP 웹 관리 UI(`https://id.namju.kim`, 포트 `17170`)로 역방향 프록시할 때만 사용합니다.
-- **`identity_backend` (`internal: true`)**: 외부 게이트웨이가 차단된 순수 내부 브릿지 네트워크입니다. Authelia와 LLDAP 사이의 평문 LDAP 쿼리가 Docker 호스트 밖으로 빠져나갈 경로를 원천적으로 없앱니다.
+- **`identity_backend` (`internal: true`)**: 외부 게이트웨이가 차단된 순수 내부 브릿지 네트워크입니다. Authelia와 LLDAP 사이의 평문 LDAP 쿼리가 Docker 호스트 밖으로 빠져나가지 않게 합니다. 다만 LLDAP은 `proxy_network`와 `database_network`에도 연결되므로, 같은 네트워크의 다른 컨테이너까지 `3890` 접근을 막아 주지는 않습니다. 접근 범위를 더 줄이는 방법은 [홈랩 네트워크 설계](/posts/homelab-docker-compose-stacks-network-design/)에서 다룹니다.
 - **`database_network`**: 공유 데이터베이스 스택에 미리 프로비저닝해 둔 `lldap` 전용 PostgreSQL 데이터베이스에 연결합니다.
 
 ---
@@ -123,7 +123,7 @@ networks:
     external: true
 ```
 
-Compose 파일에 `ports:` 섹션이 없는 점에 주목할 필요가 있습니다. 웹 UI는 `proxy_network`를 통해 Nginx Proxy Manager가 접근하고, LDAP 통신은 `identity_backend` 내부에서만 이루어지므로 호스트 방화벽에 포트를 열 필요가 없습니다. 또한 `/app/lldap healthcheck` 명령을 헬스체크로 지정해 두면, 같은 스택의 Authelia가 `depends_on: condition: service_healthy` 조건으로 LLDAP 준비 완료 시점을 안전하게 기다릴 수 있습니다.
+Compose 파일에 `ports:` 섹션이 없는 점에 주목할 필요가 있습니다. 웹 UI는 `proxy_network`를 통해 Nginx Proxy Manager가 접근하고, Authelia는 `identity_backend`로 LDAP에 접근하므로 호스트 방화벽에 포트를 열 필요가 없습니다. 또한 `/app/lldap healthcheck` 명령을 헬스체크로 지정해 두면, 같은 스택의 Authelia가 `depends_on: condition: service_healthy` 조건으로 LLDAP 준비 완료 시점을 안전하게 기다릴 수 있습니다.
 
 ### 보안 시드 생성
 
@@ -209,7 +209,7 @@ LLDAP은 구성 자체가 단순하지만, 실제 홈랩 운영에 들어가기 
 운영에 투입하기 전 아래 4가지 항목을 점검합니다.
 
 - [ ] `LLDAP_KEY_SEED`와 `LLDAP_JWT_SECRET`을 `openssl rand -hex 32`로 별도 생성하고 안전한 비밀번호 관리자에 백업했는가
-- [ ] LDAP 포트(`3890`)를 호스트에 퍼블리시하지 않고 `identity_backend` (`internal: true`) 내부 네트워크로만 격리했는가
+- [ ] LDAP 포트(`3890`)를 호스트에 퍼블리시하지 않고, LLDAP과 같은 네트워크에 연결된 다른 컨테이너를 확인했는가
 - [ ] PostgreSQL `lldap` 데이터베이스 연결과 `/app/lldap healthcheck`의 `healthy` 상태를 확인했는가
 - [ ] RBAC 그룹(`admin`, `developer`, `guest`) 및 `lldap_strict_readonly` 바인드 계정을 구성하고 `ldapsearch`로 `memberOf` 응답을 검증했는가
 

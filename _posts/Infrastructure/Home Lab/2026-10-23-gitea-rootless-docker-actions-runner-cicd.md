@@ -9,7 +9,10 @@ mermaid: true
 
 > GitLab의 무거운 리소스 부담을 덜어내고 경량으로 구동되는 Gitea를 배포하며, 자체 패스워드 로그인을 차단해 Authelia OIDC 단일 로그인을 강제하고 Rootless Docker-in-Docker 러너로 호스트 권한 탈취 위협을 줄인 프라이빗 CI/CD 파이프라인을 구성합니다.
 
-> 이 글은 Gitea(`gitea/gitea:latest`), Gitea Act Runner(`gitea/runner:5-dind-rootless`), PostgreSQL, Authelia OIDC 기반 Docker Compose 환경을 기준으로 작성되었습니다.
+> 이 글은 Gitea(`gitea/gitea:latest-rootless`), Gitea Act Runner(`gitea/runner:5-dind-rootless`), PostgreSQL, Authelia OIDC 기반 Docker Compose 환경을 기준으로 작성되었습니다.
+{: .prompt-info }
+
+> 처음에는 일반 이미지인 `gitea/gitea:latest`로 적었던 예제를 볼륨 경로와 SSH 포트에 맞는 rootless 이미지로 수정했습니다. 이전 예제로 이미 설치했다면 태그를 바꾸거나 `docker compose down`을 실행하기 전에 [Gitea 볼륨 확인과 복구 방법](/posts/gitea-docker-rootless-image-volume-ssh-paths/)을 먼저 확인해 주세요.
 {: .prompt-info }
 
 ---
@@ -68,7 +71,7 @@ name: development
 
 services:
   gitea:
-    image: gitea/gitea:latest
+    image: gitea/gitea:latest-rootless
     container_name: gitea
     restart: unless-stopped
     environment:

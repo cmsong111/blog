@@ -176,13 +176,13 @@ storage:
 
 identity_providers:
   oidc:
-    hmac_secret: "54c5a054c396ad124500b89b1e7d603b39ecbc35c37b26b9ce56d3bd921be7296423442308e23463289beb4ad3c169543e3b3b5c76e148692639e39cd0a3c5ca"
+    hmac_secret: "replace-with-hmac-secret"
     jwks:
       - key: '{% raw %}{{ secret "/config/secrets/oidc/private.pem" | mindent 10 "|" | msquote }}{% endraw %}'
     clients:
       - client_id: portainer
         client_name: Portainer BE
-        client_secret: "$pbkdf2-sha512$310000$gI2d1fup36kXKjCy.OvgqQ$1nvV5YblpBtrIOfBhvtEKvbnVKchCsxtZ64upAKVI/21jQr2crhPJOp/n/e49blfHkSjLRvF4ONuLywII9lt7w"
+        client_secret: "replace-with-pbkdf2-hash"
         public: false
         authorization_policy: one_factor
         redirect_uris:

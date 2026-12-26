@@ -9,6 +9,9 @@ mermaid: true
 
 > 홈서버에서 운영하는 컨테이너가 늘어날수록 SSH 터미널 접속을 통한 수동 배포 방식은 심각한 관리 피로를 야기합니다. Portainer 공식의 **'Take 3 Nodes Free'** 정책을 활용하여 상용 버전인 **Portainer Business Edition(EE)**을 100% 무료로 구축하고, GitHub 비공개 저장소(`macmini-gitops-infra`)의 Webhook과 연동하여 선언적 GitOps 자동 배포 파이프라인을 완성하는 아키텍처를 정리합니다.
 
+> **안내:** 이 글은 2025년 3월 당시의 구성을 기준으로 작성했습니다. 현재 사용하는 스택과 네트워크 구성은 [Docker Compose 9개 스택으로 나눈 홈랩 구성](/posts/homelab-docker-compose-stacks-network-design/)을 참고해 주세요.
+{: .prompt-info }
+
 ---
 
 ## 1. CE 대신 Business Edition(EE)을 선택하는 이유와 도입 한계

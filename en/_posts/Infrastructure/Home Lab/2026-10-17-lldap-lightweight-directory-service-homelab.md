@@ -40,7 +40,7 @@ Once a homelab grows past three or four web apps—[Portainer](/en/posts/portain
 
 ## Architecture and internal network isolation
 
-LLDAP exposes two ports: the web admin portal on `17170` and the LDAP protocol endpoint on `3890`. There is no reason to publish port `3890` to the internet or even to the Docker host. Instead, I isolate LDAP queries on an **`internal: true`** Docker bridge network (`identity_backend`) shared exclusively with [Authelia](/en/posts/authelia-nginx-proxy-manager-sso-forward-auth/).
+LLDAP exposes two ports: the web admin portal on `17170` and the LDAP protocol endpoint on `3890`. There is no reason to publish port `3890` to the internet or even to the Docker host. LDAP queries travel over an **`internal: true`** Docker bridge network (`identity_backend`) that LLDAP shares with [Authelia](/en/posts/authelia-nginx-proxy-manager-sso-forward-auth/).
 
 ```mermaid
 flowchart TD
@@ -52,10 +52,10 @@ flowchart TD
 
 Under the hood, an authentication check from Authelia runs in two steps over port `3890`. First, Authelia binds with its service account and searches `ou=people` to resolve the incoming username or email to a full Distinguished Name (DN). Second, Authelia attempts an LDAP bind using that user's DN and submitted password, then reads the `memberOf` attributes to evaluate access rules. LLDAP translates those LDAP v3 queries directly into PostgreSQL lookups, giving you durable relational storage without managing legacy LMDB or BerkeleyDB directory files.
 
-Three Docker bridge networks enforce strict boundaries:
+Three Docker bridge networks carry different traffic:
 
 - **`proxy_network`**: Connects Nginx Proxy Manager to LLDAP's web UI (`https://id.namju.kim`, port `17170`).
-- **`identity_backend` (`internal: true`)**: A pure internal bridge with no default internet gateway. Plaintext LDAP traffic between Authelia and LLDAP never leaves the Docker host.
+- **`identity_backend` (`internal: true`)**: A pure internal bridge with no default internet gateway. Plaintext LDAP traffic between Authelia and LLDAP stays on the Docker host. LLDAP also joins `proxy_network` and `database_network`, so this doesn't stop other containers on those networks from reaching port `3890`. I cover ways to narrow that access in [my homelab network design](/en/posts/homelab-docker-compose-stacks-network-design/).
 - **`database_network`**: Connects LLDAP to the isolated `lldap` database provisioned in my [shared PostgreSQL and Redis stack](/en/posts/homelab-v2-postgresql-redis-database-stack/).
 
 ---
@@ -209,7 +209,7 @@ LLDAP itself stays low-maintenance once deployed, but two security boundaries de
 Before connecting downstream apps, run through this checklist:
 
 - [ ] `LLDAP_KEY_SEED` and `LLDAP_JWT_SECRET` generated with `openssl rand -hex 32` and backed up safely
-- [ ] Port `3890` left unpublished on the host and restricted to `identity_backend` (`internal: true`)
+- [ ] Port `3890` left unpublished on the host, with the other containers on LLDAP's networks reviewed
 - [ ] Dedicated `lldap` PostgreSQL database connected and `/app/lldap healthcheck` returning `healthy`
 - [ ] RBAC groups (`admin`, `developer`, `guest`) and a `lldap_strict_readonly` bind account verified via `ldapsearch`
 

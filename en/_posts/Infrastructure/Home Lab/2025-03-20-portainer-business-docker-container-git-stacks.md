@@ -9,6 +9,9 @@ mermaid: true
 
 > Managing a growing homelab over SSH and manual `docker compose up -d` commands gets tedious fast. Using Portainer's **Take 3 Nodes Free** license, you can run **Portainer Business Edition (EE)** at zero cost and wire a private GitHub repository (`macmini-gitops-infra`) to webhook-driven GitOps stack deployments.
 
+> **Note:** This post describes my setup as of March 2025. For the stacks and networks I use now, see [my nine-stack homelab setup](/en/posts/homelab-docker-compose-stacks-network-design/).
+{: .prompt-info }
+
 ## 1. Why Portainer Business Edition over CE and when not to use it
 
 Most people default to Portainer Community Edition (CE) on a homelab because it's open source. What many miss is that Portainer offers its commercial **Business Edition (EE)** permanently free for up to three nodes under the **Take 3 Nodes Free** program for personal homelabs, students, and small setups.

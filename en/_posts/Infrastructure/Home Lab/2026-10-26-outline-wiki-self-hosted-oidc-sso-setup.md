@@ -149,7 +149,7 @@ Add the `outline` client under `identity_providers.oidc.clients` in `identity/au
 # identity/authelia/configuration.yml (Outline OIDC excerpt)
       - client_id: outline
         client_name: Outline
-        client_secret: '$pbkdf2-sha512$310000$/xmjkLoxQOA.zHN4vXwdqg$OXtGoOfLtdVVDA8Y0EiZ.zaSffbl/f9U8KKg8g7yUbTrLV6MIcsVGirISKsM7bfe5MPcia8sCNcFsEbj5S8mxg'
+        client_secret: 'replace-with-pbkdf2-hash'
         public: false
         authorization_policy: one_factor
         require_pkce: false

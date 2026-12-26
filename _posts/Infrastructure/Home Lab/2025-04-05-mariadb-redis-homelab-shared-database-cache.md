@@ -9,6 +9,9 @@ mermaid: true
 
 > 홈서버에서 구동하는 다양한 컨테이너 서비스들이 공유할 수 있는 중앙 데이터베이스(MariaDB)와 인메모리 캐시 계층(Redis)을 구축합니다. 개별 서비스마다 DB를 띄우는 리소스 낭비를 해소하고, `utf8mb4` 인코딩 설정, Redis의 AOF/RDB 하이브리드 영속화, 내부 브릿지 네트워크 격리, Adminer를 통한 Nginx Proxy Manager 연동 및 자동 백업 전략을 상세히 정리합니다.
 
+> **안내:** 이 글은 2025년 4월 당시의 MariaDB·Redis 구성을 기준으로 작성했습니다. 이후 PostgreSQL로 옮긴 구성은 [홈랩 PostgreSQL·Redis 통합 스택](/posts/homelab-v2-postgresql-redis-database-stack/)을 참고해 주세요.
+{: .prompt-info }
+
 ---
 
 ## 1. 공유 DB 컨테이너 vs 앱별 독립 DB 비교와 도입 기준

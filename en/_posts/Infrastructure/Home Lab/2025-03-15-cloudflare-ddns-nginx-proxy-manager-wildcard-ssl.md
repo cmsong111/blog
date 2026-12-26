@@ -9,6 +9,9 @@ mermaid: true
 
 > Exposing a homelab on a residential internet line requires two things: automatic IP tracking and a reverse proxy that terminates TLS cleanly. This guide walks through syncing a dynamic public IP with Cloudflare DDNS and issuing an auto-renewing wildcard certificate (`*.namju.kim`) in Nginx Proxy Manager using DNS-01 validation.
 
+> **Note:** This post describes my setup as of March 2025. For the stacks and networks I use now, see [my nine-stack homelab setup](/en/posts/homelab-docker-compose-stacks-network-design/).
+{: .prompt-info }
+
 ## 1. Three hurdles when exposing a homelab
 
 Running a personal server on a Mac mini or a small x86 box starts out simple on a local `192.168.x.x` subnet. Once you want to reach your dev APIs, Portainer, or self-hosted wiki from outside your home network, residential ISPs introduce three friction points you don't deal with on AWS or GCP:

@@ -44,7 +44,7 @@ mermaid: true
 flowchart TD
     subgraph Host["호스트 인프라 (Docker Host)"]
         subgraph NetDB["격리 네트워크: database_network (external)"]
-            PG["PostgreSQL (latest)<br/>SCRAM-SHA-256 / Port 5432"]
+            PG["PostgreSQL 17<br/>SCRAM-SHA-256 / Port 5432"]
             RD["Redis (8-alpine)<br/>AOF Enabled / Port 6379"]
         end
 
@@ -84,7 +84,7 @@ name: database
 
 services:
   postgres:
-    image: postgres:latest
+    image: postgres:17
     container_name: postgres
     restart: unless-stopped
     environment:
@@ -261,7 +261,7 @@ docker exec -it postgres psql -U postgres -c "\l"
 
 통합 데이터베이스 스택을 장기 운영할 때는 업그레이드와 인증 변경 시 발생하는 실무 함정을 미리 막아 두어야 합니다.
 
-> **운영 함정 주의:** 예제 `docker-compose.yaml`에서는 간결함을 위해 `postgres:latest`를 표기했지만, 실제 운영 중 새 메이저 버전(예: 17 → 18)이 배포되면 기존 `PG_VERSION` 데이터 디렉터리와 호환되지 않아 컨테이너가 기동에 실패합니다. 실제 운영 환경에서는 `postgres:17`처럼 메이저 버전을 고정하고 `pg_dumpall` 또는 `pg_upgrade` 절차를 거쳐 계획적으로 업그레이드해야 합니다. 또한 `create-databases.sh`는 이미 존재하는 Role을 건너뛰므로 `.env`에서 비밀번호를 바꿨을 때는 `ALTER ROLE <user> WITH PASSWORD '...'`를 별도로 실행해야 하며, 여러 서비스가 기본 `max_connections = 100`을 공유하므로 각 앱의 커넥션 풀 상한을 보수적으로(예: 앱당 5~10개) 제한하는 편이 안전합니다. `SERVER_IP`가 LAN 내 다른 기기에서 접근 가능하다면 Redis에도 `--requirepass`를 추가하거나 호스트 `ports:` 바인딩 자체를 제거하는 것을 권장합니다.
+> **운영 함정 주의:** 예제는 `postgres:17`로 메이저 버전을 고정합니다. 18부터는 볼륨 연결 위치가 `/var/lib/postgresql`로 바뀌고 17의 데이터 디렉터리도 그대로 열 수 없으므로 태그만 올리면 컨테이너가 시작되지 않습니다. 새로 설치하거나 업그레이드할 때는 [PostgreSQL 18 볼륨 경로와 데이터 이전](/posts/postgresql-17-to-18-docker-volume-migration/)을 확인하세요. 또한 `create-databases.sh`는 이미 존재하는 Role을 건너뛰므로 `.env`에서 비밀번호를 바꿨을 때는 `ALTER ROLE <user> WITH PASSWORD '...'`를 별도로 실행해야 하며, 여러 서비스가 기본 `max_connections = 100`을 공유하므로 각 앱의 커넥션 풀 상한을 보수적으로(예: 앱당 5~10개) 제한하는 편이 안전합니다. `SERVER_IP`가 LAN 내 다른 기기에서 접근 가능하다면 Redis에도 `--requirepass`를 추가하거나 호스트 `ports:` 바인딩 자체를 제거하는 것을 권장합니다.
 {: .prompt-warning }
 
 서비스 연결 전 아래 4가지 항목을 최종 점검합니다.

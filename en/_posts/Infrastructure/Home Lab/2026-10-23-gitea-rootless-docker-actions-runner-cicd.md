@@ -9,7 +9,10 @@ mermaid: true
 
 > GitLab is overkill for a single-node homelab when it consumes gigabytes of RAM just sitting idle. Here is how I deployed lightweight Gitea, locked sign-ins exclusively to Authelia OIDC, and isolated CI builds inside a rootless Docker-in-Docker Actions runner.
 
-> Tested with Gitea (`gitea/gitea:latest`), Gitea Act Runner (`gitea/runner:5-dind-rootless`), PostgreSQL, and Authelia OIDC on Docker Compose.
+> Written for Gitea (`gitea/gitea:latest-rootless`), Gitea Act Runner (`gitea/runner:5-dind-rootless`), PostgreSQL, and Authelia OIDC on Docker Compose.
+{: .prompt-info }
+
+> This example originally used the standard `gitea/gitea:latest` image. I changed it to the rootless image that matches its volume paths and SSH port. If you installed the earlier version, read [how to check and recover the Gitea volume](/en/posts/gitea-docker-rootless-image-volume-ssh-paths/) before changing the tag or running `docker compose down`.
 {: .prompt-info }
 
 ---
@@ -69,7 +72,7 @@ name: development
 
 services:
   gitea:
-    image: gitea/gitea:latest
+    image: gitea/gitea:latest-rootless
     container_name: gitea
     restart: unless-stopped
     environment:

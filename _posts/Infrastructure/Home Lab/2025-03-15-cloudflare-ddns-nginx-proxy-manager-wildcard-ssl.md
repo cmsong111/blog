@@ -9,6 +9,9 @@ mermaid: true
 
 > 가정용 인터넷의 유동 IP 환경에서 홈서버를 안정적으로 외부에 서비스하려면 실시간 IP 갱신과 안전한 역방향 프록시(Reverse Proxy) 구성이 필수적입니다. Cloudflare API 기반 DDNS로 공인 IP를 자동 동기화하고, Nginx Proxy Manager(NPM)의 DNS-01 챌린지를 통해 포트 개방 없이 와일드카드 SSL 인증서(`*.namju.kim`)를 발급·라우팅하는 실무 파이프라인을 정리합니다.
 
+> **안내:** 이 글은 2025년 3월 당시의 구성을 기준으로 작성했습니다. 현재 사용하는 스택과 네트워크 구성은 [Docker Compose 9개 스택으로 나눈 홈랩 구성](/posts/homelab-docker-compose-stacks-network-design/)을 참고해 주세요.
+{: .prompt-info }
+
 ---
 
 ## 1. 홈서버 외부 노출 시 마주치는 세 가지 기술적 장벽

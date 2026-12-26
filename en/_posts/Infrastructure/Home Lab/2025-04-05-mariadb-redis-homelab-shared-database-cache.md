@@ -9,6 +9,9 @@ mermaid: true
 
 > Running a separate database container for every homelab app burns through RAM fast and fragments your backup scripts. This guide sets up a shared MariaDB and Redis stack with Docker Compose, covering `utf8mb4` encoding, AOF/RDB hybrid persistence, isolated bridge networking, Adminer behind Nginx Proxy Manager, and automated dumps.
 
+> **Note:** This post describes my MariaDB and Redis setup as of April 2025. I later moved to PostgreSQL, which I cover in [the shared PostgreSQL and Redis stack](/en/posts/homelab-v2-postgresql-redis-database-stack/).
+{: .prompt-info }
+
 ---
 
 ## 1. Shared database containers vs. per-app databases
